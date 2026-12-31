@@ -1,0 +1,14 @@
+{
+  "version": "4.0.0",
+  "mode": "curated",
+  "stacks": [
+    "axum",
+    "rust",
+    "typescript",
+    "vue"
+  ],
+  "deselected_rules": [],
+  "deselected_core_skills": [],
+  "deselected_agents": [],
+  "installed_at": "2026-12-31T13:38:54.829Z"
+}

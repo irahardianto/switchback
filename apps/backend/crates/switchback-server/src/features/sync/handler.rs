@@ -459,4 +459,200 @@ mod tests {
         let spec = serde_json::to_string(&SyncApiDoc::openapi()).unwrap();
         assert!(spec.contains("/api/v1/sync/history"));
     }
+
+    struct StaticUsersDir {
+        users: Vec<User>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncUserDirectory for StaticUsersDir {
+        async fn get_user(&self, uid: &UserId) -> Result<Option<User>, SyncError> {
+            Ok(self.users.iter().find(|u| &u.uid == uid).cloned())
+        }
+        async fn update_cron_watermark(
+            &self,
+            _uid: &UserId,
+            _slot: &str,
+            _synced_at: DateTime<Utc>,
+        ) -> Result<(), SyncError> {
+            Ok(())
+        }
+        async fn list_cron_enabled_users(&self) -> Result<Vec<User>, SyncError> {
+            Ok(self
+                .users
+                .iter()
+                .filter(|u| u.settings.auto_sync_enabled)
+                .cloned()
+                .collect())
+        }
+        async fn decrypt_key(
+            &self,
+            _uid: &UserId,
+            _provider: ProviderId,
+        ) -> Result<Option<(Zeroizing<String>, Option<GarminRegion>)>, SyncError> {
+            Ok(None)
+        }
+    }
+
+    fn test_app_with_users(now: DateTime<Utc>, users: Vec<User>) -> Router {
+        let mut vars = BTreeMap::new();
+        vars.insert(env_keys::APP_ENV.to_owned(), "local".to_owned());
+        vars.insert(env_keys::DEV_AUTH_BYPASS.to_owned(), "true".to_owned());
+        let config = Arc::new(AppConfig::from_map(&vars).unwrap());
+        let clock = Arc::new(FixedClock::new(now));
+        let ks = InMemoryKeySource::single("kek-v1", Zeroizing::new([9u8; KEY_LEN]));
+        let crypto = Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(ks)));
+        let auth_service = Arc::new(AuthService::new(
+            Arc::new(MockAuthRepo::new()),
+            crypto.clone(),
+            clock.clone(),
+            true,
+            None,
+            ProviderMode::Mock,
+            AiMode::Mock,
+        ));
+        let tel_repo = Arc::new(MockTelemetryRepo::new());
+        let telemetry_service = Arc::new(TelemetryService::new(tel_repo.clone(), clock.clone()));
+        let sync_service = Arc::new(SyncService::new(crate::features::sync::SyncServiceDeps {
+            repo: Arc::new(MockSyncRepo::new()),
+            telemetry_repo: tel_repo,
+            user_dir: Arc::new(StaticUsersDir { users }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock: clock.clone(),
+        }));
+        let plans_repo = Arc::new(crate::features::plans::MockPlansRepo::new());
+        let state = Arc::new(AppState {
+            rate_limiter: Arc::new(RateLimiter::new(
+                RateLimitConfig::from(config.as_ref()),
+                clock.clone(),
+            )),
+            config,
+            clock: clock.clone(),
+            started_at: Instant::now(),
+            shutdown: CancellationToken::new(),
+            token_verifier: Arc::new(DevBypassVerifier::new(AppEnv::Local, true).unwrap()),
+            cron_oidc_verifier: Arc::new(StrictCronVerifier),
+            crypto,
+            auth_service,
+            sync_service,
+            telemetry_service,
+            readiness_service: Arc::new(ReadinessService::new(
+                Arc::new(crate::features::readiness::MockReadinessRepo::new()),
+                Arc::new(crate::features::readiness::EmptyReadinessTelemetryPort),
+                Arc::new(crate::features::readiness::NoopTriagePort),
+                clock.clone(),
+            )),
+            plans_service: Arc::new(PlansService::new(
+                plans_repo.clone(),
+                Arc::new(crate::features::plans::EmptyPlansTelemetryPort),
+                Arc::new(crate::features::plans::DeterministicPlanGeneratorPort),
+                clock.clone(),
+            )),
+            proposals_service: Arc::new(ProposalsService::new(
+                Arc::new(crate::features::proposals::MockProposalsRepo::new(
+                    plans_repo,
+                )),
+                Arc::new(crate::features::proposals::UuidEscalationPort),
+                clock.clone(),
+            )),
+            coach_service: Arc::new(CoachService::new(
+                Arc::new(crate::features::coach::MockCoachRepo::new()),
+                Arc::new(crate::features::coach::MockCoachToolsPort::new(
+                    clock.clone(),
+                )),
+                Arc::new(crate::features::coach::MockCoachAiResolver::new()),
+                clock.clone(),
+            )),
+            readiness_probe: Arc::new(DefaultReadinessCheck::new()),
+        });
+        Router::new()
+            .nest("/api/v1", routes())
+            .merge(cron_routes())
+            .layer(middleware::from_fn(trace_and_log_middleware))
+            .with_state(state)
+    }
+
+    #[tokio::test]
+    async fn test_cron_sync_accepts_omitted_triggered_at_and_dispatches_auto_slot() {
+        // 21:00 UTC == 04:00 Asia/Jakarta (due morning) and 14:00 America/Denver (not due).
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 21, 0, 0).unwrap();
+        let mut due_user = User::new_with_defaults(
+            UserId::new("u-jakarta").unwrap(),
+            "jkt@switchback.local",
+            "Jkt".to_owned(),
+            switchback_domain::AuthMode::Firebase,
+            now,
+        );
+        due_user.profile.timezone = "Asia/Jakarta".to_owned();
+        due_user.settings.morning_sync_time = "04:00".to_owned();
+        due_user.settings.evening_sync_time = "20:00".to_owned();
+        due_user.settings.auto_sync_enabled = true;
+
+        let mut skipped_user = due_user.clone();
+        skipped_user.uid = UserId::new("u-denver").unwrap();
+        skipped_user.profile.timezone = "America/Denver".to_owned();
+
+        let app = test_app_with_users(now, vec![due_user, skipped_user]);
+
+        let morning_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/cron/sync")
+                    .header("authorization", "Bearer valid-cron-oidc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"slot":"morning"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(morning_resp.status(), StatusCode::OK);
+        let morning_bytes = axum::body::to_bytes(morning_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let morning_json: CronSyncResponse = serde_json::from_slice(&morning_bytes).unwrap();
+        assert_eq!(morning_json.processed_users, 2);
+        assert_eq!(morning_json.succeeded + morning_json.partial, 1);
+        assert_eq!(morning_json.skipped, 1);
+
+        let auto_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/cron/sync")
+                    .header("authorization", "Bearer valid-cron-oidc")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"slot":"auto"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_resp.status(), StatusCode::OK);
+        let auto_bytes = axum::body::to_bytes(auto_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let auto_json: CronSyncResponse = serde_json::from_slice(&auto_bytes).unwrap();
+        assert_eq!(auto_json.slot, "auto");
+        assert_eq!(auto_json.processed_users, 2);
+        assert_eq!(auto_json.succeeded + auto_json.partial, 1);
+        assert_eq!(auto_json.skipped, 1);
+        assert!(
+            auto_json
+                .results
+                .iter()
+                .any(|r| r.uid == "u-jakarta" && r.status != "skipped")
+        );
+        assert!(
+            auto_json
+                .results
+                .iter()
+                .any(|r| r.uid == "u-denver" && r.status == "skipped")
+        );
+    }
 }

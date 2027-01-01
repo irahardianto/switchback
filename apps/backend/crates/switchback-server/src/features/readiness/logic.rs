@@ -199,6 +199,35 @@ pub use switchback_engine::{
     compute_strength_load_7d, life_event_score_penalty, life_event_severity_penalty,
 };
 
+/// Returns `true` when `day` contains at least one core physiological wellness signal.
+#[must_use]
+pub const fn has_physiological_reading(day: &DailyWellness) -> bool {
+    day.hrv.is_some()
+        || day.sleep.is_some()
+        || day.rhr_bpm.is_some()
+        || day.body_battery.is_some()
+        || day.stress.is_some()
+}
+
+/// Returns `today` if it already has a physiological wellness reading; otherwise falls back to
+/// the most recent day within `[today - 7d, today)` that has at least one reading.
+#[must_use]
+pub fn resolve_effective_overview_date(today: NaiveDate, wellness: &[DailyWellness]) -> NaiveDate {
+    let today_has_reading = wellness
+        .iter()
+        .any(|day| day.date == today && has_physiological_reading(day));
+    if today_has_reading {
+        return today;
+    }
+    let earliest = today - Duration::days(7);
+    wellness
+        .iter()
+        .filter(|day| day.date >= earliest && day.date < today && has_physiological_reading(day))
+        .map(|day| day.date)
+        .max()
+        .unwrap_or(today)
+}
+
 /// Builds a complete [`ReadinessOverviewResponse`] purely from fetched inputs.
 #[must_use]
 pub fn build_overview_response(

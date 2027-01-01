@@ -23,6 +23,10 @@ pub const LEASE_TTL_SECS: i64 = 180;
 pub const MAX_SYNC_SPAN_DAYS: i64 = 90;
 /// Default manual sync backfill window in days.
 pub const DEFAULT_SYNC_BACKFILL_DAYS: u32 = 7;
+/// Automatic initial manual sync backfill window in days when baseline wellness history is incomplete.
+pub const INITIAL_SYNC_BACKFILL_DAYS: u32 = 42;
+/// Minimum wellness days required in the trailing 42-day window for a complete ACWR baseline.
+pub const MIN_BASELINE_WELLNESS_DAYS: usize = 28;
 
 /// Parsed Cloud Scheduler cron slot discriminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +35,8 @@ pub enum CronSlot {
     Morning,
     /// Evening sync window (`evening_sync_time`).
     Evening,
+    /// Hourly auto-dispatch honoring each user's configured morning or evening hour.
+    Auto,
     /// Manual batch execution across enabled users.
     ManualBatch,
 }
@@ -42,6 +48,7 @@ impl CronSlot {
         match self {
             Self::Morning => "morning",
             Self::Evening => "evening",
+            Self::Auto => "auto",
             Self::ManualBatch => "manual_batch",
         }
     }
@@ -50,7 +57,7 @@ impl CronSlot {
     #[must_use]
     pub const fn to_trigger(self) -> SyncTrigger {
         match self {
-            Self::Morning | Self::ManualBatch => SyncTrigger::CronMorning,
+            Self::Morning | Self::Auto | Self::ManualBatch => SyncTrigger::CronMorning,
             Self::Evening => SyncTrigger::CronEvening,
         }
     }
@@ -64,11 +71,12 @@ pub fn parse_cron_slot(raw: &str) -> Result<CronSlot, SyncError> {
     match raw.trim() {
         "morning" => Ok(CronSlot::Morning),
         "evening" => Ok(CronSlot::Evening),
+        "auto" | "hourly" => Ok(CronSlot::Auto),
         "manual_batch" => Ok(CronSlot::ManualBatch),
         _ => Err(SyncError::Validation {
             field: "slot".to_owned(),
             code: "invalid_slot".to_owned(),
-            message: "slot must be one of: morning, evening, manual_batch".to_owned(),
+            message: "slot must be one of: morning, evening, auto, hourly, manual_batch".to_owned(),
         }),
     }
 }
@@ -138,30 +146,47 @@ pub fn compute_local_cron_slot(now_utc: DateTime<Utc>, tz: Tz) -> String {
     now_utc.with_timezone(&tz).format("%Y-%m-%dT%H").to_string()
 }
 
-/// Checks whether `user` is due for scheduled sync in `slot` at `triggered_at`.
+/// Returns the matching [`SyncTrigger`] when `user` is due for `slot` at `triggered_at`.
+///
+/// Honors `auto_sync_enabled`, the user's configured IANA timezone, and hourly `last_cron_slot`
+/// deduplication. For [`CronSlot::Auto`], matches either the morning or evening configured hour.
 #[must_use]
-pub fn is_user_due_for_cron_slot(user: &User, slot: CronSlot, triggered_at: DateTime<Utc>) -> bool {
+pub fn matching_trigger_for_cron_slot(
+    user: &User,
+    slot: CronSlot,
+    triggered_at: DateTime<Utc>,
+) -> Option<SyncTrigger> {
     if !user.settings.auto_sync_enabled {
-        return false;
+        return None;
     }
     let tz = parse_user_tz(&user.profile.timezone);
     let current_slot = compute_local_cron_slot(triggered_at, tz);
-    if slot == CronSlot::ManualBatch {
-        return user.last_cron_slot.as_deref() != Some(current_slot.as_str());
-    }
     if user.last_cron_slot.as_deref() == Some(current_slot.as_str()) {
-        return false;
+        return None;
     }
-    let target_str = match slot {
-        CronSlot::Morning => &user.settings.morning_sync_time,
-        CronSlot::Evening => &user.settings.evening_sync_time,
-        CronSlot::ManualBatch => return true,
-    };
-    let Some(target_hour) = parse_hour(target_str) else {
-        return false;
-    };
     let local_hour = triggered_at.with_timezone(&tz).hour();
-    local_hour == target_hour
+    match slot {
+        CronSlot::ManualBatch => Some(SyncTrigger::CronMorning),
+        CronSlot::Morning => (parse_hour(&user.settings.morning_sync_time) == Some(local_hour))
+            .then_some(SyncTrigger::CronMorning),
+        CronSlot::Evening => (parse_hour(&user.settings.evening_sync_time) == Some(local_hour))
+            .then_some(SyncTrigger::CronEvening),
+        CronSlot::Auto => {
+            if parse_hour(&user.settings.morning_sync_time) == Some(local_hour) {
+                Some(SyncTrigger::CronMorning)
+            } else if parse_hour(&user.settings.evening_sync_time) == Some(local_hour) {
+                Some(SyncTrigger::CronEvening)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Checks whether `user` is due for scheduled sync in `slot` at `triggered_at`.
+#[must_use]
+pub fn is_user_due_for_cron_slot(user: &User, slot: CronSlot, triggered_at: DateTime<Utc>) -> bool {
+    matching_trigger_for_cron_slot(user, slot, triggered_at).is_some()
 }
 
 /// Computes the next future morning and evening sync UTC instants in the user's timezone.
@@ -554,5 +579,46 @@ mod tests {
         let encoded = encode_job_cursor(&cur);
         assert_eq!(decode_job_cursor(&encoded).unwrap(), cur);
         assert!(decode_job_cursor("!!!").is_err());
+    }
+
+    #[test]
+    fn test_cron_slot_auto_and_hourly_match_per_user_timezone() {
+        assert_eq!(parse_cron_slot("auto").unwrap(), CronSlot::Auto);
+        assert_eq!(parse_cron_slot("hourly").unwrap(), CronSlot::Auto);
+        assert_eq!(CronSlot::Auto.as_str(), "auto");
+
+        // 13:00 UTC == 20:00 Asia/Jakarta (UTC+7) and 06:00 America/Denver (UTC-7).
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 13, 0, 0).unwrap();
+        let mut jakarta = User::new_with_defaults(
+            UserId::new("u-jkt").unwrap(),
+            "jkt@example.com",
+            "Jkt".to_owned(),
+            AuthMode::Firebase,
+            now,
+        );
+        jakarta.profile.timezone = "Asia/Jakarta".to_owned();
+        jakarta.settings.morning_sync_time = "04:00".to_owned();
+        jakarta.settings.evening_sync_time = "20:00".to_owned();
+        jakarta.settings.auto_sync_enabled = true;
+
+        let mut denver = jakarta.clone();
+        denver.uid = UserId::new("u-den").unwrap();
+        denver.profile.timezone = "America/Denver".to_owned();
+        denver.settings.morning_sync_time = "06:00".to_owned();
+
+        assert_eq!(
+            matching_trigger_for_cron_slot(&jakarta, CronSlot::Auto, now),
+            Some(SyncTrigger::CronEvening)
+        );
+        assert_eq!(
+            matching_trigger_for_cron_slot(&denver, CronSlot::Auto, now),
+            Some(SyncTrigger::CronMorning)
+        );
+
+        jakarta.last_cron_slot = Some("2027-01-01T20".to_owned());
+        assert_eq!(
+            matching_trigger_for_cron_slot(&jakarta, CronSlot::Auto, now),
+            None
+        );
     }
 }

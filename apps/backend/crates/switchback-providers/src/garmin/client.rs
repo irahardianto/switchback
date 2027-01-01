@@ -640,7 +640,7 @@ impl GarminPersonalApiClient {
         self.get_json_optional("hrv_day", &path, &[]).await
     }
 
-    /// 5. `GET /hrv-service/hrv/daily/{startDate}/{endDate}`
+    /// 5. `GET /hrv-service/hrv/daily/{startDate}/{endDate}` (auto-chunked to `<= 28` days).
     ///
     /// # Errors
     /// Returns [`ProviderError`] if the range is invalid or upstream requests fail.
@@ -649,9 +649,21 @@ impl GarminPersonalApiClient {
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<Option<GarminHrvRangeDto>, ProviderError> {
-        ensure_valid_range(start_date, end_date)?;
-        let path = format!("{PATH_HRV_DAILY}/{start_date}/{end_date}");
-        self.get_json_optional("hrv_summaries", &path, &[]).await
+        let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
+        let mut combined: Option<GarminHrvRangeDto> = None;
+        for (start, end) in chunks {
+            let path = format!("{PATH_HRV_DAILY}/{start}/{end}");
+            if let Some(page) = self
+                .get_json_optional::<GarminHrvRangeDto>("hrv_summaries", &path, &[])
+                .await?
+            {
+                match &mut combined {
+                    Some(acc) => acc.hrv_summaries.extend(page.hrv_summaries),
+                    None => combined = Some(page),
+                }
+            }
+        }
+        Ok(combined)
     }
 
     /// 6. `GET /wellness-service/wellness/bodyBattery/reports/daily` (auto-chunked to `<= 31` days).
@@ -778,7 +790,7 @@ impl GarminPersonalApiClient {
         self.get_json_optional("spo2_day", &path, &[]).await
     }
 
-    /// 12. `GET /usersummary-service/v2/dailysummaries?startDate={...}&endDate={...}`
+    /// 12. `GET /usersummary-service/v2/dailysummaries?startDate={...}&endDate={...}` (auto-chunked to `<= 28` days).
     ///
     /// # Errors
     /// Returns [`ProviderError`] if the range is invalid or upstream requests fail.
@@ -787,21 +799,27 @@ impl GarminPersonalApiClient {
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<GarminDailySummariesV2Dto, ProviderError> {
-        ensure_valid_range(start_date, end_date)?;
-        let result: Option<GarminDailySummariesV2Dto> = self
-            .get_json_optional(
-                "daily_summaries_v2",
-                PATH_DAILY_SUMMARIES_V2,
-                &[
-                    ("startDate", start_date.to_string()),
-                    ("endDate", end_date.to_string()),
-                ],
-            )
-            .await?;
-        Ok(result.unwrap_or_default())
+        let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
+        let mut combined = GarminDailySummariesV2Dto::default();
+        for (start, end) in chunks {
+            let result: Option<GarminDailySummariesV2Dto> = self
+                .get_json_optional(
+                    "daily_summaries_v2",
+                    PATH_DAILY_SUMMARIES_V2,
+                    &[
+                        ("startDate", start.to_string()),
+                        ("endDate", end.to_string()),
+                    ],
+                )
+                .await?;
+            if let Some(dto) = result {
+                combined.data.extend(dto.data);
+            }
+        }
+        Ok(combined)
     }
 
-    /// 13. `GET /weight-service/weight/range/{startDate}/{endDate}?includeAll=true`
+    /// 13. `GET /weight-service/weight/range/{startDate}/{endDate}?includeAll=true` (auto-chunked to `<= 28` days).
     ///
     /// Weights are reported in **grams** by Garmin; use [`GarminWeightRangeDto::daily_weights_kg`]
     /// or [`crate::garmin::dto::grams_to_kg`] to convert to kilograms.
@@ -813,10 +831,32 @@ impl GarminPersonalApiClient {
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<Option<GarminWeightRangeDto>, ProviderError> {
-        ensure_valid_range(start_date, end_date)?;
-        let path = format!("{PATH_WEIGHT_RANGE}/{start_date}/{end_date}");
-        self.get_json_optional("weight_range", &path, &[("includeAll", "true".to_owned())])
-            .await
+        let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
+        let mut combined: Option<GarminWeightRangeDto> = None;
+        for (start, end) in chunks {
+            let path = format!("{PATH_WEIGHT_RANGE}/{start}/{end}");
+            if let Some(page) = self
+                .get_json_optional::<GarminWeightRangeDto>(
+                    "weight_range",
+                    &path,
+                    &[("includeAll", "true".to_owned())],
+                )
+                .await?
+            {
+                match &mut combined {
+                    Some(acc) => {
+                        acc.daily_weight_summaries
+                            .extend(page.daily_weight_summaries);
+                        acc.date_weight_list.extend(page.date_weight_list);
+                        if page.total_average.is_some() {
+                            acc.total_average = page.total_average;
+                        }
+                    }
+                    None => combined = Some(page),
+                }
+            }
+        }
+        Ok(combined)
     }
 
     /// 14. `GET /goal-service/goal/user/effective/weightgoal/{startDate}/{endDate}`
@@ -835,7 +875,7 @@ impl GarminPersonalApiClient {
         Ok(decode_weight_goals(raw))
     }
 
-    /// 15. `GET /metrics-service/metrics/maxmet/daily/{startDate}/{endDate}`
+    /// 15. `GET /metrics-service/metrics/maxmet/daily/{startDate}/{endDate}` (auto-chunked to `<= 28` days).
     ///
     /// # Errors
     /// Returns [`ProviderError`] if the range is invalid or upstream requests fail.
@@ -845,15 +885,21 @@ impl GarminPersonalApiClient {
         end_date: NaiveDate,
         sports: &[&str],
     ) -> Result<Vec<GarminVo2MaxDayDto>, ProviderError> {
-        ensure_valid_range(start_date, end_date)?;
-        let path = format!("{PATH_VO2_MAX}/{start_date}/{end_date}");
+        let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
         let query: Vec<(&str, String)> = sports
             .iter()
             .map(|sport| ("sport", (*sport).to_owned()))
             .collect();
-        let page: Option<Vec<GarminVo2MaxDayDto>> =
-            self.get_json_optional("vo2_max", &path, &query).await?;
-        Ok(page.unwrap_or_default())
+        let mut all = Vec::new();
+        for (start, end) in chunks {
+            let path = format!("{PATH_VO2_MAX}/{start}/{end}");
+            let page: Option<Vec<GarminVo2MaxDayDto>> =
+                self.get_json_optional("vo2_max", &path, &query).await?;
+            if let Some(items) = page {
+                all.extend(items);
+            }
+        }
+        Ok(all)
     }
 
     /// 16. `GET /fitnessage-service/fitnessage/v2/{calendarDate}`
@@ -1046,11 +1092,8 @@ impl GarminPersonalApiClient {
             }
         }
 
-        if let Some(hr) = self.fetch_daily_heart_rate(end_date).await?
-            && hr.resting_heart_rate.is_some()
-        {
-            entry_for_date(days, end_date, now).rhr_bpm = hr.resting_heart_rate;
-        }
+        self.backfill_recent_rhr(start_date, end_date, now, days)
+            .await;
         if let Some(spo2) = self.fetch_spo2(end_date).await? {
             entry_for_date(days, end_date, now).spo2 = Some(spo2.to_summary());
         }
@@ -1060,6 +1103,39 @@ impl GarminPersonalApiClient {
             entry_for_date(days, end_date, now).fitness_age = opt_fitness_age_int(val);
         }
         Ok(())
+    }
+
+    async fn backfill_recent_rhr(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        now: DateTime<Utc>,
+        days: &mut BTreeMap<NaiveDate, DailyWellness>,
+    ) {
+        let rhr_start = start_date.max(end_date - chrono::Duration::days(6));
+        let mut cursor = end_date;
+        while cursor >= rhr_start {
+            let needs_rhr = days.get(&cursor).is_none_or(|day| day.rhr_bpm.is_none());
+            if needs_rhr {
+                match self.fetch_daily_heart_rate(cursor).await {
+                    Ok(Some(hr)) if hr.resting_heart_rate.is_some() => {
+                        entry_for_date(days, cursor, now).rhr_bpm = hr.resting_heart_rate;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            date = %cursor,
+                            error = %err,
+                            "skipping daily heart rate backfill for day"
+                        );
+                    }
+                }
+            }
+            match cursor.pred_opt() {
+                Some(prev) => cursor = prev,
+                None => break,
+            }
+        }
     }
 }
 
@@ -1854,5 +1930,161 @@ mod tests {
             client.sync_wellness(too_wide, d1).await,
             Err(ProviderError::InvalidDateRange { .. })
         ));
+    }
+
+    fn chunk42_mock_response(method: &str, target: &str) -> MockResponse {
+        if method == "POST" {
+            return MockResponse::text(200, make_jwt(1_800_086_400, "chunk42"));
+        }
+        if target.starts_with(PATH_HRV_DAILY) {
+            return if target.contains("2026-11-21") {
+                MockResponse::json(
+                    200,
+                    r#"{"hrvSummaries":[{"calendarDate":"2026-11-21","lastNightAvg":55.0,"status":"BALANCED"}]}"#,
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"hrvSummaries":[{"calendarDate":"2027-01-01","lastNightAvg":60.0,"status":"BALANCED"}]}"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_DAILY_SUMMARIES_V2) {
+            return if target.contains("2026-11-21") {
+                MockResponse::json(
+                    200,
+                    r#"{"data":[{"calendarDate":"2026-11-21","restingHeartRateInBeatsPerMinute":49,"totalSteps":8000}]}"#,
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"data":[{"calendarDate":"2027-01-01","restingHeartRate":51,"totalSteps":9000}]}"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_WEIGHT_RANGE) {
+            return if target.contains("2026-11-21") {
+                MockResponse::json(
+                    200,
+                    r#"{"dateWeightList":[{"calendarDate":"2026-11-21","weight":73000.0}]}"#,
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"dateWeightList":[{"calendarDate":"2027-01-01","weight":72000.0}]}"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_VO2_MAX) {
+            return if target.contains("2026-11-21") {
+                MockResponse::json(
+                    200,
+                    r#"[{"calendarDate":"2026-11-21","running":{"vo2MaxPreciseValue":52.1}}]"#,
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"[{"calendarDate":"2027-01-01","running":{"vo2MaxPreciseValue":53.4}}]"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_DAILY_HR) {
+            if target.contains("2026-12-30") {
+                return MockResponse::text(404, b"missing");
+            }
+            if target.contains("2026-12-31") {
+                return MockResponse::json(
+                    200,
+                    r#"{"calendarDate":"2026-12-31","restingHeartRate":52}"#,
+                );
+            }
+            return MockResponse::json(200, r#"{"restingHeartRate":53}"#);
+        }
+        MockResponse::text(204, b"")
+    }
+
+    #[tokio::test]
+    async fn test_garmin_client_chunks_42_day_ranges_and_backfills_recent_7_day_rhr() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sp = Arc::clone(&seen_paths);
+
+        let (base_url, handle) = spawn_mock_server(Arc::new(move |method, target, _auth| {
+            sp.lock().unwrap().push(target.to_owned());
+            chunk42_mock_response(method, target)
+        }))
+        .await;
+
+        let client = GarminPersonalApiClient::new(
+            "chunk-token",
+            GarminRegion::Global,
+            &GarminClientConfig {
+                base_url: Some(base_url),
+                allow_loopback_http: true,
+                ..GarminClientConfig::default()
+            },
+            clock,
+        )
+        .unwrap();
+
+        let start = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+        let end = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(); // 42 inclusive days
+
+        let hrv = client
+            .fetch_hrv_summaries(start, end)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hrv.hrv_summaries.len(), 2);
+        let v2 = client.fetch_daily_summaries_v2(start, end).await.unwrap();
+        assert_eq!(v2.data.len(), 2);
+        assert_eq!(v2.data[0].resting_heart_rate, Some(49));
+        let weights = client
+            .fetch_weight_range(start, end)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(weights.daily_weights_kg().len(), 2);
+        let vo2 = client
+            .fetch_vo2_max(start, end, &["RUNNING", "CYCLING"])
+            .await
+            .unwrap();
+        assert_eq!(vo2.len(), 2);
+
+        seen_paths.lock().unwrap().clear();
+        let synced = client.sync_wellness(start, end).await.unwrap();
+        let recorded = seen_paths.lock().unwrap().clone();
+
+        for prefix in [
+            PATH_HRV_DAILY,
+            PATH_DAILY_SUMMARIES_V2,
+            PATH_WEIGHT_RANGE,
+            PATH_VO2_MAX,
+        ] {
+            let count = recorded.iter().filter(|p| p.starts_with(prefix)).count();
+            assert_eq!(count, 2, "expected 2 chunks for {prefix}, got {count}");
+        }
+        // 2027-01-01 already had rhr_bpm=51 from dailySummaries v2 -> skip dailyHeartRate for it.
+        let hr_calls: Vec<&String> = recorded
+            .iter()
+            .filter(|p| p.starts_with(PATH_DAILY_HR))
+            .collect();
+        assert_eq!(hr_calls.len(), 6);
+        assert!(hr_calls.iter().all(|p| !p.contains("2027-01-01")));
+
+        let dec31 = synced
+            .iter()
+            .find(|d| d.date == NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
+            .unwrap();
+        assert_eq!(dec31.rhr_bpm, Some(52));
+        // 2026-12-30 returned 404 non-fatally, so it should not abort the sync.
+        assert!(
+            synced
+                .iter()
+                .all(|d| d.date != NaiveDate::from_ymd_opt(2026, 12, 30).unwrap())
+        );
+
+        handle.abort();
     }
 }

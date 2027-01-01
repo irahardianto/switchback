@@ -44,7 +44,8 @@ impl ReadinessService {
         }
     }
 
-    /// Computes readiness overview for `?date=` (defaults to today in user TZ).
+    /// Computes readiness overview for `?date=` (defaults to today in user TZ, falling back to
+    /// the most recent synced wellness day within the prior 7 days when today has no reading yet).
     ///
     /// # Errors
     /// Returns [`ReadinessError`] on invalid date or persistence/port failures.
@@ -54,11 +55,23 @@ impl ReadinessService {
         query: &OverviewQuery,
     ) -> Result<ReadinessOverviewResponse, ReadinessError> {
         let tz = self.telemetry.get_user_timezone(uid).await?;
-        let target_date = match query.date.as_deref() {
-            Some(raw) => logic::parse_date_field("date", raw)?,
-            None => self.clock.today_in_tz(tz),
-        };
-        self.compute_overview_for_date(uid, target_date).await
+        if let Some(raw) = query.date.as_deref() {
+            let target_date = logic::parse_date_field("date", raw)?;
+            return self.compute_overview_for_date(uid, target_date).await;
+        }
+        let today = self.clock.today_in_tz(tz);
+        let fetch_start = today - Duration::days(logic::BASELINE_WARMUP_DAYS);
+        let wellness = self
+            .telemetry
+            .list_wellness(uid, fetch_start, today)
+            .await?;
+        let effective_date = logic::resolve_effective_overview_date(today, &wellness);
+        if effective_date == today {
+            self.compute_overview_with_wellness(uid, today, wellness)
+                .await
+        } else {
+            self.compute_overview_for_date(uid, effective_date).await
+        }
     }
 
     /// Computes readiness and training load trend points over `?days=` (`7..=365`).
@@ -279,11 +292,22 @@ impl ReadinessService {
         target_date: NaiveDate,
     ) -> Result<ReadinessOverviewResponse, ReadinessError> {
         let fetch_start = target_date - Duration::days(logic::BASELINE_WARMUP_DAYS);
-        let sensitivity = self.telemetry.get_recovery_sensitivity(uid).await?;
         let wellness = self
             .telemetry
             .list_wellness(uid, fetch_start, target_date)
             .await?;
+        self.compute_overview_with_wellness(uid, target_date, wellness)
+            .await
+    }
+
+    async fn compute_overview_with_wellness(
+        &self,
+        uid: &UserId,
+        target_date: NaiveDate,
+        wellness: Vec<switchback_domain::DailyWellness>,
+    ) -> Result<ReadinessOverviewResponse, ReadinessError> {
+        let fetch_start = target_date - Duration::days(logic::BASELINE_WARMUP_DAYS);
+        let sensitivity = self.telemetry.get_recovery_sensitivity(uid).await?;
         let activities = self
             .telemetry
             .list_activities(uid, fetch_start, target_date)
@@ -445,5 +469,145 @@ mod tests {
             .await
             .unwrap();
         assert!(no_prop.proposal_id.is_none());
+    }
+
+    struct StubWellnessTelemetryPort {
+        wellness: Vec<switchback_domain::DailyWellness>,
+    }
+
+    #[async_trait]
+    impl ReadinessTelemetryPort for StubWellnessTelemetryPort {
+        async fn get_user_timezone(&self, _uid: &UserId) -> Result<chrono_tz::Tz, ReadinessError> {
+            Ok(chrono_tz::Tz::UTC)
+        }
+        async fn get_recovery_sensitivity(
+            &self,
+            _uid: &UserId,
+        ) -> Result<switchback_domain::RecoverySensitivity, ReadinessError> {
+            Ok(switchback_domain::RecoverySensitivity::Balanced)
+        }
+        async fn list_wellness(
+            &self,
+            _uid: &UserId,
+            start: NaiveDate,
+            end: NaiveDate,
+        ) -> Result<Vec<switchback_domain::DailyWellness>, ReadinessError> {
+            Ok(self
+                .wellness
+                .iter()
+                .filter(|d| d.date >= start && d.date <= end)
+                .cloned()
+                .collect())
+        }
+        async fn list_activities(
+            &self,
+            _uid: &UserId,
+            _start: NaiveDate,
+            _end: NaiveDate,
+        ) -> Result<Vec<switchback_domain::Activity>, ReadinessError> {
+            Ok(Vec::new())
+        }
+        async fn count_pending_proposals(&self, _uid: &UserId) -> Result<i64, ReadinessError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_overview_falls_back_to_latest_synced_day_when_date_omitted() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 6, 32, 0).unwrap();
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let uid = UserId::new("athlete-1").unwrap();
+
+        let yesterday_doc = switchback_domain::DailyWellness {
+            date: yesterday,
+            sleep: Some(switchback_domain::SleepSummary {
+                duration_sec: Some(27_000),
+                deep_sec: Some(5_400),
+                light_sec: Some(16_200),
+                rem_sec: Some(5_400),
+                awake_sec: Some(600),
+                score: Some(82),
+                efficiency_pct: Some(92.0),
+                start_at: None,
+                end_at: None,
+            }),
+            hrv: Some(switchback_domain::HrvSummary {
+                weekly_avg_ms: Some(56.0),
+                last_night_avg_ms: Some(58.0),
+                last_night_5min_high_ms: Some(74.0),
+                baseline_low_ms: Some(48.0),
+                baseline_high_ms: Some(64.0),
+                status: switchback_domain::HrvStatus::Balanced,
+            }),
+            rhr_bpm: Some(51),
+            body_battery: None,
+            stress: None,
+            spo2: None,
+            weight_kg: None,
+            steps: None,
+            hydration_ml: None,
+            active_kcal: None,
+            vo2_max: None,
+            fitness_age: None,
+            total_daily_tss: 0.0,
+            readiness: None,
+            sources: vec!["garmin_personal_api".to_owned()],
+            created_at: now,
+            updated_at: now,
+        };
+        // Steps-only doc for today has NO core physiological readings.
+        let empty_today_doc = switchback_domain::DailyWellness {
+            date: today,
+            sleep: None,
+            hrv: None,
+            rhr_bpm: None,
+            body_battery: None,
+            stress: None,
+            spo2: None,
+            weight_kg: None,
+            steps: Some(400),
+            hydration_ml: None,
+            active_kcal: None,
+            vo2_max: None,
+            fitness_age: None,
+            total_daily_tss: 0.0,
+            readiness: None,
+            sources: vec!["garmin_personal_api".to_owned()],
+            created_at: now,
+            updated_at: now,
+        };
+
+        let service = ReadinessService::new(
+            Arc::new(MockReadinessRepo::new()),
+            Arc::new(StubWellnessTelemetryPort {
+                wellness: vec![yesterday_doc, empty_today_doc],
+            }),
+            Arc::new(NoopTriagePort),
+            Arc::new(FixedClock::new(now)),
+        );
+
+        let fallback = service
+            .get_overview(&uid, &OverviewQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(fallback.date, yesterday);
+        assert_eq!(fallback.signals.hrv_ms, Some(58.0));
+        assert_eq!(fallback.signals.resting_hr_bpm, Some(51));
+        assert_eq!(fallback.signals.sleep_duration_min, Some(450));
+
+        let explicit_today = service
+            .get_overview(
+                &uid,
+                &OverviewQuery {
+                    date: Some("2027-01-02".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit_today.date, today);
+        assert_eq!(explicit_today.signals.hrv_ms, None);
+        assert_eq!(explicit_today.signals.resting_hr_bpm, None);
+        assert_eq!(explicit_today.signals.sleep_duration_min, None);
     }
 }

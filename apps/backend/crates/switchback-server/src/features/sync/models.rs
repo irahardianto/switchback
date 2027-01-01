@@ -227,11 +227,13 @@ pub struct SyncHistoryResponse {
 /// Request body accepted by `POST /internal/cron/sync`.
 #[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
 pub struct CronSyncRequest {
-    /// Scheduler slot (`"morning"`, `"evening"`, or `"manual_batch"`).
+    /// Scheduler slot (`"morning"`, `"evening"`, `"auto"`, `"hourly"`, or `"manual_batch"`).
     pub slot: String,
-    /// Trigger timestamp from Cloud Scheduler (UTC RFC 3339).
-    pub triggered_at: DateTime<Utc>,
-    /// Optional explicit list of UIDs to sync; `null` selects all due allowlisted users.
+    /// Optional trigger timestamp from Cloud Scheduler (UTC RFC 3339); defaults to server clock.
+    #[serde(default)]
+    pub triggered_at: Option<DateTime<Utc>>,
+    /// Optional explicit list of UIDs to sync; `null` or omitted selects all due allowlisted users.
+    #[serde(default)]
     pub target_uids: Option<Vec<String>>,
 }
 

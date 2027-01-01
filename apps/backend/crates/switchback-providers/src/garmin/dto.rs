@@ -499,6 +499,7 @@ pub struct GarminDailySummaryV2ItemDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Resting heart rate (bpm).
+    #[serde(alias = "restingHeartRateInBeatsPerMinute")]
     pub resting_heart_rate: Option<i64>,
     /// Total step count.
     pub total_steps: Option<i64>,
@@ -1328,5 +1329,18 @@ mod tests {
         assert_eq!(zones.len(), 5);
         assert_eq!(zones[0].max_bpm, 124);
         assert_eq!(zones[4].max_bpm, 192);
+    }
+
+    #[test]
+    fn test_daily_summary_v2_accepts_resting_heart_rate_alias() {
+        let primary: GarminDailySummaryV2ItemDto =
+            serde_json::from_str(r#"{"calendarDate":"2026-12-31","restingHeartRate":49}"#).unwrap();
+        assert_eq!(primary.resting_heart_rate, Some(49));
+
+        let alias: GarminDailySummaryV2ItemDto = serde_json::from_str(
+            r#"{"calendarDate":"2026-12-31","restingHeartRateInBeatsPerMinute":52}"#,
+        )
+        .unwrap();
+        assert_eq!(alias.resting_heart_rate, Some(52));
     }
 }

@@ -275,6 +275,7 @@ impl SyncService {
     ) -> Result<CronSyncResponse, SyncError> {
         let batch_start = Instant::now();
         let slot = logic::parse_cron_slot(&req.slot)?;
+        let triggered_at = req.triggered_at.unwrap_or_else(|| self.clock.now_utc());
         let candidates = self.load_cron_candidates(req).await?;
         let mut resp = CronSyncResponse {
             slot: slot.as_str().to_owned(),
@@ -289,71 +290,163 @@ impl SyncService {
 
         for user in candidates {
             resp.processed_users += 1;
-            if req.target_uids.is_none()
-                && !logic::is_user_due_for_cron_slot(&user, slot, req.triggered_at)
-            {
-                resp.skipped += 1;
-                resp.results.push(CronUserResultDto {
-                    uid: user.uid.as_str().to_owned(),
-                    status: "skipped".to_owned(),
-                    job_id: None,
-                });
-                continue;
-            }
-            let sync_req = TriggerSyncRequest {
-                start_date: None,
-                end_date: None,
-                backfill_days: Some(3),
-                include_fit_streams: Some(true),
-            };
-            match self
-                .run_sync_internal(&user.uid, slot.to_trigger(), &sync_req, correlation_id)
-                .await
-            {
-                Ok(job_resp) => {
-                    let tz = logic::parse_user_tz(&user.profile.timezone);
-                    let local_slot = logic::compute_local_cron_slot(req.triggered_at, tz);
-                    let _ = self
-                        .user_dir
-                        .update_cron_watermark(&user.uid, &local_slot, self.clock.now_utc())
-                        .await;
-                    if job_resp.status == "partial" {
-                        resp.partial += 1;
-                    } else {
-                        resp.succeeded += 1;
-                    }
-                    resp.results.push(CronUserResultDto {
-                        uid: user.uid.as_str().to_owned(),
-                        status: job_resp.status,
-                        job_id: Some(job_resp.job_id),
-                    });
-                }
-                Err(SyncError::Conflict(_)) => {
+            let trigger = if req.target_uids.is_none() {
+                let Some(matched) =
+                    logic::matching_trigger_for_cron_slot(&user, slot, triggered_at)
+                else {
                     resp.skipped += 1;
                     resp.results.push(CronUserResultDto {
                         uid: user.uid.as_str().to_owned(),
                         status: "skipped".to_owned(),
                         job_id: None,
                     });
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        uid = %user.uid,
-                        correlationId = %correlation_id,
-                        error = %err,
-                        "cron sync failed for user"
-                    );
-                    resp.failed += 1;
-                    resp.results.push(CronUserResultDto {
-                        uid: user.uid.as_str().to_owned(),
-                        status: "failed".to_owned(),
-                        job_id: None,
-                    });
-                }
-            }
+                    continue;
+                };
+                matched
+            } else {
+                slot.to_trigger()
+            };
+            let tz = logic::parse_user_tz(&user.profile.timezone);
+            let today = self.clock.today_in_tz(tz);
+            let backfill_days = self
+                .resolve_cron_backfill_days(&user.uid, today, correlation_id)
+                .await;
+            let sync_req = TriggerSyncRequest {
+                start_date: None,
+                end_date: None,
+                backfill_days: Some(backfill_days),
+                include_fit_streams: Some(true),
+            };
+            let outcome = self
+                .run_sync_internal(&user.uid, trigger, &sync_req, correlation_id)
+                .await;
+            self.record_cron_user_outcome(
+                &mut resp,
+                &user.uid,
+                tz,
+                triggered_at,
+                correlation_id,
+                outcome,
+            )
+            .await;
         }
         resp.duration_ms = i64::try_from(batch_start.elapsed().as_millis()).unwrap_or(i64::MAX);
         Ok(resp)
+    }
+
+    async fn record_cron_user_outcome(
+        &self,
+        resp: &mut CronSyncResponse,
+        uid: &UserId,
+        tz: chrono_tz::Tz,
+        triggered_at: DateTime<Utc>,
+        correlation_id: &str,
+        outcome: Result<SyncJobResponse, SyncError>,
+    ) {
+        match outcome {
+            Ok(job_resp) => {
+                let local_slot = logic::compute_local_cron_slot(triggered_at, tz);
+                let _ = self
+                    .user_dir
+                    .update_cron_watermark(uid, &local_slot, self.clock.now_utc())
+                    .await;
+                if job_resp.status == "partial" {
+                    resp.partial += 1;
+                } else {
+                    resp.succeeded += 1;
+                }
+                resp.results.push(CronUserResultDto {
+                    uid: uid.as_str().to_owned(),
+                    status: job_resp.status,
+                    job_id: Some(job_resp.job_id),
+                });
+            }
+            Err(SyncError::Conflict(_)) => {
+                resp.skipped += 1;
+                resp.results.push(CronUserResultDto {
+                    uid: uid.as_str().to_owned(),
+                    status: "skipped".to_owned(),
+                    job_id: None,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    uid = %uid,
+                    correlationId = %correlation_id,
+                    error = %err,
+                    "cron sync failed for user"
+                );
+                resp.failed += 1;
+                resp.results.push(CronUserResultDto {
+                    uid: uid.as_str().to_owned(),
+                    status: "failed".to_owned(),
+                    job_id: None,
+                });
+            }
+        }
+    }
+
+    async fn resolve_manual_backfill_days(
+        &self,
+        uid: &UserId,
+        today: NaiveDate,
+        correlation_id: &str,
+    ) -> u32 {
+        let lookback_start =
+            today - Duration::days(i64::from(logic::INITIAL_SYNC_BACKFILL_DAYS) - 1);
+        match self
+            .telemetry_repo
+            .list_wellness(uid, lookback_start, today)
+            .await
+        {
+            Ok(days) if days.len() < logic::MIN_BASELINE_WELLNESS_DAYS => {
+                tracing::info!(
+                    uid = %uid,
+                    correlationId = %correlation_id,
+                    existing_wellness_days = days.len(),
+                    backfill_days = logic::INITIAL_SYNC_BACKFILL_DAYS,
+                    "expanding initial manual sync backfill to build 28d baseline"
+                );
+                logic::INITIAL_SYNC_BACKFILL_DAYS
+            }
+            Ok(_) => logic::DEFAULT_SYNC_BACKFILL_DAYS,
+            Err(err) => {
+                tracing::warn!(
+                    uid = %uid,
+                    correlationId = %correlation_id,
+                    error = %err,
+                    "failed checking wellness baseline depth; falling back to default 7d backfill"
+                );
+                logic::DEFAULT_SYNC_BACKFILL_DAYS
+            }
+        }
+    }
+
+    async fn resolve_cron_backfill_days(
+        &self,
+        uid: &UserId,
+        today: NaiveDate,
+        correlation_id: &str,
+    ) -> u32 {
+        let lookback_start =
+            today - Duration::days(i64::from(logic::INITIAL_SYNC_BACKFILL_DAYS) - 1);
+        match self
+            .telemetry_repo
+            .list_wellness(uid, lookback_start, today)
+            .await
+        {
+            Ok(days) if days.is_empty() => 14,
+            Ok(_) => 3,
+            Err(err) => {
+                tracing::warn!(
+                    uid = %uid,
+                    correlationId = %correlation_id,
+                    error = %err,
+                    "failed checking wellness history before cron sync; defaulting to 3d backfill"
+                );
+                3
+            }
+        }
     }
 
     async fn load_cron_candidates(
@@ -394,7 +487,22 @@ impl SyncService {
             .as_ref()
             .map_or(GarminRegion::Global, |u| u.settings.garmin_region);
         let today = self.clock.today_in_tz(tz);
-        let (start_date, end_date) = logic::resolve_sync_date_range(req, today)?;
+        let effective_req = if trigger == SyncTrigger::Manual
+            && req.start_date.is_none()
+            && req.end_date.is_none()
+            && req.backfill_days.is_none()
+        {
+            let backfill_days = self
+                .resolve_manual_backfill_days(uid, today, correlation_id)
+                .await;
+            TriggerSyncRequest {
+                backfill_days: Some(backfill_days),
+                ..req.clone()
+            }
+        } else {
+            req.clone()
+        };
+        let (start_date, end_date) = logic::resolve_sync_date_range(&effective_req, today)?;
 
         let job_id = SyncJobId::new(Uuid::new_v4().to_string())
             .map_err(|err| SyncError::Internal(anyhow::anyhow!("invalid job id: {err}")))?;
@@ -1473,5 +1581,206 @@ mod tests {
                 .await,
             Err(SyncError::Conflict(_))
         ));
+    }
+
+    fn stub_wellness_day(date: NaiveDate, now: DateTime<Utc>) -> switchback_domain::DailyWellness {
+        switchback_domain::DailyWellness {
+            date,
+            sleep: None,
+            hrv: None,
+            rhr_bpm: Some(50),
+            body_battery: None,
+            stress: None,
+            spo2: None,
+            weight_kg: None,
+            steps: Some(8000),
+            hydration_ml: None,
+            active_kcal: None,
+            vo2_max: None,
+            fitness_age: None,
+            total_daily_tss: 0.0,
+            readiness: None,
+            sources: vec!["mock".to_owned()],
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manual_sync_expands_initial_backfill_and_respects_warm_baseline_and_explicit_days()
+     {
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+        let clock = Arc::new(FixedClock::new(now));
+        let uid = UserId::new("athlete-bf").unwrap();
+        let mut user = User::new_with_defaults(
+            uid.clone(),
+            "bf@switchback.local",
+            "Alex".to_owned(),
+            AuthMode::Firebase,
+            now,
+        );
+        user.profile.timezone = "UTC".to_owned();
+        let mut map = BTreeMap::new();
+        map.insert(uid.clone(), user);
+
+        let tel_empty = Arc::new(MockTelemetryRepo::new());
+        let svc_empty = SyncService::new(SyncServiceDeps {
+            repo: Arc::new(MockSyncRepo::new()),
+            telemetry_repo: tel_empty,
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map.clone()),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock: clock.clone(),
+        });
+
+        let initial = svc_empty
+            .trigger_manual_sync(&uid, &TriggerSyncRequest::default(), "cid-init")
+            .await
+            .unwrap();
+        let today = now.date_naive();
+        assert_eq!(initial.date_range.end_date, today);
+        assert_eq!(
+            initial.date_range.start_date,
+            today - Duration::days(i64::from(logic::INITIAL_SYNC_BACKFILL_DAYS) - 1)
+        );
+
+        let explicit = svc_empty
+            .trigger_manual_sync(
+                &uid,
+                &TriggerSyncRequest {
+                    backfill_days: Some(5),
+                    ..TriggerSyncRequest::default()
+                },
+                "cid-explicit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit.date_range.start_date, today - Duration::days(4));
+
+        // Seed 28 wellness days -> subsequent default manual sync drops back to 7 days.
+        let tel_warm = Arc::new(MockTelemetryRepo::new());
+        for offset in 0..28 {
+            let day = today - Duration::days(offset);
+            tel_warm
+                .upsert_wellness_partial(&uid, &stub_wellness_day(day, now))
+                .await
+                .unwrap();
+        }
+        let svc_warm = SyncService::new(SyncServiceDeps {
+            repo: Arc::new(MockSyncRepo::new()),
+            telemetry_repo: tel_warm,
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock,
+        });
+
+        let warm = svc_warm
+            .trigger_manual_sync(&uid, &TriggerSyncRequest::default(), "cid-warm")
+            .await
+            .unwrap();
+        assert_eq!(warm.date_range.end_date, today);
+        assert_eq!(
+            warm.date_range.start_date,
+            today - Duration::days(i64::from(logic::DEFAULT_SYNC_BACKFILL_DAYS) - 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cron_sync_uses_14d_when_empty_and_3d_when_history_exists_with_auto_trigger() {
+        // 13:00 UTC == 20:00 Asia/Jakarta (evening window).
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 13, 0, 0).unwrap();
+        let today = now.date_naive();
+        let clock = Arc::new(FixedClock::new(now));
+        let uid = UserId::new("athlete-cron").unwrap();
+        let mut user = User::new_with_defaults(
+            uid.clone(),
+            "cron@switchback.local",
+            "Alex".to_owned(),
+            AuthMode::Firebase,
+            now,
+        );
+        user.profile.timezone = "Asia/Jakarta".to_owned();
+        user.settings.evening_sync_time = "20:00".to_owned();
+        user.settings.auto_sync_enabled = true;
+        let mut map = BTreeMap::new();
+        map.insert(uid.clone(), user);
+
+        let sync_repo = Arc::new(MockSyncRepo::new());
+        let tel_repo = Arc::new(MockTelemetryRepo::new());
+        let svc = SyncService::new(SyncServiceDeps {
+            repo: sync_repo.clone(),
+            telemetry_repo: tel_repo.clone(),
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map.clone()),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock: clock.clone(),
+        });
+
+        let first = svc
+            .run_cron_sync(
+                &CronSyncRequest {
+                    slot: "auto".to_owned(),
+                    triggered_at: None,
+                    target_uids: None,
+                },
+                "cid-cron-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.succeeded + first.partial, 1);
+        let first_job_id = first.results[0].job_id.as_deref().unwrap();
+        let first_job = svc.get_job(&uid, first_job_id).await.unwrap();
+        assert_eq!(first_job.trigger, "cron_evening");
+        assert_eq!(first_job.date_range.start_date, today - Duration::days(13));
+
+        // Next run with existing synced days uses the fast 3-day cron window.
+        let second_repo = Arc::new(MockSyncRepo::new());
+        let svc_warm = SyncService::new(SyncServiceDeps {
+            repo: second_repo,
+            telemetry_repo: tel_repo,
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock,
+        });
+        let second = svc_warm
+            .run_cron_sync(
+                &CronSyncRequest {
+                    slot: "evening".to_owned(),
+                    triggered_at: None,
+                    target_uids: None,
+                },
+                "cid-cron-2",
+            )
+            .await
+            .unwrap();
+        let second_job_id = second.results[0].job_id.as_deref().unwrap();
+        let second_job = svc_warm.get_job(&uid, second_job_id).await.unwrap();
+        assert_eq!(second_job.date_range.start_date, today - Duration::days(2));
     }
 }

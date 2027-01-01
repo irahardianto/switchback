@@ -1,0 +1,192 @@
+<svg width="1200" height="320" viewBox="0 0 1200 320" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="sb-banner-dark-title sb-banner-dark-desc">
+  <title id="sb-banner-dark-title">Switchback — Rise through every turn.</title>
+  <desc id="sb-banner-dark-desc">Dark-mode nocturnal alpine-survey banner for Switchback featuring subtle slate elevation contours, a geometric alpine sage switchback ascent path with waypoint markers, and crisp light typography.</desc>
+
+  <defs>
+    <clipPath id="sb-frame-dark">
+      <rect x="0.5" y="0.5" width="1199" height="319" rx="12" />
+    </clipPath>
+    <linearGradient id="sb-elevation-wash-dark" x1="620" y1="264" x2="1120" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34A37E" stop-opacity="0" />
+      <stop offset="100%" stop-color="#34A37E" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="sb-path-fade-dark" x1="678" y1="222" x2="1052" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#298C6C" />
+      <stop offset="100%" stop-color="#34A37E" />
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#sb-frame-dark)">
+    <!-- Nocturnal slate canvas -->
+    <rect x="0" y="0" width="1200" height="320" fill="#0F1418" />
+
+    <!-- Subtle diagonal ridge tint (full width so there is zero vertical seam) -->
+    <rect x="0" y="0" width="1200" height="264" fill="url(#sb-elevation-wash-dark)" />
+
+    <!-- Subtle alpine-survey hairline coordinate grid -->
+    <g stroke="#1F2933" stroke-width="1" opacity="0.8">
+      <line x1="300" y1="0" x2="300" y2="264" stroke-dasharray="2 8" />
+      <line x1="600" y1="0" x2="600" y2="264" stroke-dasharray="2 8" />
+      <line x1="900" y1="0" x2="900" y2="264" stroke-dasharray="2 8" />
+      <line x1="0" y1="88" x2="1200" y2="88" stroke-dasharray="2 10" opacity="0.65" />
+      <line x1="0" y1="176" x2="1200" y2="176" stroke-dasharray="2 10" opacity="0.65" />
+    </g>
+
+    <!-- Bottom-left receding contour echoes -->
+    <g fill="none" stroke="#34A37E" stroke-opacity="0.08" stroke-width="1">
+      <path d="M-40 242 C24 236 86 248 152 272" />
+      <path d="M-40 218 C36 212 114 230 198 268" />
+      <path d="M-40 194 C50 188 142 214 242 264" stroke-dasharray="2 9" />
+    </g>
+
+    <!-- Primary topographic elevation contours rising toward summit (1052, 70) -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M510 264 C558 214 636 184 714 148 C796 110 882 48 972 -12" stroke="#1F2933" stroke-width="1.25" />
+      <path d="M558 264 C612 208 698 182 778 142 C858 102 938 42 1030 -16" stroke="#34A37E" stroke-opacity="0.12" stroke-width="1" />
+      <path d="M608 264 C668 206 756 184 842 140 C924 98 996 42 1094 -18" stroke="#1F2933" stroke-width="1.25" stroke-dasharray="3 8" />
+      <path d="M664 264 C724 208 814 190 902 144 C984 102 1054 44 1152 -16" stroke="#34A37E" stroke-opacity="0.15" stroke-width="1" />
+      <path d="M726 264 C790 216 882 202 962 152 C1040 104 1104 54 1216 6" stroke="#1F2933" stroke-width="1.25" />
+      <path d="M798 264 C862 224 946 212 1022 164 C1094 118 1148 80 1216 52" stroke="#34A37E" stroke-opacity="0.14" stroke-width="1" />
+      <path d="M882 264 C942 232 1018 222 1084 180 C1142 142 1178 120 1216 104" stroke="#1F2933" stroke-width="1.2" stroke-dasharray="2 8" />
+      <path d="M978 264 C1028 242 1092 234 1144 204 C1176 186 1198 176 1218 166" stroke="#34A37E" stroke-opacity="0.10" stroke-width="1" />
+      <!-- Closed concentric ridge loops framing the summit pass -->
+      <path d="M926 108 C948 56 1002 28 1060 28 C1116 28 1158 54 1168 94 C1178 132 1148 168 1098 176 C1042 184 964 166 936 138 C924 126 920 118 926 108 Z" stroke="#34A37E" stroke-opacity="0.15" stroke-width="1" />
+      <path d="M968 92 C984 58 1020 44 1058 44 C1096 44 1126 60 1130 88 C1134 114 1110 136 1076 138 C1034 140 982 124 968 104 C964 98 965 96 968 92 Z" stroke="#34A37E" stroke-opacity="0.21" stroke-width="1" stroke-dasharray="2 6" />
+      <path d="M1006 82 C1018 64 1038 56 1058 56 C1078 56 1094 66 1096 80 C1098 94 1082 106 1060 106 C1034 106 1012 96 1006 82 Z" stroke="#34A37E" stroke-opacity="0.28" stroke-width="1" />
+    </g>
+
+    <!-- Inline contour elevation numerals -->
+    <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#7B8794" opacity="0.72" letter-spacing="0.06em">
+      <text x="614" y="198" transform="rotate(-24 614 198)">1400</text>
+      <text x="742" y="172" transform="rotate(-24 742 172)">1800</text>
+      <text x="880" y="142" transform="rotate(-25 880 142)">2200</text>
+      <text x="1116" y="48">2600</text>
+    </g>
+
+    <!-- Registration crosshair ticks -->
+    <g stroke="#323F4B" stroke-width="1.2">
+      <path d="M24 28 H36 M30 22 V34" />
+      <path d="M1164 28 H1176 M1170 22 V34" />
+      <path d="M24 236 H36 M30 230 V242" />
+      <path d="M1164 236 H1176 M1170 230 V242" />
+    </g>
+
+    <!-- Topographic Switchback Ascent Path -->
+    <g>
+      <!-- Geometric outer casing (crisp stroke, zero neon blur) -->
+      <path
+        d="M678 222 L908 192 C942 188 942 160 908 156 L748 134 C714 130 714 102 748 98 L934 76 C974 71 1014 70 1052 70"
+        stroke="#34A37E"
+        stroke-opacity="0.14"
+        stroke-width="11"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+      <!-- Luminous alpine sage primary path -->
+      <path
+        d="M678 222 L908 192 C942 188 942 160 908 156 L748 134 C714 130 714 102 748 98 L934 76 C974 71 1014 70 1052 70"
+        stroke="url(#sb-path-fade-dark)"
+        stroke-width="3"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+
+      <!-- Subtle dotted vertical/horizontal elevation leader markers -->
+      <g stroke="#34A37E" stroke-opacity="0.34" stroke-width="1" stroke-dasharray="2 3">
+        <line x1="678" y1="227" x2="678" y2="239" />
+        <line x1="938" y1="174" x2="964" y2="174" />
+        <line x1="718" y1="114" x2="692" y2="114" />
+        <line x1="1052" y1="57" x2="1052" y2="48" />
+      </g>
+
+      <!-- Base waypoint -->
+      <circle cx="678" cy="222" r="8" fill="#34A37E" fill-opacity="0.16" />
+      <circle cx="678" cy="222" r="4.5" fill="#0F1418" stroke="#34A37E" stroke-width="2.2" />
+
+      <!-- Mid hairpin waypoints -->
+      <circle cx="933.5" cy="174" r="4" fill="#0F1418" stroke="#34A37E" stroke-width="2" />
+      <circle cx="722.5" cy="114" r="4" fill="#0F1418" stroke="#34A37E" stroke-width="2" />
+      <circle cx="842" cy="87" r="2.8" fill="#0F1418" stroke="#34A37E" stroke-width="1.8" />
+
+      <!-- Summit pass beacon -->
+      <circle cx="1052" cy="70" r="14" fill="#34A37E" fill-opacity="0.12" stroke="#34A37E" stroke-opacity="0.34" stroke-width="1" />
+      <circle cx="1052" cy="70" r="8" fill="#0F1418" stroke="#34A37E" stroke-width="1.5" />
+      <circle cx="1052" cy="70" r="4" fill="#34A37E" />
+
+      <!-- Monospace waypoint telemetry callouts -->
+      <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" letter-spacing="0.08em">
+        <text x="678" y="251" text-anchor="middle" fill="#9AA5B1">BASE 1,420M</text>
+        <text x="970" y="177" fill="#7B8794">T1 · 1,780M</text>
+        <text x="686" y="117" text-anchor="end" fill="#7B8794">T2 · 2,140M</text>
+        <text x="1052" y="42" text-anchor="middle" fill="#34A37E" font-weight="600">PASS 2,640M</text>
+      </g>
+    </g>
+
+    <!-- Brand mark (exact SwitchbackLogo.vue geometry scaled 1.5x) -->
+    <g transform="translate(68, 70) scale(1.5)">
+      <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="#162823" stroke="#28463D" stroke-width="0.85" />
+      <path d="M5 23 C10 21 15 24 27 19" stroke="#34A37E" stroke-opacity="0.28" stroke-width="1" />
+      <path d="M5 13 C12 10 18 14 27 8.5" stroke="#34A37E" stroke-opacity="0.28" stroke-width="1" />
+      <path d="M8.5 24 L18.5 18.5 C20.2 17.6 20.2 15.2 18.5 14.3 L13.5 11.7 C11.8 10.8 11.8 8.4 13.5 7.5 L22 7.5" stroke="#34A37E" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="22.5" cy="7.5" r="2" fill="#34A37E" />
+    </g>
+
+    <!-- Primary Editorial Wordmark -->
+    <text
+      x="132"
+      y="108"
+      font-family="'Instrument Sans', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+      font-size="40"
+      font-weight="700"
+      letter-spacing="5.5"
+      fill="#F3F4F6"
+    >SWITCHBACK</text>
+
+    <!-- Brand accent rule -->
+    <rect x="68" y="140" width="44" height="2.5" rx="1.25" fill="#34A37E" />
+
+    <!-- Tagline -->
+    <text
+      x="68"
+      y="174"
+      font-family="'Plus Jakarta Sans', 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+      font-size="20"
+      font-weight="400"
+      letter-spacing="0.2"
+      fill="#9AA5B1"
+    >Rise through every turn.</text>
+
+    <!-- Concise engineering sublabel -->
+    <text
+      x="68"
+      y="206"
+      font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+      font-size="11"
+      font-weight="500"
+      letter-spacing="1.2"
+      fill="#7B8794"
+    >ADAPTIVE ENDURANCE  ·  DETERMINISTIC ENGINE  ·  4-LANE AI</text>
+
+    <!-- Bottom survey telemetry strip -->
+    <line x1="0" y1="264" x2="1200" y2="264" stroke="#1F2933" stroke-width="1" />
+    <rect x="0" y="264.5" width="1200" height="55.5" fill="#131A20" fill-opacity="0.72" />
+
+    <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="0.9" fill="#7B8794">
+      <text x="68" y="296">SURVEY 01  ·  VDOT / FTP / CSS  ·  CTL · ATL · TSB · ACWR</text>
+      <text x="692" y="296" text-anchor="middle">INT. 200M  ·  SG-ASIA-SE1</text>
+    </g>
+
+    <!-- Semantic recovery state legend -->
+    <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="0.9" fill="#9AA5B1">
+      <circle cx="956" cy="292.5" r="3.5" fill="#34A37E" />
+      <text x="966" y="296">READY</text>
+      <circle cx="1024" cy="292.5" r="3.5" fill="#E09132" />
+      <text x="1034" y="296">STRAIN</text>
+      <circle cx="1096" cy="292.5" r="3.5" fill="#E05D57" />
+      <text x="1106" y="296">REST</text>
+    </g>
+  </g>
+
+  <!-- Crisp outer hairline frame -->
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="12" stroke="#1F2933" stroke-width="1" />
+</svg>

@@ -93,8 +93,8 @@ jobs:
       contents: read
       id-token: write
     env:
-      GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
-      ARTIFACT_REPO: ${{ vars.ARTIFACT_REGISTRY_REPO || 'switchback' }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'asia-southeast1' }}
+      ARTIFACT_REPO: ${{ vars.ARTIFACT_REGISTRY_REPO || 'switchback-backend' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

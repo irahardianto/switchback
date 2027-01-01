@@ -1,0 +1,18 @@
+{
+  "name": "@switchback/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "type-check": "tsc --noEmit",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^24.19.5",
+    "typescript": "^6.0.3"
+  }
+}

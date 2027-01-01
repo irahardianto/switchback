@@ -1,0 +1,206 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { ApiClient, RequestOptions } from '@/lib/apiClient';
+import { createBackendDashboardApi } from './backend';
+
+function createStubClient() {
+  const get = vi.fn<(path: string, options?: RequestOptions) => Promise<unknown>>();
+  const post =
+    vi.fn<(path: string, body?: unknown, options?: RequestOptions) => Promise<unknown>>();
+  const put = vi.fn<(path: string, body?: unknown, options?: RequestOptions) => Promise<unknown>>();
+  const patch =
+    vi.fn<(path: string, body?: unknown, options?: RequestOptions) => Promise<unknown>>();
+  const del = vi
+    .fn<(path: string, options?: RequestOptions) => Promise<void>>()
+    .mockResolvedValue(undefined);
+  const postForm =
+    vi.fn<(path: string, formData: FormData, options?: RequestOptions) => Promise<unknown>>();
+  const openStream = vi.fn<ApiClient['openStream']>();
+
+  const client: ApiClient = {
+    get: <T>(path: string, options?: RequestOptions) =>
+      (options !== undefined ? get(path, options) : get(path)) as Promise<T>,
+    post: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+      (options !== undefined ? post(path, body, options) : post(path, body)) as Promise<T>,
+    put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+      (options !== undefined ? put(path, body, options) : put(path, body)) as Promise<T>,
+    patch: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+      (options !== undefined ? patch(path, body, options) : patch(path, body)) as Promise<T>,
+    delete: (path: string, options?: RequestOptions) =>
+      options !== undefined ? del(path, options) : del(path),
+    postForm: <T>(path: string, formData: FormData, options?: RequestOptions) =>
+      (options !== undefined
+        ? postForm(path, formData, options)
+        : postForm(path, formData)) as Promise<T>,
+    openStream: (path: string, body: unknown, options?: RequestOptions) =>
+      options !== undefined ? openStream(path, body, options) : openStream(path, body),
+  };
+
+  return { client, get, post };
+}
+
+describe('createBackendDashboardApi', () => {
+  it('fetches and parses unified schedule with completed activity duration_min via Zod', async () => {
+    const { client, get } = createStubClient();
+    get.mockResolvedValue({
+      start_date: '2026-12-28',
+      end_date: '2027-01-03',
+      weekly_budget_load: 420,
+      weekly_planned_load: 395,
+      weekly_completed_load: 212.5,
+      days: [
+        {
+          date: '2026-12-29',
+          readiness_score: 72,
+          daily_budget_load: 65,
+          planned_load: 55,
+          completed_load: 52,
+          has_conflict: false,
+          conflict_reason: null,
+          sessions: [],
+          completed_activities: [
+            {
+              activity_id: 'act-101',
+              sport: 'running',
+              name: 'Morning Easy Run',
+              duration_min: 48,
+              training_load: 52,
+            },
+          ],
+        },
+      ],
+    });
+
+    const api = createBackendDashboardApi(client);
+    const schedule = await api.getSchedule();
+
+    expect(schedule.weekly_budget_load).toBe(420);
+    expect(schedule.days[0]?.completed_activities[0]?.duration_min).toBe(48);
+    expect(get).toHaveBeenCalledWith('/api/v1/plans/schedule', { query: {} });
+  });
+
+  it('accepts proposals containing null optional fields and nullish session_id inside diff snapshots', async () => {
+    const { client, get } = createStubClient();
+    const baseProposal = {
+      proposal_id: 'prop-coach-1',
+      status: 'pending',
+      trigger: 'coach',
+      severity: 'rest',
+      title: 'Swap to easy run',
+      situational_brief: 'HRV dipped.',
+      rationale: 'Keep load controlled.',
+      recommended_action: 'swap_rest',
+      decision_layer: 'mock',
+      risk_scores: {
+        overtraining_risk: 0.85,
+        missed_key_session: 0.15,
+        schedule_conflict: 0.3,
+        confidence: 0.82,
+      },
+      affected_plan_ids: ['plan-1'],
+      diffs: [
+        {
+          diff_id: 'diff-1',
+          operation: 'add_session',
+          plan_id: 'plan-1',
+          plan_priority: 'primary',
+          session_id: null,
+          before: null,
+          after: {
+            date: null,
+            title: 'Easy Aerobic Zone 2',
+            intensity: 'easy',
+            planned_duration_min: 35,
+            planned_load: null,
+          },
+        },
+        {
+          diff_id: 'diff-2',
+          operation: 'add_session',
+          plan_id: 'plan-1',
+          plan_priority: 'supporting',
+          before: null,
+          after: {
+            date: '2027-01-01',
+            title: 'Mobility Flow',
+            intensity: 'recovery',
+            planned_duration_min: 20,
+            planned_load: 8,
+          },
+        },
+      ],
+      escalated_conversation_id: null,
+      decision_note: null,
+      decided_at: null,
+      expires_at: '2027-01-01T10:59:59Z',
+      created_at: '2026-12-31T08:10:03Z',
+      updated_at: '2026-12-31T08:10:03Z',
+    };
+    get.mockResolvedValue({
+      items: [baseProposal],
+      next_cursor: null,
+      has_more: false,
+      total_count: 1,
+    });
+
+    const api = createBackendDashboardApi(client);
+    const res = await api.listPendingProposals();
+
+    expect(res.items[0]?.diffs[0]?.session_id).toBeNull();
+    expect(res.items[0]?.diffs[1]?.session_id).toBeUndefined();
+    expect(res.items[0]?.diffs[0]?.after?.date).toBeNull();
+    expect(res.items[0]?.diffs[0]?.after?.planned_load).toBeNull();
+
+    get.mockResolvedValueOnce({
+      items: [{ ...baseProposal, severity: 'positive' }],
+      next_cursor: null,
+      has_more: false,
+      total_count: 1,
+    });
+    await expect(api.listPendingProposals()).rejects.toThrow();
+
+    get.mockResolvedValueOnce({
+      items: [{ ...baseProposal, expires_at: null }],
+      next_cursor: null,
+      has_more: false,
+      total_count: 1,
+    });
+    await expect(api.listPendingProposals()).rejects.toThrow();
+  });
+
+  it('rejects malformed sync status payloads at boundary', async () => {
+    const { client, get } = createStubClient();
+    get.mockResolvedValue({ is_running: 'nope' });
+
+    const api = createBackendDashboardApi(client);
+    await expect(api.getSyncStatus()).rejects.toThrow();
+  });
+
+  it('triggers manual sync and accepts proposals via REST endpoints', async () => {
+    const { client, post } = createStubClient();
+    post.mockResolvedValueOnce({
+      job_id: 'sync-1',
+      trigger: 'manual',
+      provider: 'garmin_personal_api',
+      status: 'completed',
+      started_at: '2026-12-31T08:10:00Z',
+      completed_at: '2026-12-31T08:10:03Z',
+      duration_ms: 3000,
+      date_range: { start_date: '2026-12-24', end_date: '2026-12-31' },
+      counts: {
+        wellness_days_upserted: 7,
+        activities_upserted: 2,
+        streams_parsed: 2,
+        benchmarks_updated: 1,
+        proposals_created: 1,
+      },
+      triage: null,
+      warnings: [],
+      error_message: null,
+    });
+
+    const api = createBackendDashboardApi(client);
+    const syncJob = await api.triggerSync({ backfill_days: 7 });
+    expect(syncJob.status).toBe('completed');
+    expect(post).toHaveBeenCalledWith('/api/v1/sync', { backfill_days: 7 });
+  });
+});

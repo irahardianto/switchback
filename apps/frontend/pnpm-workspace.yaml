@@ -1,0 +1,5 @@
+allowBuilds:
+  '@firebase/util': false
+  protobufjs: false
+minimumReleaseAgeExclude:
+  - eslint-config-prettier@10.3.0

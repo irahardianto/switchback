@@ -1,0 +1,104 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/switchback-domain",
+    "crates/switchback-engine",
+    "crates/switchback-providers",
+    "crates/switchback-ai",
+    "crates/switchback-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+switchback-domain = { path = "crates/switchback-domain" }
+switchback-engine = { path = "crates/switchback-engine" }
+switchback-providers = { path = "crates/switchback-providers" }
+switchback-ai = { path = "crates/switchback-ai" }
+
+# HTTP / Async runtime
+axum = { version = "0.8", features = ["macros", "multipart"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = [
+    "trace",
+    "cors",
+    "timeout",
+    "request-id",
+    "limit",
+    "compression-gzip",
+    "catch-panic",
+    "sensitive-headers",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+
+# Serialization & Error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+
+# Observability (CRITICAL: no default features on opentelemetry-otlp!)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+tracing-opentelemetry = "0.34"
+opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", features = [
+    "rt-tokio",
+    "trace",
+    "metrics",
+    "experimental_trace_batch_span_processor_with_async_runtime",
+    "experimental_metrics_periodicreader_with_async_runtime",
+] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+    "http-proto",
+    "reqwest-client",
+    "reqwest-rustls",
+    "trace",
+    "metrics",
+] }
+
+# HTTP client & TLS (strictly rustls, no OpenSSL / protoc)
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "gzip",
+    "rustls",
+] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+url = "2"
+
+# Crypto & Auth
+aes-gcm = "0.11"
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+base64 = "0.22"
+rand = "0.9"
+zeroize = { version = "1", features = ["derive"] }
+
+# FIT & Domain types
+fitparser = "0.12"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+
+# Validation & OpenAPI
+utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
+validator = { version = "0.21", features = ["derive"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

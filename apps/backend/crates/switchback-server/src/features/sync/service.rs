@@ -1,0 +1,1477 @@
+//! Synchronous bounded sync orchestration service for manual and scheduled runs.
+//!
+//! Executes strictly inside the HTTP request lifecycle (Cloud Run `min=0` safety — zero detached
+//! post-response `tokio::spawn` tasks).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use switchback_ai::{SystemOneClient, evaluate_sync_triage};
+use switchback_domain::{
+    Clock, GarminRegion, PhysioZones, PlannedWorkout, ProviderId, RecommendedAction,
+    RecoverySensitivity, SyncCounts, SyncJob, SyncJobId, SyncStatus, SyncTrigger, UserId,
+};
+use switchback_engine::{
+    DailyLoadPoint, FitImportContext, MatchConfig, ReadinessEvaluation, ReadinessInput,
+    build_benchmark_snapshots, build_readiness_snapshot, compute_load_series, default_hr_zones,
+    default_power_zones, derive_cycling_benchmarks, derive_general_health_benchmarks,
+    derive_running_benchmarks, derive_swimming_benchmarks, evaluate_readiness,
+    match_activities_to_workouts, parse_fit_or_zip,
+};
+use switchback_providers::{
+    ActivitySearchQuery, HealthDataProvider, ProviderCredentials, ProviderFactory,
+};
+use uuid::Uuid;
+
+use crate::config::{AiMode, ProviderMode};
+use crate::features::sync::error::SyncError;
+use crate::features::sync::logic;
+use crate::features::sync::models::{
+    CronSyncRequest, CronSyncResponse, CronUserResultDto, SyncHistoryQuery, SyncHistoryResponse,
+    SyncJobResponse, SyncJobSummary, SyncStatusResponse, SyncTriageSummaryDto, TriggerSyncRequest,
+};
+use crate::features::sync::repo::{
+    NoopProposalSink, NoopSyncReadinessPort, NoopUsageSink, NoopWorkoutsPort, SyncAiResolver,
+    SyncProposalSink, SyncReadinessPort, SyncRepo, SyncUsageDelta, SyncUsageSink,
+    SyncUserDirectory, SyncWorkoutsPort,
+};
+use crate::features::telemetry::TelemetryRepo;
+
+const MAX_SYNC_ACTIVITIES: usize = 200;
+const MAX_FIT_PARSES_PER_SYNC: usize = 10;
+
+/// Core constructor dependencies for [`SyncService`].
+pub struct SyncServiceDeps {
+    /// Sync lock and job audit repository.
+    pub repo: Arc<dyn SyncRepo>,
+    /// Telemetry repository for wellness, activities, streams, zones, and benchmarks.
+    pub telemetry_repo: Arc<dyn TelemetryRepo>,
+    /// User directory port for timezone, cron watermarks, and secret decryption.
+    pub user_dir: Arc<dyn SyncUserDirectory>,
+    /// Health provider factory (`mock` or live Garmin).
+    pub provider_factory: Arc<dyn ProviderFactory>,
+    /// Active health provider execution mode.
+    pub provider_mode: ProviderMode,
+    /// Active AI mode (`mock` or `live`).
+    pub ai_mode: AiMode,
+    /// Optional static Layer 2 System One triage client (used in mock mode or unit tests).
+    pub system_one: Option<Arc<dyn SystemOneClient>>,
+    /// Deterministic or system UTC clock.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// Constructor-injected sync orchestrator owning lease locking, provider fetches,
+/// deterministic engine recomputation, Layer 2 triage, and proposal emission.
+pub struct SyncService {
+    repo: Arc<dyn SyncRepo>,
+    telemetry_repo: Arc<dyn TelemetryRepo>,
+    user_dir: Arc<dyn SyncUserDirectory>,
+    provider_factory: Arc<dyn ProviderFactory>,
+    provider_mode: ProviderMode,
+    ai_mode: AiMode,
+    system_one: Option<Arc<dyn SystemOneClient>>,
+    ai_resolver: Option<Arc<dyn SyncAiResolver>>,
+    readiness_port: Arc<dyn SyncReadinessPort>,
+    clock: Arc<dyn Clock>,
+    proposal_sink: Arc<dyn SyncProposalSink>,
+    usage_sink: Arc<dyn SyncUsageSink>,
+    workouts_port: Arc<dyn SyncWorkoutsPort>,
+}
+
+struct SyncPipelineContext {
+    uid: UserId,
+    job: SyncJob,
+    include_fit_streams: bool,
+    sensitivity: RecoverySensitivity,
+    region: GarminRegion,
+    warnings: Vec<String>,
+    usage: SyncUsageDelta,
+    triage: Option<SyncTriageSummaryDto>,
+}
+
+struct PersistZonesInput<'a> {
+    end_date: NaiveDate,
+    now: DateTime<Utc>,
+    bio_zones: Option<PhysioZones>,
+    eval: &'a ReadinessEvaluation,
+    wellness: &'a [switchback_domain::DailyWellness],
+    activities: &'a [switchback_domain::Activity],
+    ctl_delta_28d: Option<f64>,
+}
+
+impl SyncService {
+    /// Constructs a new [`SyncService`] with no-op proposal, usage, and workout sinks by default.
+    #[must_use]
+    pub fn new(deps: SyncServiceDeps) -> Self {
+        Self {
+            repo: deps.repo,
+            telemetry_repo: deps.telemetry_repo,
+            user_dir: deps.user_dir,
+            provider_factory: deps.provider_factory,
+            provider_mode: deps.provider_mode,
+            ai_mode: deps.ai_mode,
+            system_one: deps.system_one,
+            ai_resolver: None,
+            readiness_port: Arc::new(NoopSyncReadinessPort),
+            clock: deps.clock,
+            proposal_sink: Arc::new(NoopProposalSink),
+            usage_sink: Arc::new(NoopUsageSink),
+            workouts_port: Arc::new(NoopWorkoutsPort),
+        }
+    }
+
+    /// Injects a per-user Layer 2 System One resolver (used in `AI_MODE=live`).
+    #[must_use]
+    pub fn with_ai_resolver(mut self, resolver: Arc<dyn SyncAiResolver>) -> Self {
+        self.ai_resolver = Some(resolver);
+        self
+    }
+
+    /// Injects the readiness port returning active life events for consistent scoring.
+    #[must_use]
+    pub fn with_readiness_port(mut self, port: Arc<dyn SyncReadinessPort>) -> Self {
+        self.readiness_port = port;
+        self
+    }
+
+    /// Injects the proposal sink used to emit adaptive plan proposals.
+    #[must_use]
+    pub fn with_proposal_sink(mut self, sink: Arc<dyn SyncProposalSink>) -> Self {
+        self.proposal_sink = sink;
+        self
+    }
+
+    /// Injects the usage sink recording atomic monthly token and sync counters.
+    #[must_use]
+    pub fn with_usage_sink(mut self, sink: Arc<dyn SyncUsageSink>) -> Self {
+        self.usage_sink = sink;
+        self
+    }
+
+    /// Injects the workouts port used for activity matching and triage diffs.
+    #[must_use]
+    pub fn with_workouts_port(mut self, port: Arc<dyn SyncWorkoutsPort>) -> Self {
+        self.workouts_port = port;
+        self
+    }
+
+    /// Runs a manual user-triggered sync synchronously inside the request lifecycle.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Conflict`] if an active lease exists, [`SyncError::Validation`] on
+    /// invalid date bounds, or provider/storage errors.
+    pub async fn trigger_manual_sync(
+        &self,
+        uid: &UserId,
+        req: &TriggerSyncRequest,
+        correlation_id: &str,
+    ) -> Result<SyncJobResponse, SyncError> {
+        self.run_sync_internal(uid, SyncTrigger::Manual, req, correlation_id)
+            .await
+    }
+
+    /// Returns current sync lease state, latest job summary, and next scheduled sync instants.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Storage`] on persistence failure.
+    pub async fn get_status(&self, uid: &UserId) -> Result<SyncStatusResponse, SyncError> {
+        let now = self.clock.now_utc();
+        let user = self.user_dir.get_user(uid).await?;
+        let tz_str = user.as_ref().map_or("UTC", |u| u.profile.timezone.as_str());
+        let tz = logic::parse_user_tz(tz_str);
+        let morning = user
+            .as_ref()
+            .map_or("04:00", |u| u.settings.morning_sync_time.as_str());
+        let evening = user
+            .as_ref()
+            .map_or("20:00", |u| u.settings.evening_sync_time.as_str());
+        let (next_morning_sync_at, next_evening_sync_at) =
+            logic::next_sync_instants(now, tz, morning, evening);
+
+        let lock = self.repo.get_lock(uid).await?;
+        let is_running = lock.is_some_and(|l| l.lease_expires_at > now);
+        let (latest_jobs, _, _, _) = self.repo.list_jobs(uid, 1, None).await?;
+        let last_job = latest_jobs.first().map(SyncJobSummary::from);
+        let last_ok = self.repo.get_last_successful_job(uid).await?;
+        let provider_connected = match self.provider_mode {
+            ProviderMode::Mock => true,
+            ProviderMode::Garmin => user.as_ref().is_some_and(|u| {
+                u.providers
+                    .get(&ProviderId::GarminPersonalApi)
+                    .is_some_and(|m| m.configured)
+            }),
+        };
+
+        Ok(SyncStatusResponse {
+            is_running,
+            provider: self.provider_name().to_owned(),
+            provider_mode: self.provider_mode.as_str().to_owned(),
+            provider_connected,
+            last_job,
+            last_successful_sync_at: last_ok.as_ref().and_then(|j| j.completed_at),
+            last_synced_date: last_ok.as_ref().map(|j| j.end_date),
+            next_morning_sync_at,
+            next_evening_sync_at,
+            timezone: tz.name().to_owned(),
+        })
+    }
+
+    /// Returns paginated sync job history ordered newest first.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::BadRequest`] on invalid cursor or storage error.
+    pub async fn get_history(
+        &self,
+        uid: &UserId,
+        query: &SyncHistoryQuery,
+    ) -> Result<SyncHistoryResponse, SyncError> {
+        let limit = usize::try_from(query.limit.unwrap_or(20))
+            .unwrap_or(20)
+            .clamp(1, 100);
+        let cursor = query
+            .cursor
+            .as_deref()
+            .map(logic::decode_job_cursor)
+            .transpose()?;
+        let (jobs, next_cur, has_more, total_count) =
+            self.repo.list_jobs(uid, limit, cursor.as_ref()).await?;
+        Ok(SyncHistoryResponse {
+            items: jobs.iter().map(SyncJobSummary::from).collect(),
+            next_cursor: next_cur.as_ref().map(logic::encode_job_cursor),
+            has_more,
+            total_count,
+        })
+    }
+
+    /// Returns full detail for a single sync job owned by `uid`.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::NotFound`] if missing or owned by another user.
+    pub async fn get_job(
+        &self,
+        uid: &UserId,
+        raw_job_id: &str,
+    ) -> Result<SyncJobResponse, SyncError> {
+        let job_id = SyncJobId::new(raw_job_id)
+            .map_err(|_| SyncError::NotFound("Sync job not found.".to_owned()))?;
+        let (job, triage) = self
+            .repo
+            .get_job(uid, &job_id)
+            .await?
+            .ok_or_else(|| SyncError::NotFound("Sync job not found.".to_owned()))?;
+        Ok(SyncJobResponse::from_job(&job, triage))
+    }
+
+    /// Executes a Cloud Scheduler batch sync honoring per-user timezones and hourly slot dedup.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Validation`] for invalid slot names or directory storage failure.
+    pub async fn run_cron_sync(
+        &self,
+        req: &CronSyncRequest,
+        correlation_id: &str,
+    ) -> Result<CronSyncResponse, SyncError> {
+        let batch_start = Instant::now();
+        let slot = logic::parse_cron_slot(&req.slot)?;
+        let candidates = self.load_cron_candidates(req).await?;
+        let mut resp = CronSyncResponse {
+            slot: slot.as_str().to_owned(),
+            processed_users: 0,
+            succeeded: 0,
+            partial: 0,
+            failed: 0,
+            skipped: 0,
+            duration_ms: 0,
+            results: Vec::new(),
+        };
+
+        for user in candidates {
+            resp.processed_users += 1;
+            if req.target_uids.is_none()
+                && !logic::is_user_due_for_cron_slot(&user, slot, req.triggered_at)
+            {
+                resp.skipped += 1;
+                resp.results.push(CronUserResultDto {
+                    uid: user.uid.as_str().to_owned(),
+                    status: "skipped".to_owned(),
+                    job_id: None,
+                });
+                continue;
+            }
+            let sync_req = TriggerSyncRequest {
+                start_date: None,
+                end_date: None,
+                backfill_days: Some(3),
+                include_fit_streams: Some(true),
+            };
+            match self
+                .run_sync_internal(&user.uid, slot.to_trigger(), &sync_req, correlation_id)
+                .await
+            {
+                Ok(job_resp) => {
+                    let tz = logic::parse_user_tz(&user.profile.timezone);
+                    let local_slot = logic::compute_local_cron_slot(req.triggered_at, tz);
+                    let _ = self
+                        .user_dir
+                        .update_cron_watermark(&user.uid, &local_slot, self.clock.now_utc())
+                        .await;
+                    if job_resp.status == "partial" {
+                        resp.partial += 1;
+                    } else {
+                        resp.succeeded += 1;
+                    }
+                    resp.results.push(CronUserResultDto {
+                        uid: user.uid.as_str().to_owned(),
+                        status: job_resp.status,
+                        job_id: Some(job_resp.job_id),
+                    });
+                }
+                Err(SyncError::Conflict(_)) => {
+                    resp.skipped += 1;
+                    resp.results.push(CronUserResultDto {
+                        uid: user.uid.as_str().to_owned(),
+                        status: "skipped".to_owned(),
+                        job_id: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        uid = %user.uid,
+                        correlationId = %correlation_id,
+                        error = %err,
+                        "cron sync failed for user"
+                    );
+                    resp.failed += 1;
+                    resp.results.push(CronUserResultDto {
+                        uid: user.uid.as_str().to_owned(),
+                        status: "failed".to_owned(),
+                        job_id: None,
+                    });
+                }
+            }
+        }
+        resp.duration_ms = i64::try_from(batch_start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Ok(resp)
+    }
+
+    async fn load_cron_candidates(
+        &self,
+        req: &CronSyncRequest,
+    ) -> Result<Vec<switchback_domain::User>, SyncError> {
+        if let Some(target_uids) = &req.target_uids {
+            let mut users = Vec::new();
+            for raw in target_uids {
+                if let Ok(uid) = UserId::new(raw)
+                    && let Some(user) = self.user_dir.get_user(&uid).await?
+                {
+                    users.push(user);
+                }
+            }
+            return Ok(users);
+        }
+        self.user_dir.list_cron_enabled_users().await
+    }
+
+    async fn run_sync_internal(
+        &self,
+        uid: &UserId,
+        trigger: SyncTrigger,
+        req: &TriggerSyncRequest,
+        correlation_id: &str,
+    ) -> Result<SyncJobResponse, SyncError> {
+        let timer = Instant::now();
+        let now = self.clock.now_utc();
+        let user = self.user_dir.get_user(uid).await?;
+        let tz = user.as_ref().map_or(chrono_tz::Tz::UTC, |u| {
+            logic::parse_user_tz(&u.profile.timezone)
+        });
+        let sensitivity = user.as_ref().map_or(RecoverySensitivity::Balanced, |u| {
+            u.settings.recovery_sensitivity
+        });
+        let region = user
+            .as_ref()
+            .map_or(GarminRegion::Global, |u| u.settings.garmin_region);
+        let today = self.clock.today_in_tz(tz);
+        let (start_date, end_date) = logic::resolve_sync_date_range(req, today)?;
+
+        let job_id = SyncJobId::new(Uuid::new_v4().to_string())
+            .map_err(|err| SyncError::Internal(anyhow::anyhow!("invalid job id: {err}")))?;
+        let job = SyncJob {
+            id: job_id,
+            trigger,
+            provider: self.provider_name().to_owned(),
+            status: SyncStatus::Running,
+            started_at: now,
+            completed_at: None,
+            duration_ms: None,
+            start_date,
+            end_date,
+            counts: SyncCounts::default(),
+            warnings: Vec::new(),
+            error_message: None,
+            correlation_id: correlation_id.to_owned(),
+        };
+
+        let acquired = self
+            .repo
+            .acquire_lease_and_start_job(uid, &job, logic::LEASE_TTL_SECS)
+            .await?;
+        if !acquired {
+            return Err(SyncError::Conflict(
+                "A sync job is already running for this user.".to_owned(),
+            ));
+        }
+
+        let mut ctx = SyncPipelineContext {
+            uid: uid.clone(),
+            job,
+            include_fit_streams: req.include_fit_streams.unwrap_or(true),
+            sensitivity,
+            region,
+            warnings: Vec::new(),
+            usage: SyncUsageDelta {
+                is_cron: trigger != SyncTrigger::Manual,
+                ..SyncUsageDelta::default()
+            },
+            triage: None,
+        };
+
+        let outcome = self.execute_pipeline(&mut ctx).await;
+        ctx.job.completed_at = Some(self.clock.now_utc());
+        ctx.job.duration_ms = Some(i64::try_from(timer.elapsed().as_millis()).unwrap_or(i64::MAX));
+        ctx.job.warnings = std::mem::take(&mut ctx.warnings);
+        self.finalize_sync_job(ctx, trigger, outcome).await
+    }
+
+    async fn finalize_sync_job(
+        &self,
+        mut ctx: SyncPipelineContext,
+        trigger: SyncTrigger,
+        outcome: Result<(), SyncError>,
+    ) -> Result<SyncJobResponse, SyncError> {
+        match outcome {
+            Ok(()) => {
+                ctx.job.status = if ctx.job.warnings.is_empty() {
+                    SyncStatus::Completed
+                } else {
+                    SyncStatus::Partial
+                };
+                let status_label = match ctx.job.status {
+                    SyncStatus::Completed => "completed",
+                    SyncStatus::Partial => "partial",
+                    SyncStatus::Skipped => "skipped",
+                    SyncStatus::Failed => "failed",
+                    SyncStatus::Running => "running",
+                };
+                crate::telemetry::record_sync_job(
+                    trigger_metric_label(trigger),
+                    status_label,
+                    self.provider_mode.as_str(),
+                );
+                if let Err(err) = self.usage_sink.record_sync_usage(&ctx.uid, ctx.usage).await {
+                    tracing::warn!(uid = %ctx.uid, error = %err, "failed recording sync usage");
+                }
+                self.repo
+                    .release_lease_and_finalize_job(&ctx.uid, &ctx.job, ctx.triage.as_ref())
+                    .await?;
+                Ok(SyncJobResponse::from_job(&ctx.job, ctx.triage))
+            }
+            Err(err) => {
+                ctx.job.status = SyncStatus::Failed;
+                ctx.job.error_message = Some(sanitize_error_summary(&err));
+                crate::telemetry::record_sync_job(
+                    trigger_metric_label(trigger),
+                    "failed",
+                    self.provider_mode.as_str(),
+                );
+                let _ = self
+                    .repo
+                    .release_lease_and_finalize_job(&ctx.uid, &ctx.job, ctx.triage.as_ref())
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_pipeline(&self, ctx: &mut SyncPipelineContext) -> Result<(), SyncError> {
+        let provider = self.build_provider(&ctx.uid, ctx.region).await?;
+        let start_date = ctx.job.start_date;
+        let end_date = ctx.job.end_date;
+
+        self.ingest_wellness(ctx, provider.as_ref(), start_date, end_date)
+            .await?;
+        let bio_zones = self
+            .ingest_biometrics(ctx, provider.as_ref(), end_date)
+            .await;
+        self.ingest_activities_and_streams(
+            ctx,
+            provider.as_ref(),
+            start_date,
+            end_date,
+            bio_zones.as_ref(),
+        )
+        .await?;
+
+        let (eval, event_penalty, today_workouts) = self
+            .recompute_engine_and_match(ctx, start_date, end_date, bio_zones)
+            .await?;
+        self.run_triage_and_emit_proposal(ctx, end_date, &eval, event_penalty, &today_workouts)
+            .await;
+        Ok(())
+    }
+
+    async fn build_provider(
+        &self,
+        uid: &UserId,
+        default_region: GarminRegion,
+    ) -> Result<Arc<dyn HealthDataProvider>, SyncError> {
+        let creds = match self.provider_mode {
+            ProviderMode::Mock => ProviderCredentials::new("mock-local-token", default_region),
+            ProviderMode::Garmin => {
+                let decrypted = self
+                    .user_dir
+                    .decrypt_key(uid, ProviderId::GarminPersonalApi)
+                    .await?;
+                let Some((api_key, stored_region)) = decrypted else {
+                    return Err(SyncError::BadRequest(
+                        "Garmin Personal API token is not configured in Settings.".to_owned(),
+                    ));
+                };
+                ProviderCredentials::new(api_key.as_str(), stored_region.unwrap_or(default_region))
+            }
+        };
+        Ok(self.provider_factory.create_provider(creds)?)
+    }
+
+    async fn ingest_wellness(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        provider: &dyn HealthDataProvider,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> Result<(), SyncError> {
+        ctx.usage.provider_requests += 1;
+        let days = provider.sync_wellness(start_date, end_date).await?;
+        for day in &days {
+            self.telemetry_repo
+                .upsert_wellness_partial(&ctx.uid, day)
+                .await
+                .map_err(|e| SyncError::Internal(anyhow::anyhow!("wellness upsert failed: {e}")))?;
+            ctx.job.counts.wellness_days_upserted += 1;
+        }
+        Ok(())
+    }
+
+    async fn ingest_biometrics(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        provider: &dyn HealthDataProvider,
+        end_date: NaiveDate,
+    ) -> Option<PhysioZones> {
+        ctx.usage.provider_requests += 1;
+        match provider.fetch_biometrics(end_date).await {
+            Ok(bio) => {
+                let existing = self
+                    .telemetry_repo
+                    .get_physio_zones(&ctx.uid)
+                    .await
+                    .ok()
+                    .flatten();
+                let hr_zones = if bio.hr_zones.is_empty() {
+                    existing
+                        .as_ref()
+                        .map_or_else(|| default_hr_zones(190), |z| z.hr_zones.clone())
+                } else {
+                    bio.hr_zones
+                };
+                Some(PhysioZones {
+                    as_of_date: bio.as_of_date,
+                    weight_kg: bio
+                        .weight_kg
+                        .or_else(|| existing.as_ref().and_then(|z| z.weight_kg)),
+                    vo2_max_running: bio
+                        .vo2_max_running
+                        .or_else(|| existing.as_ref().and_then(|z| z.vo2_max_running)),
+                    vo2_max_cycling: bio
+                        .vo2_max_cycling
+                        .or_else(|| existing.as_ref().and_then(|z| z.vo2_max_cycling)),
+                    fitness_age: bio
+                        .fitness_age
+                        .or_else(|| existing.as_ref().and_then(|z| z.fitness_age)),
+                    resting_hr_bpm: existing.as_ref().and_then(|z| z.resting_hr_bpm),
+                    resting_hr_baseline_30d: existing
+                        .as_ref()
+                        .and_then(|z| z.resting_hr_baseline_30d),
+                    hrv_baseline_7d_ms: existing.as_ref().and_then(|z| z.hrv_baseline_7d_ms),
+                    hrv_baseline_30d_ms: existing.as_ref().and_then(|z| z.hrv_baseline_30d_ms),
+                    estimated_ftp_watts: existing.as_ref().and_then(|z| z.estimated_ftp_watts),
+                    estimated_ftp_w_per_kg: existing
+                        .as_ref()
+                        .and_then(|z| z.estimated_ftp_w_per_kg),
+                    critical_swim_speed_sec_per_100m: existing
+                        .as_ref()
+                        .and_then(|z| z.critical_swim_speed_sec_per_100m),
+                    hr_zones,
+                    power_zones: existing.map_or_else(Vec::new, |z| z.power_zones),
+                    updated_at: self.clock.now_utc(),
+                })
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "biometrics fetch skipped during sync");
+                ctx.warnings.push(format!(
+                    "Biometrics fetch skipped: {}",
+                    sanitize_provider_warning(&err)
+                ));
+                None
+            }
+        }
+    }
+
+    async fn ingest_activities_and_streams(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        provider: &dyn HealthDataProvider,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        zones: Option<&PhysioZones>,
+    ) -> Result<(), SyncError> {
+        let mut all_activities = Vec::new();
+        let mut start = 0u32;
+        while all_activities.len() < MAX_SYNC_ACTIVITIES {
+            ctx.usage.provider_requests += 1;
+            let page = provider
+                .search_activities(&ActivitySearchQuery {
+                    start_date: Some(start_date),
+                    end_date: Some(end_date),
+                    start,
+                    limit: 50,
+                    ..ActivitySearchQuery::default()
+                })
+                .await?;
+            let page_len = page.len();
+            all_activities.extend(page);
+            if page_len < 50 {
+                break;
+            }
+            start = start.saturating_add(50);
+        }
+
+        let mut fit_parsed_attempts = 0usize;
+        for act in all_activities.into_iter().take(MAX_SYNC_ACTIVITIES) {
+            self.telemetry_repo
+                .upsert_activity_from_sync(&ctx.uid, &act)
+                .await
+                .map_err(|e| SyncError::Internal(anyhow::anyhow!("activity upsert failed: {e}")))?;
+            ctx.job.counts.activities_upserted += 1;
+
+            if !ctx.include_fit_streams || fit_parsed_attempts >= MAX_FIT_PARSES_PER_SYNC {
+                continue;
+            }
+            let existing = self
+                .telemetry_repo
+                .get_activity(&ctx.uid, &act.id)
+                .await
+                .ok()
+                .flatten();
+            if existing.is_some_and(|e| e.fit_parsed) {
+                continue;
+            }
+            fit_parsed_attempts += 1;
+            self.sync_single_fit_stream(ctx, provider, &act, zones)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn sync_single_fit_stream(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        provider: &dyn HealthDataProvider,
+        act: &switchback_domain::Activity,
+        zones: Option<&PhysioZones>,
+    ) {
+        ctx.usage.provider_requests += 1;
+        let bytes = match provider
+            .download_activity_fit_zip(&act.provider_activity_id)
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                tracing::warn!(
+                    provider_activity_id = %act.provider_activity_id,
+                    error = %err,
+                    "FIT download skipped during sync"
+                );
+                ctx.warnings.push(format!(
+                    "FIT download skipped for {}: {}",
+                    act.provider_activity_id,
+                    sanitize_provider_warning(&err)
+                ));
+                return;
+            }
+        };
+        let now = self.clock.now_utc();
+        let fit_ctx = FitImportContext {
+            activity_id: act.id.clone(),
+            source: act.source,
+            provider_activity_id: act.provider_activity_id.clone(),
+            name_override: Some(act.name.clone()),
+            imported_at: now,
+            local_date_override: Some(act.local_date),
+            user_hr_zones: zones.map_or_else(Vec::new, |z| z.hr_zones.clone()),
+            // ALLOW: FTP fits cleanly in f64.
+            #[allow(clippy::cast_precision_loss)]
+            ftp_watts: zones.and_then(|z| z.estimated_ftp_watts.map(|w| w as f64)),
+            // ALLOW: resting HR fits cleanly in f64.
+            #[allow(clippy::cast_precision_loss)]
+            resting_hr_bpm: zones.and_then(|z| z.resting_hr_bpm.map(|r| r as f64)),
+            // ALLOW: max HR fits cleanly in f64.
+            #[allow(clippy::cast_precision_loss)]
+            max_hr_bpm: zones.and_then(|z| z.hr_zones.last().map(|hz| hz.max_bpm as f64)),
+            threshold_pace_sec_per_km: None,
+        };
+
+        let parse_res =
+            tokio::task::spawn_blocking(move || parse_fit_or_zip(&bytes, &fit_ctx)).await;
+        match parse_res {
+            Ok(Ok(parsed)) => {
+                if self
+                    .telemetry_repo
+                    .replace_activity_streams(&ctx.uid, &act.id, &parsed.chunks, now)
+                    .await
+                    .is_ok()
+                {
+                    ctx.job.counts.streams_parsed += 1;
+                    ctx.usage.fit_files_parsed += 1;
+                } else {
+                    ctx.warnings
+                        .push(format!("Stream persistence failed for {}", act.id));
+                }
+            }
+            Ok(Err(err)) => {
+                let sanitized = format!("FIT parse skipped: {err}");
+                let _ = self
+                    .telemetry_repo
+                    .mark_activity_fit_error(&ctx.uid, &act.id, &sanitized, now)
+                    .await;
+                ctx.warnings.push(sanitized);
+            }
+            Err(_) => {
+                ctx.warnings
+                    .push(format!("FIT parser task failed for {}", act.id));
+            }
+        }
+    }
+
+    async fn recompute_engine_and_match(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        bio_zones: Option<PhysioZones>,
+    ) -> Result<(ReadinessEvaluation, f64, Vec<PlannedWorkout>), SyncError> {
+        let now = self.clock.now_utc();
+        let hist_start = end_date - Duration::days(90);
+        let wellness_hist = self
+            .telemetry_repo
+            .list_wellness(&ctx.uid, hist_start, end_date)
+            .await
+            .map_err(|e| {
+                SyncError::Internal(anyhow::anyhow!("wellness history read failed: {e}"))
+            })?;
+        let activities_hist = self
+            .telemetry_repo
+            .list_all_activities_in_range(&ctx.uid, hist_start, end_date)
+            .await
+            .map_err(|e| {
+                SyncError::Internal(anyhow::anyhow!("activity history read failed: {e}"))
+            })?;
+        let active_events = self
+            .readiness_port
+            .list_active_life_events(&ctx.uid, end_date)
+            .await
+            .unwrap_or_default();
+        let event_penalty = switchback_engine::life_event_score_penalty(&active_events);
+
+        let mut daily_tss: BTreeMap<NaiveDate, f64> = BTreeMap::new();
+        let mut load_points = Vec::new();
+        for act in &activities_hist {
+            if let Some(tss) = act.training_load {
+                *daily_tss.entry(act.local_date).or_insert(0.0) += tss;
+                load_points.push(DailyLoadPoint {
+                    date: act.local_date,
+                    tss,
+                });
+            }
+        }
+        let load_series = compute_load_series(&load_points);
+        let latest_load = load_series
+            .iter()
+            .find(|m| m.date == end_date)
+            .or_else(|| load_series.last());
+        let eval = evaluate_readiness(&ReadinessInput {
+            as_of_date: end_date,
+            wellness_history: &wellness_hist,
+            load_metrics: latest_load,
+            target_sleep_sec: switchback_engine::DEFAULT_TARGET_SLEEP_SEC,
+            sensitivity: ctx.sensitivity,
+            strength_load_7d: switchback_engine::compute_strength_load_7d(
+                &activities_hist,
+                end_date,
+            ),
+        });
+        let snapshot = build_readiness_snapshot(&eval, now);
+        let total_today_tss = daily_tss.get(&end_date).copied().unwrap_or(0.0);
+        self.telemetry_repo
+            .update_wellness_readiness(&ctx.uid, end_date, total_today_tss, &snapshot, now)
+            .await
+            .map_err(|e| SyncError::Internal(anyhow::anyhow!("readiness update failed: {e}")))?;
+
+        let zones_input = PersistZonesInput {
+            end_date,
+            now,
+            bio_zones,
+            eval: &eval,
+            wellness: &wellness_hist,
+            activities: &activities_hist,
+            ctl_delta_28d: latest_load.and_then(|m| m.ctl_delta_28d),
+        };
+        self.persist_zones_and_benchmarks(ctx, zones_input).await?;
+
+        let workouts = self
+            .workouts_port
+            .list_workouts_in_range(
+                &ctx.uid,
+                start_date - Duration::days(2),
+                end_date + Duration::days(2),
+            )
+            .await
+            .unwrap_or_default();
+        let matches =
+            match_activities_to_workouts(&activities_hist, &workouts, MatchConfig::default());
+        if !matches.is_empty() {
+            for m in &matches {
+                let update = crate::features::telemetry::ActivityMatchUpdate {
+                    activity_id: m.activity_id.clone(),
+                    plan_id: m.plan_id.clone(),
+                    workout_id: m.workout_id.clone(),
+                    status: m.status,
+                    score: m.score,
+                    updated_at: now,
+                };
+                let _ = self
+                    .telemetry_repo
+                    .update_activity_match(&ctx.uid, &update)
+                    .await;
+            }
+            let _ = self.workouts_port.apply_matches(&ctx.uid, &matches).await;
+        }
+
+        let today_workouts: Vec<PlannedWorkout> = workouts
+            .into_iter()
+            .filter(|w| w.date == end_date)
+            .collect();
+        Ok((eval, event_penalty, today_workouts))
+    }
+
+    async fn persist_zones_and_benchmarks(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        input: PersistZonesInput<'_>,
+    ) -> Result<(), SyncError> {
+        let PersistZonesInput {
+            end_date,
+            now,
+            bio_zones,
+            eval,
+            wellness,
+            activities,
+            ctl_delta_28d,
+        } = input;
+        let existing_zones = self
+            .telemetry_repo
+            .get_physio_zones(&ctx.uid)
+            .await
+            .ok()
+            .flatten();
+        let mut zones = bio_zones.or(existing_zones).unwrap_or_else(|| PhysioZones {
+            as_of_date: end_date,
+            weight_kg: None,
+            vo2_max_running: None,
+            vo2_max_cycling: None,
+            fitness_age: None,
+            resting_hr_bpm: None,
+            resting_hr_baseline_30d: None,
+            hrv_baseline_7d_ms: None,
+            hrv_baseline_30d_ms: None,
+            estimated_ftp_watts: None,
+            estimated_ftp_w_per_kg: None,
+            critical_swim_speed_sec_per_100m: None,
+            hr_zones: default_hr_zones(190),
+            power_zones: Vec::new(),
+            updated_at: now,
+        });
+
+        let running = derive_running_benchmarks(activities, ctl_delta_28d);
+        let cycling = derive_cycling_benchmarks(&[], zones.weight_kg);
+        let swimming =
+            derive_swimming_benchmarks(zones.critical_swim_speed_sec_per_100m, activities);
+        let vo2_pts: Vec<(NaiveDate, f64)> = wellness
+            .iter()
+            .filter_map(|w| {
+                w.vo2_max
+                    .and_then(|v| v.running.or(v.cycling))
+                    .map(|v| (w.date, v))
+            })
+            .collect();
+        let hrv_vals: Vec<f64> = wellness
+            .iter()
+            .filter_map(|w| w.hrv.as_ref().and_then(|h| h.last_night_avg_ms))
+            .collect();
+        let health = derive_general_health_benchmarks(&vo2_pts, &hrv_vals, activities, end_date);
+
+        zones.as_of_date = end_date;
+        zones.resting_hr_bpm = eval
+            .resting_hr_bpm
+            .map(|v| {
+                // ALLOW: resting HR fits safely in i64.
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    v.round() as i64
+                }
+            })
+            .or(zones.resting_hr_bpm);
+        zones.resting_hr_baseline_30d = eval.rhr_baseline_30d_bpm;
+        zones.hrv_baseline_7d_ms = eval.hrv_baseline_7d_ms;
+        zones.hrv_baseline_30d_ms = eval.hrv_baseline_30d_ms;
+        if let Some(ftp) = cycling.estimated_ftp_watts {
+            zones.estimated_ftp_watts = Some(ftp);
+            zones.estimated_ftp_w_per_kg = cycling.w_per_kg;
+            zones.power_zones = default_power_zones(ftp);
+        }
+        zones.critical_swim_speed_sec_per_100m = swimming.critical_swim_speed_sec_per_100m;
+        zones.updated_at = now;
+        let _ = self
+            .telemetry_repo
+            .upsert_physio_zones(&ctx.uid, &zones)
+            .await;
+
+        let snapshots = build_benchmark_snapshots(
+            end_date,
+            running.as_ref(),
+            &cycling,
+            &swimming,
+            &health,
+            now,
+        );
+        if !snapshots.is_empty() {
+            let count = i64::try_from(snapshots.len()).unwrap_or(0);
+            self.telemetry_repo
+                .upsert_benchmarks(&ctx.uid, &snapshots)
+                .await
+                .map_err(|e| {
+                    SyncError::Internal(anyhow::anyhow!("benchmarks write failed: {e}"))
+                })?;
+            ctx.job.counts.benchmarks_updated = count;
+        }
+        Ok(())
+    }
+
+    async fn resolve_sync_system_one(
+        &self,
+        ctx: &mut SyncPipelineContext,
+    ) -> Option<(Arc<dyn SystemOneClient>, String)> {
+        let resolved: Option<(Arc<dyn SystemOneClient>, String)> = match &self.ai_resolver {
+            Some(resolver) => match resolver.resolve_system_one(&ctx.uid).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        uid = %ctx.uid,
+                        job_id = %ctx.job.id,
+                        correlationId = %ctx.job.correlation_id,
+                        ai_mode = %self.ai_mode.as_str(),
+                        error = %err,
+                        "failed resolving live Layer 2 AI client; skipping Layer 2 triage"
+                    );
+                    ctx.warnings.push(
+                        "Layer 2 triage skipped: unable to resolve live AI provider key."
+                            .to_owned(),
+                    );
+                    return None;
+                }
+            },
+            None => self.system_one.clone().map(|client| {
+                let model = match self.ai_mode {
+                    AiMode::Mock => switchback_ai::MOCK_JEV_MODEL.to_owned(),
+                    AiMode::Live => switchback_ai::DEFAULT_JEV_MODEL.to_owned(),
+                };
+                (client, model)
+            }),
+        };
+        if resolved.is_none() {
+            tracing::warn!(
+                uid = %ctx.uid,
+                job_id = %ctx.job.id,
+                correlationId = %ctx.job.correlation_id,
+                ai_mode = %self.ai_mode.as_str(),
+                "no live Layer 2 AI key configured; skipping Layer 2 triage"
+            );
+            ctx.warnings.push(
+                "Layer 2 triage skipped: no live TypeSafe Jev, Gemini, or OpenRouter API key configured."
+                    .to_owned(),
+            );
+        }
+        resolved
+    }
+
+    async fn run_triage_and_emit_proposal(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        end_date: NaiveDate,
+        eval: &ReadinessEvaluation,
+        event_penalty: f64,
+        today_workouts: &[PlannedWorkout],
+    ) {
+        let now = self.clock.now_utc();
+        let Some((system_one, model)) = self.resolve_sync_system_one(ctx).await else {
+            return;
+        };
+
+        let input = logic::build_sync_triage_input(end_date, eval, ctx.sensitivity, today_workouts);
+        let result = match evaluate_sync_triage(system_one.as_ref(), &model, &input).await {
+            Ok(mut res) => {
+                if self.ai_mode == AiMode::Mock {
+                    res.decision_layer = switchback_domain::DecisionLayer::Mock;
+                }
+                ctx.usage.jev_requests += 1;
+                ctx.usage.jev_input_tokens += i64::try_from(res.usage.input_tokens).unwrap_or(0);
+                ctx.usage.jev_output_tokens += i64::try_from(res.usage.output_tokens).unwrap_or(0);
+                let pricing = switchback_ai::pricing_for_model(&res.usage.provider, &res.model);
+                ctx.usage.jev_cost_micro_usd += switchback_ai::estimate_cost_micro_usd(
+                    res.usage.input_tokens,
+                    res.usage.output_tokens,
+                    pricing,
+                );
+                crate::telemetry::record_llm_tokens(
+                    &res.usage.provider,
+                    &res.model,
+                    res.usage.input_tokens,
+                    res.usage.output_tokens,
+                );
+                res
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Layer 2 triage fell back to deterministic rules");
+                ctx.warnings.push(format!(
+                    "Layer 2 triage fell back to deterministic rules: {}",
+                    sanitize_ai_warning(&err)
+                ));
+                logic::deterministic_triage_fallback(eval)
+            }
+        };
+
+        let summary = SyncTriageSummaryDto::from_domain(
+            result.decision_layer,
+            result.recommended_action,
+            result.overtraining_risk,
+        );
+        crate::telemetry::record_jev_decision(
+            "sync",
+            &summary.decision_layer,
+            &summary.recommended_action,
+        );
+        ctx.triage = Some(summary);
+
+        if result.recommended_action != RecommendedAction::KeepPlan
+            && let Some(proposal) = logic::build_proposal_from_triage(
+                &ctx.job.id,
+                end_date,
+                now,
+                eval,
+                event_penalty,
+                &result,
+                today_workouts,
+            )
+        {
+            match self
+                .proposal_sink
+                .create_proposal(&ctx.uid, &proposal)
+                .await
+            {
+                Ok(()) => {
+                    ctx.job.counts.proposals_created += 1;
+                    ctx.usage.proposals_generated += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to persist adaptive proposal during sync");
+                    ctx.warnings
+                        .push("Failed to persist adaptive proposal.".to_owned());
+                }
+            }
+        }
+    }
+
+    const fn provider_name(&self) -> &'static str {
+        match self.provider_mode {
+            ProviderMode::Mock => "mock",
+            ProviderMode::Garmin => "garmin_personal_api",
+        }
+    }
+}
+
+const fn trigger_metric_label(trigger: SyncTrigger) -> &'static str {
+    match trigger {
+        SyncTrigger::Manual => "manual",
+        SyncTrigger::CronMorning => "cron_morning",
+        SyncTrigger::CronEvening => "cron_evening",
+    }
+}
+
+fn sanitize_provider_warning(err: &switchback_providers::ProviderError) -> String {
+    use switchback_providers::ProviderError;
+    match err {
+        ProviderError::Unauthorized { .. } => {
+            "upstream provider rejected authentication (HTTP 401/403)".to_owned()
+        }
+        ProviderError::RateLimited { .. } => {
+            "upstream provider rate limit exceeded (HTTP 429)".to_owned()
+        }
+        ProviderError::UpstreamStatus { status, .. } => {
+            format!("upstream provider returned HTTP {status}")
+        }
+        ProviderError::NotFound { .. } => "upstream resource was not found".to_owned(),
+        ProviderError::Transport { .. } => "unable to reach upstream provider".to_owned(),
+        ProviderError::PayloadTooLarge { .. } => {
+            "upstream response exceeded allowed size limit".to_owned()
+        }
+        ProviderError::Decode { .. } => "upstream response could not be decoded".to_owned(),
+        ProviderError::InvalidDateRange { .. } => "invalid provider date range".to_owned(),
+        ProviderError::InvalidConfig { .. } | ProviderError::SsrfRejected { .. } => {
+            "upstream provider configuration rejected".to_owned()
+        }
+    }
+}
+
+fn sanitize_ai_warning(err: &switchback_ai::AiError) -> &'static str {
+    use switchback_ai::AiError;
+    match err {
+        AiError::Unauthorized(_) => "upstream AI rejected the API key (HTTP 401/403)",
+        AiError::RateLimited { .. } => "upstream AI rate limit exceeded (HTTP 429)",
+        AiError::Overloaded(_) => "upstream AI service temporarily overloaded",
+        AiError::Timeout(_) => "upstream AI request timed out",
+        AiError::Transport(_) => "unable to reach upstream AI service",
+        AiError::BadRequest(_) => "upstream AI rejected the request",
+        AiError::InvalidResponse(_) => "upstream AI returned an invalid response",
+        AiError::SsrfRejected(_) => "upstream AI endpoint configuration rejected",
+        AiError::BudgetExceeded { .. } => "upstream AI budget exceeded",
+    }
+}
+
+fn sanitize_error_summary(err: &SyncError) -> String {
+    let raw = match err {
+        SyncError::Storage(_) => "Storage operation failed during sync.".to_owned(),
+        SyncError::Internal(_) => "Unexpected internal error during sync.".to_owned(),
+        SyncError::Provider(prov) => sanitize_provider_warning(prov),
+        other => other.to_string(),
+    };
+    raw.chars().take(480).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::sync::mock_repo::MockSyncRepo;
+    use crate::features::sync::models::status_wire;
+    use crate::features::telemetry::mock_repo::MockTelemetryRepo;
+    use chrono::TimeZone;
+    use std::sync::Mutex;
+    use switchback_ai::MockSystemOneClient;
+    use switchback_domain::{
+        AuthMode, FixedClock, PlanId, PlanPriority, SportCategory, User, WorkoutId,
+        WorkoutIntensity, WorkoutStatus, WorkoutType,
+    };
+    use switchback_providers::{MockHealthDataProvider, MockProviderFactory};
+
+    struct TestUserDir {
+        users: Mutex<BTreeMap<UserId, User>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncUserDirectory for TestUserDir {
+        async fn get_user(&self, uid: &UserId) -> Result<Option<User>, SyncError> {
+            Ok(self.users.lock().unwrap().get(uid).cloned())
+        }
+        async fn update_cron_watermark(
+            &self,
+            uid: &UserId,
+            slot: &str,
+            synced_at: DateTime<Utc>,
+        ) -> Result<(), SyncError> {
+            if let Some(u) = self.users.lock().unwrap().get_mut(uid) {
+                u.last_cron_slot = Some(slot.to_owned());
+                u.last_cron_sync_at = Some(synced_at);
+            }
+            Ok(())
+        }
+        async fn list_cron_enabled_users(&self) -> Result<Vec<User>, SyncError> {
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|u| u.settings.auto_sync_enabled)
+                .cloned()
+                .collect())
+        }
+        async fn decrypt_key(
+            &self,
+            _uid: &UserId,
+            _provider: ProviderId,
+        ) -> Result<Option<(zeroize::Zeroizing<String>, Option<GarminRegion>)>, SyncError> {
+            Ok(None)
+        }
+    }
+
+    struct RecordingProposalSink {
+        created: Mutex<Vec<switchback_domain::Proposal>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SyncProposalSink for RecordingProposalSink {
+        async fn create_proposal(
+            &self,
+            _uid: &UserId,
+            proposal: &switchback_domain::Proposal,
+        ) -> Result<(), SyncError> {
+            self.created.lock().unwrap().push(proposal.clone());
+            Ok(())
+        }
+    }
+
+    struct StaticWorkoutsPort(Vec<PlannedWorkout>);
+
+    #[async_trait::async_trait]
+    impl SyncWorkoutsPort for StaticWorkoutsPort {
+        async fn list_workouts_in_range(
+            &self,
+            _uid: &UserId,
+            _start_date: NaiveDate,
+            _end_date: NaiveDate,
+        ) -> Result<Vec<PlannedWorkout>, SyncError> {
+            Ok(self.0.clone())
+        }
+        async fn apply_matches(
+            &self,
+            _uid: &UserId,
+            _matches: &[switchback_engine::WorkoutMatch],
+        ) -> Result<(), SyncError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manual_sync_runs_end_to_end_and_releases_lease() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 11, 0, 0).unwrap();
+        let clock = Arc::new(FixedClock::new(now));
+        let uid = UserId::new("athlete-1").unwrap();
+        let mut user = User::new_with_defaults(
+            uid.clone(),
+            "a@switchback.local",
+            "Alex".to_owned(),
+            AuthMode::DevBypass,
+            now,
+        );
+        user.profile.timezone = "America/Denver".to_owned();
+        let mut map = BTreeMap::new();
+        map.insert(uid.clone(), user);
+
+        let sync_repo = Arc::new(MockSyncRepo::new());
+        let tel_repo = Arc::new(MockTelemetryRepo::new());
+        let proposals = Arc::new(RecordingProposalSink {
+            created: Mutex::new(Vec::new()),
+        });
+        let today_local = clock.today_in_tz(chrono_tz::Tz::America__Denver);
+        let workout = PlannedWorkout {
+            id: WorkoutId::new("w-1").unwrap(),
+            plan_id: PlanId::new("p-1").unwrap(),
+            plan_priority: PlanPriority::Supporting,
+            date: today_local,
+            sort_order: 0,
+            title: "Tempo Run".to_owned(),
+            description: "20 min threshold".to_owned(),
+            sport_category: SportCategory::Running,
+            workout_type: WorkoutType::Threshold,
+            intensity: WorkoutIntensity::Threshold,
+            status: WorkoutStatus::Scheduled,
+            planned_duration_sec: 3000,
+            planned_distance_m: Some(10_000.0),
+            planned_tss: 75.0,
+            matched_activity_id: None,
+            actual_duration_sec: None,
+            actual_tss: None,
+            adherence_score: None,
+            modified_by_proposal_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let svc = SyncService::new(SyncServiceDeps {
+            repo: sync_repo.clone(),
+            telemetry_repo: tel_repo.clone(),
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock,
+        })
+        .with_proposal_sink(proposals.clone())
+        .with_workouts_port(Arc::new(StaticWorkoutsPort(vec![workout])));
+
+        let resp = svc
+            .trigger_manual_sync(&uid, &TriggerSyncRequest::default(), "cid-1")
+            .await
+            .unwrap();
+        assert!(matches!(resp.status.as_str(), "completed" | "partial"));
+        assert!(resp.counts.wellness_days_upserted >= 1);
+        assert!(sync_repo.get_lock(&uid).await.unwrap().is_none());
+
+        {
+            let created = proposals.created.lock().unwrap();
+            if let Some(prop) = created.first() {
+                let diff = &prop.diffs[0];
+                let before: serde_json::Value =
+                    serde_json::from_str(diff.before.as_deref().unwrap()).unwrap();
+                let after: serde_json::Value =
+                    serde_json::from_str(diff.after.as_deref().unwrap()).unwrap();
+                assert_eq!(before["title"], "Tempo Run");
+                assert_eq!(before["intensity"], "threshold");
+                assert_eq!(before["planned_duration_min"], 50);
+                assert!(after["title"].as_str().is_some_and(|t| !t.is_empty()));
+                assert!(after["planned_load"].as_f64().is_some());
+            }
+        }
+
+        let status = svc.get_status(&uid).await.unwrap();
+        assert!(!status.is_running);
+        assert!(status.last_job.is_some());
+        assert_eq!(status_wire(SyncStatus::Completed), "completed");
+    }
+
+    #[tokio::test]
+    async fn test_live_sync_without_keys_skips_triage_and_never_uses_mock() {
+        struct EmptyLiveAiResolver;
+        #[async_trait::async_trait]
+        impl SyncAiResolver for EmptyLiveAiResolver {
+            async fn resolve_system_one(
+                &self,
+                _uid: &UserId,
+            ) -> Result<Option<(Arc<dyn SystemOneClient>, String)>, SyncError> {
+                Ok(None)
+            }
+        }
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 11, 0, 0).unwrap();
+        let clock = Arc::new(FixedClock::new(now));
+        let uid = UserId::new("athlete-live").unwrap();
+        let mut user = User::new_with_defaults(
+            uid.clone(),
+            "live@switchback.local",
+            "Live Athlete".to_owned(),
+            AuthMode::Firebase,
+            now,
+        );
+        user.profile.timezone = "America/Denver".to_owned();
+        let mut map = BTreeMap::new();
+        map.insert(uid.clone(), user);
+
+        let proposals = Arc::new(RecordingProposalSink {
+            created: Mutex::new(Vec::new()),
+        });
+        let svc = SyncService::new(SyncServiceDeps {
+            repo: Arc::new(MockSyncRepo::new()),
+            telemetry_repo: Arc::new(MockTelemetryRepo::new()),
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(map),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Live,
+            system_one: None,
+            clock,
+        })
+        .with_ai_resolver(Arc::new(EmptyLiveAiResolver))
+        .with_proposal_sink(proposals.clone());
+
+        let resp = svc
+            .trigger_manual_sync(&uid, &TriggerSyncRequest::default(), "cid-live-nokey")
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "partial");
+        assert!(resp.triage.is_none());
+        assert_eq!(resp.counts.proposals_created, 0);
+        assert!(proposals.created.lock().unwrap().is_empty());
+        assert!(
+            resp.warnings
+                .iter()
+                .any(|w| w.contains("Layer 2 triage skipped"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_manual_sync_returns_409_when_lease_already_active() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 11, 0, 0).unwrap();
+        let clock = Arc::new(FixedClock::new(now));
+        let uid = UserId::new("athlete-1").unwrap();
+        let sync_repo = Arc::new(MockSyncRepo::new());
+        let d = now.date_naive();
+        let active = SyncJob {
+            id: SyncJobId::new("busy-job").unwrap(),
+            trigger: SyncTrigger::Manual,
+            provider: "mock".to_owned(),
+            status: SyncStatus::Running,
+            started_at: now,
+            completed_at: None,
+            duration_ms: None,
+            start_date: d,
+            end_date: d,
+            counts: SyncCounts::default(),
+            warnings: Vec::new(),
+            error_message: None,
+            correlation_id: "cid".to_owned(),
+        };
+        assert!(
+            sync_repo
+                .acquire_lease_and_start_job(&uid, &active, 180)
+                .await
+                .unwrap()
+        );
+
+        let svc = SyncService::new(SyncServiceDeps {
+            repo: sync_repo,
+            telemetry_repo: Arc::new(MockTelemetryRepo::new()),
+            user_dir: Arc::new(TestUserDir {
+                users: Mutex::new(BTreeMap::new()),
+            }),
+            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
+                MockHealthDataProvider::new(clock.clone()),
+            ))),
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+            system_one: Some(Arc::new(MockSystemOneClient::new())),
+            clock,
+        });
+        assert!(matches!(
+            svc.trigger_manual_sync(&uid, &TriggerSyncRequest::default(), "cid-2")
+                .await,
+            Err(SyncError::Conflict(_))
+        ));
+    }
+}

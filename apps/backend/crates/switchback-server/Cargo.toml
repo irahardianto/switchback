@@ -1,0 +1,56 @@
+[package]
+name = "switchback-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+switchback-domain.workspace = true
+switchback-engine.workspace = true
+switchback-providers.workspace = true
+switchback-ai.workspace = true
+
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+
+reqwest.workspace = true
+rustls.workspace = true
+url.workspace = true
+
+aes-gcm.workspace = true
+jsonwebtoken.workspace = true
+base64.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+
+uuid.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+
+utoipa.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

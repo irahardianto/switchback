@@ -1,0 +1,60 @@
+# Copy to terraform.tfvars (git-ignored) and fill in your environment values.
+# Never commit real billing IDs, emails, or project secrets.
+
+project_id         = "my-switchback-project"
+billing_account_id = "012345-6789AB-CDEF01"
+github_repository  = "your-org/switchback"
+# Optional immutable numeric GitHub repo ID (gh api repos/your-org/switchback --jq .id):
+# github_repository_id    = "123456789"
+# prod_deploy_ref         = "refs/heads/main"
+# prod_deploy_environment = "production"
+
+region             = "asia-southeast1"
+firestore_location = "asia-southeast1"
+environment        = "production"
+
+allowed_emails = [
+  "athlete@example.com",
+]
+
+cors_allowed_origins = [
+  "https://my-switchback-project.web.app",
+  "https://my-switchback-project.firebaseapp.com",
+]
+
+# Explicit numeric Secret Manager version and key ID for MASTER_KEK_BASE64 (never 'latest')
+master_kek_secret_version = "1"
+master_kek_id             = "kek-v1"
+
+# Optional server-default AI/Jev keys (otherwise users supply BYOK keys in Settings UI)
+# When enabled, pin explicit numeric Secret Manager versions (never 'latest').
+enable_default_jev_key_secret        = false
+# default_jev_key_secret_version     = "1"
+enable_default_gemini_key_secret     = false
+# default_gemini_key_secret_version  = "1"
+enable_default_openrouter_key_secret = false
+# default_openrouter_key_secret_version = "1"
+
+# Optional multi-model overrides for Cloud Run (leave commented to use backend defaults)
+# ai_planning_model        = "gemini-2.5-pro"
+# ai_chat_model            = "gemini-2.5-flash"
+# ai_fallback_triage_model = "google/gemini-2.5-flash"
+
+# Optional dedicated non-prod Firebase project ID for PR Hosting previews (omit to keep PR previews disabled)
+# pr_preview_project_id = "my-switchback-preview"
+
+# Scheduler defaults: 04:00 and 20:00 (Singapore time)
+scheduler_morning_cron = "0 4 * * *"
+scheduler_evening_cron = "0 20 * * *"
+scheduler_timezone     = "Asia/Singapore"
+
+# Spend caps (USD/month)
+cloud_run_monthly_cap_usd = 20
+gemini_monthly_cap_usd    = 30
+project_alert_budget_usd  = 50
+
+# After `terraform apply`, wire these outputs into GitHub Actions repository variables:
+#   github_wif_provider_name         -> vars.GCP_WORKLOAD_IDENTITY_PROVIDER
+#   prod_deploy_service_account_email  -> vars.GCP_PROD_DEPLOY_SA
+#   pr_preview_service_account_email   -> vars.GCP_PR_PREVIEW_SA
+#   firebase_web_config                -> Vite build env vars (VITE_FIREBASE_*)

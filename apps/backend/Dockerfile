@@ -4,10 +4,10 @@
 # Build from repository root:
 #   docker build -f apps/backend/Dockerfile -t switchback-api:local apps/backend
 #
-# Uses Debian 12 (Bookworm) in the builder stage to match the glibc ABI of
-# gcr.io/distroless/cc-debian12:nonroot in the runtime stage.
+# Uses Debian 13 (Trixie) in the builder stage to match the glibc ABI of
+# gcr.io/distroless/cc-debian13:nonroot in the runtime stage.
 
-FROM rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS builder
+FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
 
 WORKDIR /app
 
@@ -15,8 +15,8 @@ WORKDIR /app
 # Zero OpenSSL (libssl-dev) or protobuf (protoc) dependencies are used.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        cmake=3.25.* \
-        make=4.3-* \
+        cmake=3.31.* \
+        make=4.4.* \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy Cargo workspace manifests first to cache dependency compilation layers.
@@ -50,7 +50,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && strip /app/target/release/switchback-server
 
 # Stage 2: Minimal non-root distroless runtime image (UID/GID 65532)
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 WORKDIR /app
 

@@ -95,7 +95,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake
 
       - name: Check formatting
-        run: cargo fmt --manifest-path apps/backend/Cargo.toml --check
+        run: cargo fmt --manifest-path apps/backend/Cargo.toml --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path apps/backend/Cargo.toml --workspace --all-targets -- -D warnings

@@ -123,8 +123,8 @@ trap cleanup EXIT
 ACCESS_TOKEN="$(gcloud auth print-access-token)"
 [[ -n "$ACCESS_TOKEN" ]] || die "Failed to obtain gcloud OAuth access token"
 
-# Store bearer token in a 0600 temp config file so it never appears in ps/argv.
-printf 'header = "Authorization: Bearer %s"\n' "$ACCESS_TOKEN" >"$AUTH_CFG"
+# Store bearer token and quota project header in a 0600 temp config file so credentials never appear in ps/argv.
+printf 'header = "Authorization: Bearer %s"\nheader = "x-goog-user-project: %s"\n' "$ACCESS_TOKEN" "$PROJECT_NUMBER" >"$AUTH_CFG"
 unset ACCESS_TOKEN
 
 API_BASE="https://billingbudgets.googleapis.com/v1"

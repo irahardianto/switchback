@@ -1,0 +1,71 @@
+# Switchback cargo-deny configuration (validated for cargo-deny 0.19.4)
+# Enforces AGPL-3.0-compatible licenses, zero-C-OpenSSL/no-gRPC crate bans,
+# and crates.io-only dependency sources.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Upstream unmaintained notice (0 CVEs); transitive via fitparser 0.12.0; track jiff migration." },
+    { id = "RUSTSEC-2026-0555", reason = "Upstream unmaintained notice (0 CVEs); transitive via fitparser 0.12.0; track jiff migration." },
+]
+
+[licenses]
+confidence-threshold = 0.8
+# AGPL-3.0 compatible permissive licenses for third-party crates.
+# Workspace crates are AGPL-3.0-or-later and unpublished (covered by [licenses.private] ignore = true).
+# Add "Apache-2.0 WITH LLVM-exception", "CDLA-Permissive-2.0", or "AGPL-3.0-only" if future crates require them.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+exceptions = []
+
+[licenses.private]
+ignore = true
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+allow-workspace = true
+# Enforce Switchback architectural invariants (rustls-only, Firestore v1 REST via reqwest, zero protoc)
+deny = [
+    { name = "openssl-sys", reason = "Use rustls (aws-lc-rs); host and minimal Docker images omit libssl-dev" },
+    { name = "native-tls", reason = "Use rustls instead of native/OpenSSL TLS" },
+    { crate = "prost", wrappers = ["opentelemetry-otlp", "opentelemetry-proto"], reason = "Allow pure-Rust prost strictly as a transitive dependency of opentelemetry-otlp/opentelemetry-proto (http-proto, zero protoc build dependency)" },
+    { name = "prost-build", reason = "Avoid protoc build dependency; no protobuf codegen permitted" },
+    { name = "tonic", reason = "Avoid gRPC/protoc bloat; use reqwest + HTTP-proto OTLP" },
+    { name = "firestore", reason = "Use lightweight Firestore v1 REST client over reqwest" },
+    { name = "gcloud-sdk", reason = "Avoid heavy gRPC GCP SDK; use Firestore v1 REST and OTel HTTP" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

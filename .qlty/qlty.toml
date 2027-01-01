@@ -1,0 +1,72 @@
+# Qlty CLI configuration (validated for qlty 0.662.0)
+config_version = "0"
+
+exclude_patterns = [
+  "*_min.*",
+  "*-min.*",
+  "*.min.*",
+  "**/.agentwork/**",
+  "**/.agents/**",
+  "**/.git/**",
+  "**/.terraform/**",
+  "**/assets/**",
+  "**/build/**",
+  "**/cache/**",
+  "**/dist/**",
+  "**/node_modules/**",
+  "**/playwright-report/**",
+  "**/pnpm-lock.yaml",
+  "**/target/**",
+  "**/test-results/**",
+  "**/*.d.ts",
+]
+
+test_patterns = [
+  "apps/e2e/**",
+  "**/tests/**",
+  "**/test/**",
+  "**/spec/**",
+  "**/*.test.*",
+  "**/*.spec.*",
+  "**/*_test.*",
+  "**/*_spec.*",
+  "**/test_*.*",
+  "**/spec_*.*",
+]
+
+[smells]
+mode = "comment"
+
+[[source]]
+name = "default"
+default = true
+
+# Note: `eslint`, `prettier`, and `rustfmt` are intentionally disabled here because CI already
+# executes authoritative native checks (`pnpm lint`, `pnpm format:check`, `cargo fmt --check`)
+# using workspace configs. Running them inside qlty's isolated cache causes module-resolution
+# failures (`ERR_MODULE_NOT_FOUND: @eslint/js`) and configless formatting diffs.
+
+[[plugin]]
+name = "actionlint"
+
+[[plugin]]
+name = "clippy"
+
+[[plugin]]
+name = "gitleaks"
+
+[[plugin]]
+name = "hadolint"
+
+[[plugin]]
+name = "ripgrep"
+mode = "comment"
+
+[[plugin]]
+name = "shellcheck"
+
+[[plugin]]
+name = "tflint"
+
+[[plugin]]
+name = "trivy"

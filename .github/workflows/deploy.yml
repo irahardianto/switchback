@@ -1,0 +1,196 @@
+name: Deploy
+
+# Production deploys and PR previews target 'main' only (matching WIF ref condition);
+# ci.yml runs verification on both [main, master].
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Security: untrusted PR branches must NEVER deploy against the production Firebase project
+  # (GCP IAM has no channel-only Hosting role; roles/firebasehosting.admin grants live release &
+  # /api/** rewrite control). PR previews remain disabled unless a separate non-production
+  # FIREBASE_PREVIEW_PROJECT_ID is explicitly configured.
+  pr-preview:
+    name: Firebase Hosting PR Preview
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' &&
+      vars.GCP_PR_PREVIEW_SA != '' &&
+      vars.FIREBASE_PREVIEW_PROJECT_ID != '' &&
+      vars.FIREBASE_PREVIEW_PROJECT_ID != vars.FIREBASE_PROJECT_ID
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+        with:
+          version: "12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: apps/frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies & build
+        env:
+          VITE_API_MODE: backend
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PREVIEW_PROJECT_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+        run: |
+          pnpm --dir apps/frontend install --frozen-lockfile
+          pnpm --dir apps/frontend build
+
+      - name: Install pinned Firebase CLI (before WIF auth)
+        env:
+          CI: "true"
+        run: npm install --global --ignore-scripts --no-audit --no-fund firebase-tools@16.0.1
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PR_PREVIEW_SA }}
+          create_credentials_file: true
+
+      - name: Deploy ephemeral Firebase Hosting preview channel
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          FIREBASE_PREVIEW_PROJECT_ID: ${{ vars.FIREBASE_PREVIEW_PROJECT_ID }}
+        run: |
+          firebase hosting:channel:deploy "pr-${PR_NUMBER}" \
+            --project "${FIREBASE_PREVIEW_PROJECT_ID}" \
+            --expires 7d \
+            --non-interactive
+
+  deploy-production:
+    name: Deploy Backend (Cloud Run) & Frontend (Firebase)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Protected by GitHub Environment 'production' (required reviewers + main branch policy)
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_REGION: ${{ vars.GCP_REGION || 'us-central1' }}
+      ARTIFACT_REPO: ${{ vars.ARTIFACT_REGISTRY_REPO || 'switchback' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PROD_DEPLOY_SA }}
+          create_credentials_file: true
+
+      - name: Setup Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build backend image for Artifact Registry
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: apps/backend
+          file: apps/backend/Dockerfile
+          load: true
+          push: false
+          tags: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/switchback-api:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan release image before push (Trivy)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/switchback-api:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Push backend image to Artifact Registry
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: docker push "${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/switchback-api:${IMAGE_TAG}"
+
+      - name: Deploy backend to Cloud Run
+        id: cloudrun
+        uses: google-github-actions/deploy-cloudrun@2028e2d7d30a78c6910e0632e48dd561b064884d # v3
+        with:
+          service: switchback-api
+          region: ${{ env.GCP_REGION }}
+          image: ${{ env.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.ARTIFACT_REPO }}/switchback-api:${{ github.sha }}
+          flags: --quiet
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+        with:
+          version: "12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: apps/frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies & build
+        env:
+          VITE_API_MODE: backend
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+        run: |
+          pnpm --dir apps/frontend install --frozen-lockfile
+          pnpm --dir apps/frontend build
+
+      - name: Install pinned Firebase CLI
+        env:
+          CI: "true"
+        run: npm install --global --ignore-scripts --no-audit --no-fund firebase-tools@16.0.1
+
+      - name: Deploy Firestore rules, indexes & Firebase Hosting
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          firebase deploy \
+            --only firestore:rules,firestore:indexes,hosting \
+            --project "${FIREBASE_PROJECT_ID}" \
+            --non-interactive
+
+      - name: Post-deployment verification probes
+        env:
+          CLOUDRUN_URL: ${{ steps.cloudrun.outputs.url }}
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+        run: |
+          curl -fsS "${CLOUDRUN_URL}/health"
+          html="$(curl -fsS "https://${FIREBASE_PROJECT_ID}.web.app/")"
+          grep -qi "switchback" <<< "${html}"

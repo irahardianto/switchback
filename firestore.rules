@@ -1,0 +1,45 @@
+rules_version = '2';
+
+// Switchback v1 — Strict API-Only Security Rules
+// All data access flows through the Cloud Run Axum API (IAM roles/datastore.user),
+// which enforces Firebase ID token verification, email allowlist, rate limits,
+// validation, envelope decryption, and structured audit logging.
+// Direct Firebase Client SDK access is DENIED by default across every path.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Server-only secrets (AES-256-GCM envelope encrypted BYOK keys).
+    match /users/{uid}/secrets/{secretId=**} {
+      allow read, write: if false;
+    }
+
+    // Server-only observability counters & sync concurrency leases.
+    match /users/{uid}/usage_monthly/{monthId=**} {
+      allow read, write: if false;
+    }
+    match /users/{uid}/sync_locks/{lockId=**} {
+      allow read, write: if false;
+    }
+    match /users/{uid}/sync_jobs/{jobId=**} {
+      allow read, write: if false;
+    }
+
+    // User root & all training/health subcollections (API-only in v1).
+    match /users/{uid} {
+      allow read, write: if false;
+    }
+    match /users/{uid}/{subcollection=**} {
+      allow read, write: if false;
+    }
+
+    // Global system configuration & allowlist docs.
+    match /system/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Default deny-all catch-all.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

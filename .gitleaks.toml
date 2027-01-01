@@ -1,0 +1,19 @@
+# Gitleaks secret scanning configuration (validated for gitleaks 8.24.3)
+title = "Switchback Secret Scanning Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude build artifacts, vendor directories, agent scratchpads, and lockfiles"
+paths = [
+  '''^\.agentwork/''',
+  '''^apps/backend/target/''',
+  '''(^|/)node_modules/''',
+  '''^apps/frontend/dist/''',
+  '''(^|/)\.terraform/''',
+  '''^apps/e2e/playwright-report/''',
+  '''^apps/e2e/test-results/''',
+  '''(^|/)Cargo\.lock$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+]

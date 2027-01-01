@@ -1,2 +1,21 @@
 .agentwork/
 .agv-backup/
+
+# Rust build outputs
+apps/backend/target/
+
+# Node dependencies and frontend build outputs
+**/node_modules/
+apps/frontend/dist/
+
+# Environment files (keep template tracked)
+.env
+.env.*
+!.env.example
+
+# Qlty CLI runtime caches, logs, and outputs
+.qlty/logs/
+.qlty/out/
+.qlty/plugin_cachedir/
+.qlty/results/
+.qlty/sources/

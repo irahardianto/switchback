@@ -1,0 +1,50 @@
+services:
+  firebase-emulators:
+    image: andreysenov/firebase-tools:16.0.1-node-24
+    container_name: switchback-firebase-emulators
+    working_dir: /home/node/app
+    command: firebase emulators:start --only auth,firestore --project ${FIREBASE_PROJECT_ID:-demo-switchback}
+    environment:
+      GCLOUD_PROJECT: ${FIREBASE_PROJECT_ID:-demo-switchback}
+      FIREBASE_AUTH_EMULATOR_HOST: 0.0.0.0:9099
+      FIRESTORE_EMULATOR_HOST: 0.0.0.0:8085
+    ports:
+      - "127.0.0.1:4000:4000"
+      - "127.0.0.1:8085:8085"
+      - "127.0.0.1:9099:9099"
+    volumes:
+      - ./firebase.json:/home/node/app/firebase.json:ro
+      - ./.firebaserc:/home/node/app/.firebaserc:ro
+      - ./firestore.rules:/home/node/app/firestore.rules:ro
+      - ./firestore.indexes.json:/home/node/app/firestore.indexes.json:ro
+      - firebase-emulator-cache:/home/node/.cache
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    container_name: switchback-jaeger
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:13133:13133"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:13133/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  firebase-emulator-cache:

@@ -1,0 +1,36 @@
+# Lefthook pre-commit and commit-msg governance hooks
+# Install locally with: lefthook install
+
+parallel: true
+
+pre-commit:
+  parallel: true
+  commands:
+    gitleaks:
+      run: gitleaks protect --staged --config .gitleaks.toml --redact
+
+    rust-fmt:
+      glob: "apps/backend/**/*.rs"
+      run: cargo fmt --manifest-path apps/backend/Cargo.toml --check
+
+    rust-clippy:
+      glob: "apps/backend/**/*.rs"
+      run: cargo clippy --manifest-path apps/backend/Cargo.toml --workspace --all-targets -- -D warnings
+
+    frontend-eslint:
+      root: "apps/frontend/"
+      glob: "**/*.{ts,tsx,vue,js,mjs}"
+      run: pnpm exec eslint --max-warnings 0 {staged_files}
+
+    frontend-prettier:
+      root: "apps/frontend/"
+      glob: "**/*.{ts,tsx,vue,js,mjs,css,json,md}"
+      run: pnpm exec prettier --check {staged_files}
+
+    qlty:
+      run: qlty check --no-fix --no-upgrade-check
+
+commit-msg:
+  commands:
+    commitlint:
+      run: npx --no-install commitlint --config commitlint.config.cjs --edit {1}

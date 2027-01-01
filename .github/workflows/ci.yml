@@ -104,12 +104,9 @@ jobs:
         run: cargo test --manifest-path apps/backend/Cargo.toml --workspace --locked
 
       - name: Check licenses, bans & sources (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@2739ab21c6af9681b483ae4fe5f3d56604407b2b # v2
-        with:
-          manifest-path: apps/backend/Cargo.toml
-          command: check
-          arguments: ""
-          command-arguments: --config ${{ github.workspace }}/deny.toml
+        run: |
+          cargo install --locked --version 0.19.4 cargo-deny
+          cargo deny --manifest-path apps/backend/Cargo.toml check --config deny.toml
 
       - name: Run vulnerability audit (cargo-audit)
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0

@@ -50,22 +50,29 @@ impl PlansRepo for FirestorePlansRepo {
         kind: Option<PlanKind>,
     ) -> Result<Vec<TrainingPlan>, PlansError> {
         let parent = format!("users/{uid}");
-        let mut query = json!({
-            "from": [{ "collectionId": "plans" }],
-            "orderBy": [
-                { "field": { "fieldPath": "priority_rank" }, "direction": "ASCENDING" },
-                { "field": { "fieldPath": "created_at" }, "direction": "DESCENDING" }
-            ]
-        });
-        if let Some(st) = status {
-            query["where"] = json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "status" },
-                    "op": "EQUAL",
-                    "value": { "stringValue": enum_to_wire(&st) }
-                }
-            });
-        }
+        let query = if let Some(st) = status {
+            json!({
+                "from": [{ "collectionId": "plans" }],
+                "where": {
+                    "fieldFilter": {
+                        "field": { "fieldPath": "status" },
+                        "op": "EQUAL",
+                        "value": { "stringValue": enum_to_wire(&st) }
+                    }
+                },
+                "orderBy": [
+                    { "field": { "fieldPath": "priority_rank" }, "direction": "ASCENDING" },
+                    { "field": { "fieldPath": "created_at" }, "direction": "DESCENDING" }
+                ]
+            })
+        } else {
+            json!({
+                "from": [{ "collectionId": "plans" }],
+                "orderBy": [
+                    { "field": { "fieldPath": "priority_rank" }, "direction": "ASCENDING" }
+                ]
+            })
+        };
         let docs = self.client.run_query(Some(&parent), &query).await?;
         let mut plans = Vec::with_capacity(docs.len());
         for doc in &docs {
@@ -77,6 +84,12 @@ impl PlansRepo for FirestorePlansRepo {
             }
             plans.push(plan);
         }
+        plans.sort_by(|a, b| {
+            a.priority
+                .rank()
+                .cmp(&b.priority.rank())
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
         Ok(plans)
     }
 

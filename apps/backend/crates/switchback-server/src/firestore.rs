@@ -1150,14 +1150,43 @@ fn map_reqwest_err(err: &reqwest::Error) -> FirestoreError {
 async fn check_json_response(resp: reqwest::Response) -> Result<Value, FirestoreError> {
     let status = resp.status();
     if !status.is_success() {
+        let code = status.as_u16();
+        let detail = resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|val| extract_firestore_error_summary(&val));
+        let message = match detail {
+            Some(summary) => format!("unexpected HTTP {code}: {summary}"),
+            None => format!("unexpected HTTP {code}"),
+        };
         return Err(FirestoreError::Http {
-            status: Some(status.as_u16()),
-            message: format!("unexpected HTTP {}", status.as_u16()),
+            status: Some(code),
+            message,
         });
     }
     resp.json::<Value>()
         .await
         .map_err(|err| FirestoreError::Codec(format!("failed to decode JSON response: {err}")))
+}
+
+fn extract_firestore_error_summary(val: &Value) -> Option<String> {
+    let err_obj = val
+        .get("error")
+        .or_else(|| val.as_array().and_then(|arr| arr.first()?.get("error")))?;
+    let api_status = err_obj.get("status").and_then(Value::as_str).unwrap_or("");
+    let api_msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("");
+    if api_status.is_empty() && api_msg.is_empty() {
+        return None;
+    }
+    let truncated: String = api_msg.chars().take(240).collect();
+    if api_status.is_empty() {
+        Some(truncated)
+    } else if truncated.is_empty() {
+        Some(api_status.to_owned())
+    } else {
+        Some(format!("{api_status}: {truncated}"))
+    }
 }
 
 #[cfg(test)]

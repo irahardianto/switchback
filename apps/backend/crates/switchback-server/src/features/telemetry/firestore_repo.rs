@@ -148,8 +148,7 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         let mut query = json!({
             "from": [{ "collectionId": "activities" }],
             "orderBy": [
-                { "field": { "fieldPath": "local_date" }, "direction": "DESCENDING" },
-                { "field": { "fieldPath": "id" }, "direction": "DESCENDING" }
+                { "field": { "fieldPath": "local_date" }, "direction": "DESCENDING" }
             ],
             "limit": 300
         });

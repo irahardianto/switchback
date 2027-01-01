@@ -311,6 +311,16 @@ function confirmDelete(): void {
             class="sb-key-form"
             @submit.prevent="submitKey(item.meta.provider, $event)"
           >
+            <input
+              type="text"
+              name="username"
+              autocomplete="username"
+              :value="item.meta.provider"
+              class="sr-only"
+              tabindex="-1"
+              aria-hidden="true"
+              readonly
+            />
             <BaseInput
               v-model="keyDraft"
               type="password"

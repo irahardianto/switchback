@@ -207,8 +207,7 @@ impl SyncRepo for FirestoreSyncRepo {
         let query = json!({
             "from": [{ "collectionId": "sync_jobs" }],
             "orderBy": [
-                { "field": { "fieldPath": "started_at" }, "direction": "DESCENDING" },
-                { "field": { "fieldPath": "id" }, "direction": "DESCENDING" }
+                { "field": { "fieldPath": "started_at" }, "direction": "DESCENDING" }
             ],
             "limit": 200
         });

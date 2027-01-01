@@ -7,7 +7,7 @@
 # Uses Debian 13 (Trixie) in the builder stage to match the glibc ABI of
 # gcr.io/distroless/cc-debian13:nonroot in the runtime stage.
 
-FROM rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS builder
+FROM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS builder
 
 WORKDIR /app
 

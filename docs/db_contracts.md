@@ -83,9 +83,29 @@ All IDs interpolated into Firestore REST paths **must** match the strict allowli
 | `enabled_sports` | `arrayValue<string>` | No | Subset of allowlist | Default: `["running","cycling","swimming","triathlon","strength"]`. |
 | `active_llm_provider` | `stringValue` | No | `"gemini" \| "openrouter" \| "server_default"` | Preferred Layer 3 provider (falls back only if configured). |
 | `providers` | `mapValue` | No | Keys: `garmin_personal_api`, `typesafe_jev`, `gemini`, `openrouter` | Non-secret metadata per provider: `{ configured: bool, masked_suffix: string\|null, region: "global"\|"cn"\|null, model_override: string\|null, status: "active"\|"error"\|"unconfigured", last_error_code: string\|null, updated_at: timestamp }`. |
+| `backfill` | `mapValue` | Yes | Optional progressive multi-year backfill state | Absent on legacy docs (decodes to `None`); see sub-schema below. |
 | `schema_version` | `integerValue` | No | `"1"` | Schema version. |
 | `created_at` | `timestampValue` | No | UTC | Creation timestamp. |
 | `updated_at` | `timestampValue` | No | UTC | Last update timestamp. |
+
+#### Optional `backfill` Map Schema (`/users/{uid}.backfill`)
+
+| Sub-Field | Firestore Type | Null? | Constraints / Values | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `horizon_days` | `integerValue` | No | `42 \| 90 \| 365 \| 1095 \| 1825` | Selected lookback horizon preset in days. |
+| `status` | `stringValue` | No | `"idle" \| "in_progress" \| "paused" \| "completed" \| "cancelled"` | Current backfill lifecycle status. |
+| `backfill_target_date` | `stringValue` | No | `^\d{4}-\d{2}-\d{2}$` | Oldest inclusive local calendar date targeted by this backfill. |
+| `backfill_cursor_date` | `stringValue` | Yes | `^\d{4}-\d{2}-\d{2}$` or `nullValue` | Inclusive end date of the next historical chunk (`null` when completed/cancelled/idle). |
+| `background_assist` | `booleanValue` | No | Default `true` for `horizon_days > 42`, `false` for `42` | Enables scheduled cron ticks to advance 1 bounded 30-day chunk when `in_progress`. |
+| `chunks_completed` | `integerValue` | No | `>= 0` | Count of historical chunks completed in the current sequence. |
+| `chunks_total` | `integerValue` | No | `>= 0` | Estimated total historical chunks for the selected horizon. |
+| `activities_imported` | `integerValue` | No | `>= 0` | Cumulative activities upserted by historical backfill chunks. |
+| `wellness_days_imported` | `integerValue` | No | `>= 0` | Cumulative wellness days upserted by historical backfill chunks. |
+| `earliest_synced_date` | `stringValue` | Yes | `^\d{4}-\d{2}-\d{2}$` or `nullValue` | Earliest local calendar date covered by completed historical or baseline sync. |
+| `updated_at` | `timestampValue` | No | UTC RFC 3339 | Timestamp of the last backfill state transition or chunk advancement. |
+
+- **Backward-compatible decode:** Missing, `nullValue`, or malformed `backfill` maps (including unrecognized `horizon_days` or `status` values) decode safely to `None` without failing user reads. Legacy `sync_cadence.backfill_days` remains preserved for existing readers.
+- **Narrow persistence (`update_backfill_state`):** Mutations write only `backfill` and `updated_at` via `upsert_document` with `updateMask.fieldPaths = ["backfill", "updated_at"]`, preventing full-document overwrite races against profile or settings updates.
 
 > **SSRF Invariant:** `providers.garmin_personal_api.region` is strictly an enum (`"global"` → `https://personal.connectapi.garmin.com`, `"cn"` → `https://personal.connectapi.garmin.cn`). Arbitrary base URLs are never accepted from users or stored in Firestore.
 
@@ -552,9 +572,12 @@ All IDs interpolated into Firestore REST paths **must** match the strict allowli
 3. **Hard document size guard:** Enforce an app-level soft warning at **256 KiB** and reject/fail before hitting Firestore's **1,048,576 byte (1 MiB)** hard limit (serialized JSON payload estimate ≤ 512 KiB).
 4. **Pagination (keyset cursors only — NO `offset`):**
    - Firestore `offset` still bills 1 document read for every skipped document.
-   - Always paginate using `startAt`/`startAfter` (`before: false`) with deterministic tie-breaker `__name__` matching the last `orderBy` direction.
-   - Encode page cursors as opaque base64url JSON `{ "v": 1, "sort": <value>, "id": "<doc_id>" }`, validated server-side.
-   - Default page size `20`, hard max `100` (streams chunk read max `50` chunks/call).
+   - Always paginate using `startAt` (`before: false`, equivalent to `startAfter`) with deterministic tie-breaker `__name__` matching the last `orderBy` direction when the sort field is not unique.
+   - **API list cursors (`GET /api/v1/telemetry/activities`, `sync/history`, etc.):** Encode page cursors as opaque base64url JSON `{ "v": 1, "sort": <value>, "id": "<doc_id>" }`, validated server-side. Default page size `20`, hard max `100` (streams chunk read max `50` chunks/call).
+   - **Upgraded multi-page REST `startAt` cursor pagination (`FirestoreTelemetryRepo`):**
+     - **`wellness` range (`list_wellness`):** Queries `date >= start_date AND date <= end_date` with `orderBy: [{ field: { fieldPath: "date" }, direction: "ASCENDING" }]` and `limit: 400` (`WELLNESS_PAGE_SIZE = 400`). Subsequent pages pass `startAt: { before: false, values: [{ stringValue: "<last_date>" }] }` (no `__name__` tiebreaker or composite index needed because `doc.id == date`). Stops when `docs.len() < 400`, the cursor stops advancing, or the `MAX_RANGE_WELLNESS_DAYS = 3_660` cap is reached (logs `tracing::warn!` and truncates).
+     - **`activities` list & search (`list_activities`):** Queries with `orderBy: [{ field: { fieldPath: "local_date" }, direction: "DESCENDING" }, { field: { fieldPath: "__name__" }, direction: "DESCENDING" }]`. Subsequent pages pass `startAt: { before: false, values: [{ stringValue: "<cursor.local_date>" }, { referenceValue: "projects/{project_id}/databases/(default)/documents/users/{uid}/activities/{cursor.id}" }] }` via `FirestoreClient::resource_name`. Without `q`, executes a single `limit + 1` query; with `q`, loops pages of `ACTIVITY_SEARCH_PAGE_SIZE = 100` up to `MAX_ACTIVITY_SEARCH_PAGES = 25` (`2_500` docs max scanned per request).
+     - **`activities` multi-year range scan (`list_all_activities_in_range`):** Loops pages of `ACTIVITY_RANGE_PAGE_SIZE = 500` using the same `orderBy: [local_date DESC, __name__ DESC]` and `startAt` (`before: false`) `[local_date, referenceValue]` cursor until `docs.len() < 500`, the cursor stops advancing, or `MAX_RANGE_ACTIVITIES = 5_000` is reached (logs `tracing::warn!` and truncates; Cloud Run `512Mi` RAM guard).
 5. **Emulator parity discipline:** Max **1 range-filtered field** per query (`<`, `<=`, `>`, `>=`) and max **10** values in `IN` / `ARRAY_CONTAINS_ANY` filters. Do not rely on Firestore OR filters or multi-field range queries that diverge between Emulator and production.
 
 ---
@@ -568,10 +591,10 @@ All IDs interpolated into Firestore REST paths **must** match the strict allowli
 | Collection | Query Pattern | Filter / Sort | Index Strategy |
 | :--- | :--- | :--- | :--- |
 | `users` | Cron scheduler eligible users | `allowlist_status == "allowed" AND sync_enabled == true ORDER BY last_cron_sync_at ASC` | **Composite** (`allowlist_status ASC, sync_enabled ASC, last_cron_sync_at ASC`) |
-| `wellness` | Date window (dash / CTL-ATL-TSB) | `date >= start AND date <= end ORDER BY date ASC` | Single-field auto (`date`) |
-| `activities` | Timeline (all sports) | `ORDER BY started_at DESC` | Single-field auto (`started_at`) |
-| `activities` | Filtered by sport | `sport_category == S ORDER BY started_at DESC` | **Composite** (`sport_category ASC, started_at DESC`) |
-| `activities` | Filtered by sport + local date range | `sport_category == S AND local_date >= A AND local_date <= B ORDER BY local_date DESC` | **Composite** (`sport_category ASC, local_date DESC`) |
+| `wellness` | Date window (`list_wellness`, paged `400`/page cap `3_660`) | `date >= start AND date <= end ORDER BY date ASC` (`startAt` `before: false`) | Single-field auto (`date`) |
+| `activities` | Timeline / range scan (`list_activities` / `list_all_activities_in_range`, `500`/page cap `5_000`) | `[local_date >= A AND local_date <= B] ORDER BY local_date DESC, __name__ DESC` (`startAt` `before: false`) | Single-field auto (`local_date` + implicit `__name__ DESC`) |
+| `activities` | Filtered by sport (`started_at`) | `sport_category == S ORDER BY started_at DESC` | **Composite** (`sport_category ASC, started_at DESC`) |
+| `activities` | Filtered by sport + local date range (`list_activities`) | `sport_category == S [AND local_date >= A AND local_date <= B] ORDER BY local_date DESC, __name__ DESC` | **Composite** (`sport_category ASC, local_date DESC` + implicit `__name__ DESC`) |
 | `activities` | Unparsed FIT retry sweep | `fit_parsed == false ORDER BY started_at DESC` | **Composite** (`fit_parsed ASC, started_at DESC`) |
 | `activities` | Engine load window | `started_at >= T1 AND started_at <= T2 ORDER BY started_at ASC` | Single-field auto (`started_at`) |
 | `streams` | Ordered chunks | `ORDER BY chunk_index ASC` | Single-field auto (`chunk_index`); `series` **exempt** |
@@ -1008,11 +1031,13 @@ service cloud.firestore {
 
 ### 6.3 Activity Streams Commit Order (No Partial Reads)
 
-1. Parse FIT ZIP in memory into chunks of `<= 600` samples (`chunk_0000`, `chunk_0001`, ...).
-2. Commit chunks in batches of `<= 100` writes per `:commit` (respecting 500-write and 10 MiB request limits).
-3. **Only after all chunks succeed:** update parent `activities/{activityId}` setting `fit_parsed = true`, `stream_chunk_count = N`, `stream_sample_count`, `stream_resolution`, `fit_parse_error = null`.
-4. If re-parsing shrank chunk count from `old_N > N`, delete trailing stale chunks `chunk_N .. chunk_{old_N - 1}` in a cleanup batch.
-5. On failure at step 2, leave `fit_parsed = false` and write sanitized `fit_parse_error` (retried on subsequent sync).
+1. Parse FIT/ZIP in memory into chunks of `<= 600` samples (`chunk_0000`, `chunk_0001`, ...).
+2. Read existing `stream_chunk_count` (`old_chunk_count`) on `/users/{uid}/activities/{activityId}`, then commit all new chunks in batches of `STREAM_BATCH_SIZE = 100` writes per `:commit` (respecting 500-write and 10 MiB request limits).
+3. **Only after all chunks succeed:** patch parent `activities/{activityId}` setting `fit_parsed = true`, `stream_chunk_count = N`, `stream_sample_count`, `stream_resolution`, `fit_parse_error = null`.
+   - For lazy on-demand parsing (`apply_parsed_fit_enrichment`), the parent `updateMask` is `["fit_parsed", "fit_parse_error", "stream_chunk_count", "stream_sample_count", "stream_resolution", "laps", "hr_zones_sec", "updated_at"]`, plus `power_zones_sec`, `normalized_power_w`, and `max_power_w` when present (`Some`).
+   - For `replace_activity_streams` (direct upload / eager sync), the parent `updateMask` updates `fit_parsed`, `fit_parse_error`, `stream_chunk_count`, `stream_sample_count`, `stream_resolution`, and `updated_at`.
+4. If re-parsing shrank chunk count from `old_N > N`, delete trailing stale chunks `chunk_N .. chunk_{old_N - 1}` in cleanup batches of `100`.
+5. On failure at step 2 or 3, leave `fit_parsed = false` and write sanitized `fit_parse_error` (max `300` chars).
 
 ### 6.4 Daily Wellness Partial-Sync Preservation
 

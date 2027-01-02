@@ -39,10 +39,11 @@ use crate::garmin::auth::{
 use crate::garmin::dto::{
     GarminActivityDetailDto, GarminActivitySearchResponse, GarminActivityTypeDto,
     GarminActivityWorkoutDto, GarminBodyBatteryDayDto, GarminDailyHrDto, GarminDailySummariesV2Dto,
-    GarminFitnessAgeDto, GarminHrZoneDto, GarminHrvDayDto, GarminHrvRangeDto,
-    GarminHydrationDayDto, GarminProfileSettingsDto, GarminSleepDayDto, GarminSpo2Dto,
-    GarminStepsDayDto, GarminStressDayDto, GarminVo2MaxDayDto, GarminWeightGoalDto,
-    GarminWeightRangeDto, GarminWellnessActivityDto, parse_garmin_date,
+    GarminDailySummaryV2ItemDto, GarminFitnessAgeDto, GarminHrZoneDto, GarminHrvDayDto,
+    GarminHrvRangeDto, GarminHrvSummaryItemDto, GarminHydrationDayDto, GarminListResponse,
+    GarminProfileSettingsDto, GarminSleepDayDto, GarminSpo2Dto, GarminStepsDayDto,
+    GarminStressDayDto, GarminVo2MaxDayDto, GarminWeightGoalDto, GarminWeightRangeDto,
+    GarminWellnessActivityDto, parse_garmin_date,
 };
 use crate::traits::{
     ActivityDetail, ActivitySearchQuery, ActivityTypeInfo, ActivityWorkoutSummary,
@@ -562,12 +563,31 @@ impl GarminPersonalApiClient {
         if status == StatusCode::NO_CONTENT || is_blank_bytes(&bytes) {
             return Ok(None);
         }
-        serde_json::from_slice::<T>(&bytes)
-            .map(Some)
-            .map_err(|err| ProviderError::Decode {
+        serde_json::from_slice::<Option<T>>(&bytes).map_err(|err| {
+            let shape = describe_json_shape(&bytes);
+            tracing::warn!(
+                operation = endpoint,
+                bytes = bytes.len(),
+                shape = %shape,
+                error = %err,
+                "Garmin JSON decode failed"
+            );
+            ProviderError::Decode {
                 endpoint: endpoint.to_owned(),
                 message: format!("invalid JSON payload: {err}"),
-            })
+            }
+        })
+    }
+
+    async fn get_json_list<T: DeserializeOwned>(
+        &self,
+        endpoint: &'static str,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<T>, ProviderError> {
+        let list: Option<GarminListResponse<T>> =
+            self.get_json_optional(endpoint, path, query).await?;
+        Ok(list.map_or_else(Vec::new, |envelope| envelope.items))
     }
 
     // -------------------------------------------------------------------------
@@ -610,9 +630,10 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminSleepDayDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_SLEEP_BB_HYDRATION_CHUNK_DAYS)?;
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
-            let page: Option<Vec<GarminSleepDayDto>> = self
-                .get_json_optional(
+            let res: Result<Vec<GarminSleepDayDto>, ProviderError> = self
+                .get_json_list(
                     "sleep_summaries",
                     PATH_SLEEP_SUMMARIES,
                     &[
@@ -620,12 +641,12 @@ impl GarminPersonalApiClient {
                         ("endDate", end.to_string()),
                     ],
                 )
-                .await?;
-            if let Some(items) = page {
+                .await;
+            if let Some(items) = tracker.record("sleep_summaries", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 4. `GET /hrv-service/hrv/{calendarDate}`
@@ -650,20 +671,23 @@ impl GarminPersonalApiClient {
         end_date: NaiveDate,
     ) -> Result<Option<GarminHrvRangeDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
-        let mut combined: Option<GarminHrvRangeDto> = None;
+        let mut summaries: Vec<GarminHrvSummaryItemDto> = Vec::new();
+        let mut has_any = false;
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_HRV_DAILY}/{start}/{end}");
-            if let Some(page) = self
-                .get_json_optional::<GarminHrvRangeDto>("hrv_summaries", &path, &[])
-                .await?
-            {
-                match &mut combined {
-                    Some(acc) => acc.hrv_summaries.extend(page.hrv_summaries),
-                    None => combined = Some(page),
-                }
+            let res: Result<Option<GarminListResponse<GarminHrvSummaryItemDto>>, ProviderError> =
+                self.get_json_optional("hrv_summaries", &path, &[]).await;
+            if let Some(Some(page)) = tracker.record("hrv_summaries", res)? {
+                has_any = true;
+                summaries.extend(page.items);
             }
         }
-        Ok(combined)
+        let value = has_any.then(|| GarminHrvRangeDto {
+            hrv_summaries: summaries,
+            extra: BTreeMap::new(),
+        });
+        tracker.finish_or_err(value)
     }
 
     /// 6. `GET /wellness-service/wellness/bodyBattery/reports/daily` (auto-chunked to `<= 31` days).
@@ -677,9 +701,10 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminBodyBatteryDayDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_SLEEP_BB_HYDRATION_CHUNK_DAYS)?;
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
-            let page: Option<Vec<GarminBodyBatteryDayDto>> = self
-                .get_json_optional(
+            let res: Result<Vec<GarminBodyBatteryDayDto>, ProviderError> = self
+                .get_json_list(
                     "body_battery",
                     PATH_BODY_BATTERY,
                     &[
@@ -687,12 +712,12 @@ impl GarminPersonalApiClient {
                         ("endDate", end.to_string()),
                     ],
                 )
-                .await?;
-            if let Some(items) = page {
+                .await;
+            if let Some(items) = tracker.record("body_battery", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 7. `GET /usersummary-service/stats/stress/daily/{startDate}/{endDate}` (chunked to `<= 28` days).
@@ -706,15 +731,16 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminStressDayDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_STRESS_DAILY}/{start}/{end}");
-            let page: Option<Vec<GarminStressDayDto>> =
-                self.get_json_optional("daily_stress", &path, &[]).await?;
-            if let Some(items) = page {
+            let res: Result<Vec<GarminStressDayDto>, ProviderError> =
+                self.get_json_list("daily_stress", &path, &[]).await;
+            if let Some(items) = tracker.record("daily_stress", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 8. `GET /usersummary-service/stats/steps/daily/{startDate}/{endDate}` (chunked to `<= 28` days).
@@ -728,15 +754,16 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminStepsDayDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_STEPS_DAILY}/{start}/{end}");
-            let page: Option<Vec<GarminStepsDayDto>> =
-                self.get_json_optional("daily_steps", &path, &[]).await?;
-            if let Some(items) = page {
+            let res: Result<Vec<GarminStepsDayDto>, ProviderError> =
+                self.get_json_list("daily_steps", &path, &[]).await;
+            if let Some(items) = tracker.record("daily_steps", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 9. `GET /usersummary-service/stats/hydration/daily/{startDate}/{endDate}` (chunked to `<= 31` days).
@@ -750,16 +777,16 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminHydrationDayDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_SLEEP_BB_HYDRATION_CHUNK_DAYS)?;
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_HYDRATION_DAILY}/{start}/{end}");
-            let page: Option<Vec<GarminHydrationDayDto>> = self
-                .get_json_optional("daily_hydration", &path, &[])
-                .await?;
-            if let Some(items) = page {
+            let res: Result<Vec<GarminHydrationDayDto>, ProviderError> =
+                self.get_json_list("daily_hydration", &path, &[]).await;
+            if let Some(items) = tracker.record("daily_hydration", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 10. `GET /wellness-service/wellness/dailyHeartRate?date={YYYY-MM-DD}`
@@ -801,9 +828,10 @@ impl GarminPersonalApiClient {
     ) -> Result<GarminDailySummariesV2Dto, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
         let mut combined = GarminDailySummariesV2Dto::default();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
-            let result: Option<GarminDailySummariesV2Dto> = self
-                .get_json_optional(
+            let res: Result<Vec<GarminDailySummaryV2ItemDto>, ProviderError> = self
+                .get_json_list(
                     "daily_summaries_v2",
                     PATH_DAILY_SUMMARIES_V2,
                     &[
@@ -811,12 +839,12 @@ impl GarminPersonalApiClient {
                         ("endDate", end.to_string()),
                     ],
                 )
-                .await?;
-            if let Some(dto) = result {
-                combined.data.extend(dto.data);
+                .await;
+            if let Some(items) = tracker.record("daily_summaries_v2", res)? {
+                combined.data.extend(items);
             }
         }
-        Ok(combined)
+        tracker.finish_or_err(combined)
     }
 
     /// 13. `GET /weight-service/weight/range/{startDate}/{endDate}?includeAll=true` (auto-chunked to `<= 28` days).
@@ -833,16 +861,17 @@ impl GarminPersonalApiClient {
     ) -> Result<Option<GarminWeightRangeDto>, ProviderError> {
         let chunks = chunk_date_range(start_date, end_date, MAX_STRESS_STEPS_CHUNK_DAYS)?;
         let mut combined: Option<GarminWeightRangeDto> = None;
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_WEIGHT_RANGE}/{start}/{end}");
-            if let Some(page) = self
+            let res = self
                 .get_json_optional::<GarminWeightRangeDto>(
                     "weight_range",
                     &path,
                     &[("includeAll", "true".to_owned())],
                 )
-                .await?
-            {
+                .await;
+            if let Some(Some(page)) = tracker.record("weight_range", res)? {
                 match &mut combined {
                     Some(acc) => {
                         acc.daily_weight_summaries
@@ -856,7 +885,7 @@ impl GarminPersonalApiClient {
                 }
             }
         }
-        Ok(combined)
+        tracker.finish_or_err(combined)
     }
 
     /// 14. `GET /goal-service/goal/user/effective/weightgoal/{startDate}/{endDate}`
@@ -891,15 +920,16 @@ impl GarminPersonalApiClient {
             .map(|sport| ("sport", (*sport).to_owned()))
             .collect();
         let mut all = Vec::new();
+        let mut tracker = SubEndpointTracker::default();
         for (start, end) in chunks {
             let path = format!("{PATH_VO2_MAX}/{start}/{end}");
-            let page: Option<Vec<GarminVo2MaxDayDto>> =
-                self.get_json_optional("vo2_max", &path, &query).await?;
-            if let Some(items) = page {
+            let res: Result<Vec<GarminVo2MaxDayDto>, ProviderError> =
+                self.get_json_list("vo2_max", &path, &query).await;
+            if let Some(items) = tracker.record("vo2_max", res)? {
                 all.extend(items);
             }
         }
-        Ok(all)
+        tracker.finish_or_err(all)
     }
 
     /// 16. `GET /fitnessage-service/fitnessage/v2/{calendarDate}`
@@ -919,10 +949,8 @@ impl GarminPersonalApiClient {
     /// # Errors
     /// Returns [`ProviderError`] on HTTP or JSON decode failures.
     pub async fn fetch_hr_zones_v2(&self) -> Result<Vec<GarminHrZoneDto>, ProviderError> {
-        let items: Option<Vec<GarminHrZoneDto>> = self
-            .get_json_optional("hr_zones_v2", PATH_HR_ZONES_V2, &[])
-            .await?;
-        Ok(items.unwrap_or_default())
+        self.get_json_list("hr_zones_v2", PATH_HR_ZONES_V2, &[])
+            .await
     }
 
     /// 18. `GET /wellnessactivity-service/activity/summary/range/{startDate}/{endDate}`
@@ -936,10 +964,7 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<GarminWellnessActivityDto>, ProviderError> {
         ensure_valid_range(start_date, end_date)?;
         let path = format!("{PATH_WELLNESS_ACTIVITIES}/{start_date}/{end_date}");
-        let items: Option<Vec<GarminWellnessActivityDto>> = self
-            .get_json_optional("wellness_activities", &path, &[])
-            .await?;
-        Ok(items.unwrap_or_default())
+        self.get_json_list("wellness_activities", &path, &[]).await
     }
 
     /// 19. `GET /activity-service/activity/activityTypes/simple`
@@ -947,11 +972,10 @@ impl GarminPersonalApiClient {
     /// # Errors
     /// Returns [`ProviderError`] on HTTP or JSON decode failures.
     pub async fn fetch_activity_types(&self) -> Result<Vec<ActivityTypeInfo>, ProviderError> {
-        let items: Option<Vec<GarminActivityTypeDto>> = self
-            .get_json_optional("activity_types", PATH_ACTIVITY_TYPES, &[])
+        let items: Vec<GarminActivityTypeDto> = self
+            .get_json_list("activity_types", PATH_ACTIVITY_TYPES, &[])
             .await?;
         Ok(items
-            .unwrap_or_default()
             .into_iter()
             .filter_map(Option::<ActivityTypeInfo>::from)
             .collect())
@@ -967,11 +991,9 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<ActivityWorkoutSummary>, ProviderError> {
         let numeric_id = parse_positive_activity_id(activity_id)?;
         let path = format!("{PATH_ACTIVITY_DETAIL}/{numeric_id}/workouts");
-        let items: Option<Vec<GarminActivityWorkoutDto>> = self
-            .get_json_optional("activity_workouts", &path, &[])
-            .await?;
+        let items: Vec<GarminActivityWorkoutDto> =
+            self.get_json_list("activity_workouts", &path, &[]).await?;
         Ok(items
-            .unwrap_or_default()
             .into_iter()
             .map(ActivityWorkoutSummary::from)
             .collect())
@@ -988,20 +1010,28 @@ impl GarminPersonalApiClient {
     ) -> Result<Vec<DailyWellness>, ProviderError> {
         let now = self.clock.now_utc();
         let mut days: BTreeMap<NaiveDate, DailyWellness> = BTreeMap::new();
+        let mut tracker = SubEndpointTracker::default();
 
-        let sleep = self.fetch_sleep_summaries(start_date, end_date).await?;
-        for item in sleep {
-            let eff = item.effective();
-            if let Some(date) = parse_garmin_date(eff.calendar_date.as_deref()) {
-                let row = entry_for_date(&mut days, date, now);
-                row.sleep = Some(item.to_summary());
-                if row.rhr_bpm.is_none() {
-                    row.rhr_bpm = eff.resting_heart_rate;
+        if let Some(sleep) = tracker.record(
+            "sleep_summaries",
+            self.fetch_sleep_summaries(start_date, end_date).await,
+        )? {
+            for item in sleep {
+                let eff = item.effective();
+                if let Some(date) = parse_garmin_date(eff.calendar_date.as_deref()) {
+                    let row = entry_for_date(&mut days, date, now);
+                    row.sleep = Some(item.to_summary());
+                    if row.rhr_bpm.is_none() {
+                        row.rhr_bpm = eff.resting_heart_rate;
+                    }
                 }
             }
         }
 
-        if let Some(hrv_range) = self.fetch_hrv_summaries(start_date, end_date).await? {
+        if let Some(Some(hrv_range)) = tracker.record(
+            "hrv_summaries",
+            self.fetch_hrv_summaries(start_date, end_date).await,
+        )? {
             for item in hrv_range.hrv_summaries {
                 if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
                     entry_for_date(&mut days, date, now).hrv = Some(item.to_summary());
@@ -1009,37 +1039,53 @@ impl GarminPersonalApiClient {
             }
         }
 
-        let body_battery = self.fetch_body_battery(start_date, end_date).await?;
-        for item in body_battery {
-            if let Some(date) = parse_garmin_date(item.date.as_deref()) {
-                entry_for_date(&mut days, date, now).body_battery = Some(item.to_summary());
+        if let Some(body_battery) = tracker.record(
+            "body_battery",
+            self.fetch_body_battery(start_date, end_date).await,
+        )? {
+            for item in body_battery {
+                if let Some(date) = parse_garmin_date(item.date.as_deref()) {
+                    entry_for_date(&mut days, date, now).body_battery = Some(item.to_summary());
+                }
             }
         }
 
-        let stress = self.fetch_daily_stress(start_date, end_date).await?;
-        for item in stress {
-            if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
-                entry_for_date(&mut days, date, now).stress = Some(item.to_summary());
+        if let Some(stress) = tracker.record(
+            "daily_stress",
+            self.fetch_daily_stress(start_date, end_date).await,
+        )? {
+            for item in stress {
+                if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
+                    entry_for_date(&mut days, date, now).stress = Some(item.to_summary());
+                }
             }
         }
 
-        let steps = self.fetch_daily_steps(start_date, end_date).await?;
-        for item in steps {
-            if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
-                entry_for_date(&mut days, date, now).steps = item.total_steps;
+        if let Some(steps) = tracker.record(
+            "daily_steps",
+            self.fetch_daily_steps(start_date, end_date).await,
+        )? {
+            for item in steps {
+                if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
+                    entry_for_date(&mut days, date, now).steps = item.total_steps;
+                }
             }
         }
 
-        let hydration = self.fetch_daily_hydration(start_date, end_date).await?;
-        for item in hydration {
-            if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
-                entry_for_date(&mut days, date, now).hydration_ml = item.value_in_ml;
+        if let Some(hydration) = tracker.record(
+            "daily_hydration",
+            self.fetch_daily_hydration(start_date, end_date).await,
+        )? {
+            for item in hydration {
+                if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
+                    entry_for_date(&mut days, date, now).hydration_ml = item.value_in_ml;
+                }
             }
         }
 
-        self.merge_summaries_and_biometrics(start_date, end_date, now, &mut days)
+        self.merge_summaries_and_biometrics(start_date, end_date, now, &mut days, &mut tracker)
             .await?;
-        Ok(days.into_values().collect())
+        tracker.finish_or_err(days.into_values().collect())
     }
 
     async fn merge_summaries_and_biometrics(
@@ -1048,56 +1094,51 @@ impl GarminPersonalApiClient {
         end_date: NaiveDate,
         now: DateTime<Utc>,
         days: &mut BTreeMap<NaiveDate, DailyWellness>,
+        tracker: &mut SubEndpointTracker,
     ) -> Result<(), ProviderError> {
-        let summaries = self.fetch_daily_summaries_v2(start_date, end_date).await?;
-        for item in summaries.data {
-            if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
-                let row = entry_for_date(days, date, now);
-                if item.resting_heart_rate.is_some() {
-                    row.rhr_bpm = item.resting_heart_rate;
-                }
-                if row.steps.is_none() {
-                    row.steps = item.total_steps;
-                }
-                if item.active_kilocalories.is_some() {
-                    row.active_kcal = item.active_kilocalories;
-                }
-                if row.spo2.is_none() && (item.average_spo2.is_some() || item.lowest_spo2.is_some())
-                {
-                    row.spo2 = Some(switchback_domain::Spo2Summary {
-                        avg_pct: item.average_spo2,
-                        lowest_pct: item.lowest_spo2,
-                        latest_pct: item.average_spo2,
-                    });
+        if let Some(summaries) = tracker.record(
+            "daily_summaries_v2",
+            self.fetch_daily_summaries_v2(start_date, end_date).await,
+        )? {
+            for item in summaries.data {
+                if let Some(date) = parse_garmin_date(item.calendar_date.as_deref()) {
+                    merge_daily_summary_v2_item(entry_for_date(days, date, now), &item);
                 }
             }
         }
 
-        if let Some(weights) = self.fetch_weight_range(start_date, end_date).await? {
+        if let Some(Some(weights)) = tracker.record(
+            "weight_range",
+            self.fetch_weight_range(start_date, end_date).await,
+        )? {
             for (date, kg) in weights.daily_weights_kg() {
                 entry_for_date(days, date, now).weight_kg = Some(kg);
             }
         }
 
-        let vo2 = self
-            .fetch_vo2_max(start_date, end_date, &["RUNNING", "CYCLING"])
-            .await?;
-        for item in vo2 {
-            if let Some(date) = item.date() {
-                let (running, cycling) = item.values();
-                if running.is_some() || cycling.is_some() {
-                    entry_for_date(days, date, now).vo2_max =
-                        Some(Vo2MaxSummary { running, cycling });
+        if let Some(vo2) = tracker.record(
+            "vo2_max",
+            self.fetch_vo2_max(start_date, end_date, &["RUNNING", "CYCLING"])
+                .await,
+        )? {
+            for item in vo2 {
+                if let Some(date) = item.date() {
+                    let (running, cycling) = item.values();
+                    if running.is_some() || cycling.is_some() {
+                        entry_for_date(days, date, now).vo2_max =
+                            Some(Vo2MaxSummary { running, cycling });
+                    }
                 }
             }
         }
 
         self.backfill_recent_rhr(start_date, end_date, now, days)
             .await;
-        if let Some(spo2) = self.fetch_spo2(end_date).await? {
+        if let Some(Some(spo2)) = tracker.record("spo2_day", self.fetch_spo2(end_date).await)? {
             entry_for_date(days, end_date, now).spo2 = Some(spo2.to_summary());
         }
-        if let Some(age) = self.fetch_fitness_age(end_date).await?
+        if let Some(Some(age)) =
+            tracker.record("fitness_age", self.fetch_fitness_age(end_date).await)?
             && let Some(val) = age.fitness_age
         {
             entry_for_date(days, end_date, now).fitness_age = opt_fitness_age_int(val);
@@ -1172,20 +1213,37 @@ impl HealthDataProvider for GarminPersonalApiClient {
         as_of_date: NaiveDate,
     ) -> Result<ProviderBiometrics, ProviderError> {
         let lookback_start = as_of_date - chrono::Duration::days(30);
-        let hr_zones_raw = self.fetch_hr_zones_v2().await?;
+        let mut tracker = SubEndpointTracker::default();
+        let hr_zones_raw = tracker
+            .record("hr_zones_v2", self.fetch_hr_zones_v2().await)?
+            .unwrap_or_default();
         let hr_zones = select_primary_hr_zones(&hr_zones_raw);
-        let weights = self.fetch_weight_range(lookback_start, as_of_date).await?;
-        let goals = self.fetch_weight_goals(lookback_start, as_of_date).await?;
-        let vo2 = self
-            .fetch_vo2_max(lookback_start, as_of_date, &["RUNNING", "CYCLING"])
-            .await?;
+        let weights = tracker
+            .record(
+                "weight_range",
+                self.fetch_weight_range(lookback_start, as_of_date).await,
+            )?
+            .flatten();
+        let goals = tracker
+            .record(
+                "weight_goals",
+                self.fetch_weight_goals(lookback_start, as_of_date).await,
+            )?
+            .unwrap_or_default();
+        let vo2 = tracker
+            .record(
+                "vo2_max",
+                self.fetch_vo2_max(lookback_start, as_of_date, &["RUNNING", "CYCLING"])
+                    .await,
+            )?
+            .unwrap_or_default();
         let (vo2_max_running, vo2_max_cycling) = extract_latest_vo2(&vo2);
-        let fitness_age = self
-            .fetch_fitness_age(as_of_date)
-            .await?
+        let fitness_age = tracker
+            .record("fitness_age", self.fetch_fitness_age(as_of_date).await)?
+            .flatten()
             .and_then(|dto| dto.fitness_age);
 
-        Ok(ProviderBiometrics {
+        tracker.finish_or_err(ProviderBiometrics {
             as_of_date,
             weight_kg: weights
                 .as_ref()
@@ -1309,6 +1367,133 @@ fn parse_positive_activity_id(raw: &str) -> Result<i64, ProviderError> {
 
 fn is_blank_bytes(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
+}
+
+/// Classifies whether an error from an individual Garmin sub-endpoint or chunk must
+/// abort the entire sync immediately (fail closed) vs. be logged and skipped.
+const fn is_fatal_sub_endpoint_error(err: &ProviderError) -> bool {
+    matches!(
+        err,
+        ProviderError::Unauthorized { .. }
+            | ProviderError::RateLimited { .. }
+            | ProviderError::SsrfRejected { .. }
+            | ProviderError::InvalidConfig { .. }
+            | ProviderError::InvalidDateRange { .. }
+            | ProviderError::Transport { .. }
+    )
+}
+
+/// Tracks partial outcomes across multiple Garmin sub-endpoints or date chunks so
+/// a single quirky auxiliary endpoint never aborts the whole sync while a total
+/// outage (zero successes) still fails loudly.
+#[derive(Default)]
+struct SubEndpointTracker {
+    succeeded: usize,
+    last_non_fatal: Option<ProviderError>,
+}
+
+impl SubEndpointTracker {
+    fn record<T>(
+        &mut self,
+        endpoint: &'static str,
+        result: Result<T, ProviderError>,
+    ) -> Result<Option<T>, ProviderError> {
+        match result {
+            Ok(value) => {
+                self.succeeded += 1;
+                Ok(Some(value))
+            }
+            Err(err) if is_fatal_sub_endpoint_error(&err) => Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    operation = endpoint,
+                    error = %err,
+                    "skipping non-fatal Garmin sub-endpoint failure"
+                );
+                self.last_non_fatal = Some(err);
+                Ok(None)
+            }
+        }
+    }
+
+    fn finish_or_err<T>(self, value: T) -> Result<T, ProviderError> {
+        if self.succeeded == 0
+            && let Some(err) = self.last_non_fatal
+        {
+            return Err(err);
+        }
+        Ok(value)
+    }
+}
+
+/// Produces a PII-free structural summary of a raw response payload for decode diagnostics.
+fn describe_json_shape(bytes: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(serde_json::Value::Null) => "null".to_owned(),
+        Ok(serde_json::Value::Bool(_)) => "bool".to_owned(),
+        Ok(serde_json::Value::Number(_)) => "number".to_owned(),
+        Ok(serde_json::Value::String(_)) => "string".to_owned(),
+        Ok(serde_json::Value::Array(arr)) => {
+            let first_kind = arr.first().map_or("empty", |v| match v {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            });
+            format!("array(len={},first={first_kind})", arr.len())
+        }
+        Ok(serde_json::Value::Object(map)) => {
+            let keys: Vec<&str> = map.keys().take(12).map(String::as_str).collect();
+            format!("object(len={},keys=[{}])", map.len(), keys.join(","))
+        }
+        Err(_) => "non-json".to_owned(),
+    }
+}
+
+fn merge_daily_summary_v2_item(row: &mut DailyWellness, item: &GarminDailySummaryV2ItemDto) {
+    if item.resting_heart_rate.is_some() {
+        row.rhr_bpm = item.resting_heart_rate;
+    }
+    if row.steps.is_none() {
+        row.steps = item.total_steps;
+    }
+    if item.active_kilocalories.is_some() {
+        row.active_kcal = item.active_kilocalories;
+    }
+    if row.stress.is_none()
+        && (item.average_stress_level.is_some() || item.max_stress_level.is_some())
+    {
+        row.stress = Some(switchback_domain::StressSummary {
+            avg_level: item.average_stress_level,
+            max_level: item.max_stress_level,
+            rest_sec: None,
+            low_sec: None,
+            medium_sec: None,
+            high_sec: None,
+        });
+    }
+    if row.body_battery.is_none()
+        && (item.body_battery_highest_value.is_some()
+            || item.body_battery_lowest_value.is_some()
+            || item.body_battery_most_recent_value.is_some())
+    {
+        row.body_battery = Some(switchback_domain::BodyBatterySummary {
+            charged: item.body_battery_charged_value,
+            drained: item.body_battery_drained_value,
+            morning_high: item.body_battery_highest_value,
+            evening_low: item.body_battery_lowest_value,
+            current: item.body_battery_most_recent_value,
+        });
+    }
+    if row.spo2.is_none() && (item.average_spo2.is_some() || item.lowest_spo2.is_some()) {
+        row.spo2 = Some(switchback_domain::Spo2Summary {
+            avg_pct: item.average_spo2,
+            lowest_pct: item.lowest_spo2,
+            latest_pct: item.average_spo2,
+        });
+    }
 }
 
 fn entry_for_date(
@@ -2085,6 +2270,121 @@ mod tests {
                 .all(|d| d.date != NaiveDate::from_ymd_opt(2026, 12, 30).unwrap())
         );
 
+        handle.abort();
+    }
+
+    fn resilient_sync_mock_response(method: &str, target: &str) -> MockResponse {
+        if method == "POST" {
+            return MockResponse::text(200, make_jwt(1_800_086_400, "resilient"));
+        }
+        if target.starts_with(PATH_SLEEP_SUMMARIES) {
+            return MockResponse::json(
+                200,
+                r#"[{"calendarDate":"2026-12-20","sleepTimeSeconds":27000.0,"sleepScores":{"overall":{"value":85.0}}}]"#,
+            );
+        }
+        if target.starts_with(PATH_HRV_DAILY) {
+            return if target.contains("2026-11-22") {
+                MockResponse::json(200, "null")
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"{"hrvSummaries":[{"calendarDate":"2026-12-20","lastNightAvg":58.5,"status":"BALANCED"}]}"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_HYDRATION_DAILY) {
+            return if target.contains("2026-11-22") {
+                // Simulate corrupted non-JSON upstream error page on older chunk.
+                MockResponse::text(200, b"<html>bad gateway</html>")
+            } else {
+                MockResponse::json(
+                    200,
+                    r#"[{"calendarDate":"2026-12-20","valueInML":1850.0,"goalInML":2400.0}]"#,
+                )
+            };
+        }
+        if target.starts_with(PATH_STRESS_DAILY) {
+            return MockResponse::json(
+                200,
+                r#"[{"calendarDate":"2026-12-20","values":{"overallStressLevel":31.0,"restStressDuration":32000.0}}]"#,
+            );
+        }
+        if target.starts_with(PATH_VO2_MAX) {
+            return MockResponse::text(404, b"not found");
+        }
+        if target.starts_with(PATH_SPO2_DAY) {
+            return MockResponse::text(500, b"upstream error");
+        }
+        MockResponse::json(200, "{}")
+    }
+
+    #[tokio::test]
+    async fn test_garmin_client_survives_null_bodies_floats_and_partial_sub_endpoint_failures() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now));
+        let (base_url, handle) = spawn_mock_server(Arc::new(|method, target, _auth| {
+            resilient_sync_mock_response(method, target)
+        }))
+        .await;
+
+        let client = GarminPersonalApiClient::new(
+            "resilient-token",
+            GarminRegion::Global,
+            &GarminClientConfig {
+                base_url: Some(base_url),
+                allow_loopback_http: true,
+                ..GarminClientConfig::default()
+            },
+            clock,
+        )
+        .unwrap();
+
+        let start = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
+        let end = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let days = client.sync_wellness(start, end).await.unwrap();
+        let dec20 = days
+            .iter()
+            .find(|d| d.date == NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())
+            .unwrap();
+        assert_eq!(dec20.sleep.as_ref().unwrap().duration_sec, Some(27_000));
+        assert_eq!(dec20.sleep.as_ref().unwrap().score, Some(85));
+        assert_eq!(dec20.hrv.as_ref().unwrap().last_night_avg_ms, Some(58.5));
+        assert_eq!(dec20.hydration_ml, Some(1850));
+        assert_eq!(dec20.stress.as_ref().unwrap().avg_level, Some(31));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_garmin_client_fails_closed_on_unauthorized_or_total_upstream_outage() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now));
+        let (base_url, handle) = spawn_mock_server(Arc::new(|method, _target, _auth| {
+            if method == "POST" {
+                return MockResponse::text(200, make_jwt(1_800_086_400, "outage"));
+            }
+            MockResponse::text(500, b"garmin down")
+        }))
+        .await;
+
+        let client = GarminPersonalApiClient::new(
+            "outage-token",
+            GarminRegion::Global,
+            &GarminClientConfig {
+                base_url: Some(base_url),
+                allow_loopback_http: true,
+                ..GarminClientConfig::default()
+            },
+            clock,
+        )
+        .unwrap();
+
+        let day = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert!(matches!(
+            client.sync_wellness(day, day).await,
+            Err(ProviderError::UpstreamStatus { status: 500, .. })
+        ));
         handle.abort();
     }
 }

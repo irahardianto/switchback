@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
+use serde::de::{DeserializeOwned, Deserializer};
 use serde_json::Value;
 use switchback_domain::{
     Activity, ActivityId, ActivitySource, AdherenceStatus, BodyBatterySummary, HrZone, HrvStatus,
@@ -17,6 +18,146 @@ use switchback_domain::{
 use crate::traits::{
     ActivityDetail, ActivityTypeInfo, ActivityWorkoutSummary, ProviderProfileSettings,
 };
+
+/// Permissive integer deserializer accepting JSON integers, finite floats (rounded),
+/// numeric strings, `null`, or unexpected vendor field shapes (falling back to `None`).
+fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| value_to_i64(&v)))
+}
+
+/// Permissive finite `f64` deserializer accepting JSON numbers, numeric strings, `null`,
+/// or unexpected vendor field shapes (falling back to `None`).
+fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| value_to_f64(&v)))
+}
+
+/// Permissive `Vec<T>` deserializer accepting JSON arrays or `null` (empty vec),
+/// while skipping `null` or malformed elements instead of failing the entire payload.
+fn de_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(decode_vec_items(items)),
+        Some(_) => Err(serde::de::Error::custom("expected JSON array or null")),
+    }
+}
+
+/// Permissive nested struct deserializer returning `None` for `null` or unexpected JSON shapes.
+fn de_opt_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(match raw {
+        None | Some(Value::Null) => None,
+        Some(other) => serde_json::from_value::<T>(other).ok(),
+    })
+}
+
+fn value_to_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num
+            .as_i64()
+            .or_else(|| num.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| opt_f64_to_i64(num.as_f64())),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed
+                .parse::<i64>()
+                .ok()
+                .or_else(|| opt_f64_to_i64(trimmed.parse::<f64>().ok()))
+        }
+        _ => None,
+    }
+}
+
+fn value_to_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(num) => num.as_f64().filter(|f| f.is_finite()),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.parse::<f64>().ok().filter(|f| f.is_finite())
+        }
+        _ => None,
+    }
+}
+
+/// Permissive list envelope accepting a bare JSON array, `null`, an empty object `{}`,
+/// or an object wrapping the array under common Garmin collection keys.
+#[derive(Debug, Clone)]
+pub struct GarminListResponse<T> {
+    /// Decoded items (malformed/null items skipped cleanly).
+    pub items: Vec<T>,
+}
+
+impl<T> Default for GarminListResponse<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for GarminListResponse<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<Value>::deserialize(deserializer)?;
+        let items = match raw {
+            Some(Value::Array(arr)) => decode_vec_items(arr),
+            Some(Value::Object(mut map)) => {
+                const WRAPPER_KEYS: &[&str] = &[
+                    "data",
+                    "items",
+                    "values",
+                    "summaries",
+                    "activities",
+                    "dailySleepSummaries",
+                    "hrvSummaries",
+                    "weightGoals",
+                ];
+                let mut extracted = Vec::new();
+                for key in WRAPPER_KEYS {
+                    if let Some(val) = map.remove(*key) {
+                        if let Value::Array(arr) = val {
+                            extracted = decode_vec_items(arr);
+                        }
+                        break;
+                    }
+                }
+                extracted
+            }
+            _ => Vec::new(),
+        };
+        Ok(Self { items })
+    }
+}
+
+fn decode_vec_items<T: DeserializeOwned>(items: Vec<Value>) -> Vec<T> {
+    items
+        .into_iter()
+        .filter(|v| !v.is_null())
+        .filter_map(|v| serde_json::from_value::<T>(v).ok())
+        .collect()
+}
 
 /// Converts Garmin weight in **grams** to kilograms, rejecting non-finite or non-positive values.
 #[must_use]
@@ -164,6 +305,7 @@ impl From<GarminProfileSettingsDto> for ProviderProfileSettings {
 #[serde(default)]
 pub struct GarminSleepScoresDto {
     /// Overall sleep score entry.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub overall: Option<GarminScoreValueDto>,
 }
 
@@ -172,6 +314,7 @@ pub struct GarminSleepScoresDto {
 #[serde(default)]
 pub struct GarminScoreValueDto {
     /// Integer score value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub value: Option<i64>,
 }
 
@@ -183,23 +326,31 @@ pub struct GarminSleepDayDto {
     #[serde(alias = "date")]
     pub calendar_date: Option<String>,
     /// Optional nested `dailySleepDTO` wrapper used by some Garmin sleep endpoints.
-    #[serde(rename = "dailySleepDTO")]
+    #[serde(rename = "dailySleepDTO", deserialize_with = "de_opt_lenient")]
     pub daily_sleep_dto: Option<Box<GarminSleepDayDto>>,
     /// Total sleep duration (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub sleep_time_seconds: Option<i64>,
     /// Deep sleep duration (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub deep_sleep_seconds: Option<i64>,
     /// Light sleep duration (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub light_sleep_seconds: Option<i64>,
     /// REM sleep duration (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub rem_sleep_seconds: Option<i64>,
     /// Awake duration (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub awake_sleep_seconds: Option<i64>,
     /// Direct sleep score fallback.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub sleep_score: Option<i64>,
     /// Nested sleep scores object.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub sleep_scores: Option<GarminSleepScoresDto>,
     /// Sleep efficiency percentage.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub sleep_efficiency: Option<f64>,
     /// Sleep start timestamp (GMT millis or ISO string).
     #[serde(rename = "sleepStartTimestampGMT")]
@@ -208,6 +359,7 @@ pub struct GarminSleepDayDto {
     #[serde(rename = "sleepEndTimestampGMT")]
     pub sleep_end_timestamp_gmt: Option<Value>,
     /// Resting HR sometimes bundled with single-day sleep payload.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub resting_heart_rate: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -230,6 +382,12 @@ impl GarminSleepDayDto {
             .as_ref()
             .and_then(|scores| scores.overall.as_ref())
             .and_then(|overall| overall.value)
+            .or_else(|| {
+                self.sleep_scores
+                    .as_ref()
+                    .and_then(|scores| scores.overall.as_ref())
+                    .and_then(|overall| overall.value)
+            })
             .or(src.sleep_score);
         SleepSummary {
             duration_sec: src.sleep_time_seconds,
@@ -250,8 +408,10 @@ impl GarminSleepDayDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminHrvBaselineDto {
     /// Lower edge of balanced baseline (ms).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub balanced_low: Option<f64>,
     /// Upper edge of balanced baseline (ms).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub balanced_upper: Option<f64>,
 }
 
@@ -262,13 +422,16 @@ pub struct GarminHrvSummaryItemDto {
     /// Calendar date string (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Weekly average HRV (ms).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub weekly_avg: Option<f64>,
     /// Last night average HRV (ms).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub last_night_avg: Option<f64>,
     /// Peak 5-minute HRV (ms).
-    #[serde(rename = "lastNight5MinHigh")]
+    #[serde(rename = "lastNight5MinHigh", deserialize_with = "de_opt_f64")]
     pub last_night_5min_high: Option<f64>,
     /// Baseline window.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub baseline: Option<GarminHrvBaselineDto>,
     /// Status string (e.g., `"BALANCED"`).
     pub status: Option<String>,
@@ -297,8 +460,10 @@ impl GarminHrvSummaryItemDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminHrvDayDto {
     /// Summary object for the day.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub hrv_summary: Option<GarminHrvSummaryItemDto>,
     /// Overnight HRV readings array (opaque for forward compatibility).
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub hrv_readings: Vec<Value>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -310,6 +475,7 @@ pub struct GarminHrvDayDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminHrvRangeDto {
     /// Daily HRV summary entries.
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub hrv_summaries: Vec<GarminHrvSummaryItemDto>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -324,16 +490,22 @@ pub struct GarminBodyBatteryDayDto {
     #[serde(alias = "calendarDate")]
     pub date: Option<String>,
     /// Total charged points.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub charged: Option<i64>,
     /// Total drained points.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub drained: Option<i64>,
     /// Highest level (often morning peak).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_highest_value: Option<i64>,
     /// Lowest level.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_lowest_value: Option<i64>,
     /// Most recent level.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_most_recent_value: Option<i64>,
     /// Raw `[timestamp_ms, level]` sample pairs.
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub body_battery_values_array: Vec<Value>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -347,7 +519,7 @@ impl GarminBodyBatteryDayDto {
         let levels: Vec<i64> = self
             .body_battery_values_array
             .iter()
-            .filter_map(|entry| entry.as_array()?.get(1)?.as_i64())
+            .filter_map(|entry| value_to_i64(entry.as_array()?.get(1)?))
             .collect();
         let morning_high = self
             .body_battery_highest_value
@@ -368,24 +540,56 @@ impl GarminBodyBatteryDayDto {
     }
 }
 
+/// Nested `values` block returned by `GET /usersummary-service/stats/stress/daily/{start}/{end}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GarminStressValuesDto {
+    /// Overall average stress level (`0..=100`).
+    #[serde(alias = "avgStressLevel", deserialize_with = "de_opt_i64")]
+    pub overall_stress_level: Option<i64>,
+    /// Maximum stress level (`0..=100`).
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub max_stress_level: Option<i64>,
+    /// Time in rest stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub rest_stress_duration: Option<i64>,
+    /// Time in low stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub low_stress_duration: Option<i64>,
+    /// Time in medium stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub medium_stress_duration: Option<i64>,
+    /// Time in high stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
+    pub high_stress_duration: Option<i64>,
+}
+
 /// Item returned by `GET /usersummary-service/stats/stress/daily/{startDate}/{endDate}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminStressDayDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
+    /// Optional nested `values` block used by Garmin's daily stats endpoints.
+    #[serde(deserialize_with = "de_opt_lenient")]
+    pub values: Option<GarminStressValuesDto>,
     /// Overall average stress level (`0..=100`).
-    #[serde(alias = "avgStressLevel")]
+    #[serde(alias = "avgStressLevel", deserialize_with = "de_opt_i64")]
     pub overall_stress_level: Option<i64>,
     /// Maximum stress level (`0..=100`).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub max_stress_level: Option<i64>,
     /// Time in rest stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub rest_stress_duration: Option<i64>,
     /// Time in low stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub low_stress_duration: Option<i64>,
     /// Time in medium stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub medium_stress_duration: Option<i64>,
     /// Time in high stress zone (seconds).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub high_stress_duration: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -393,16 +597,29 @@ pub struct GarminStressDayDto {
 }
 
 impl GarminStressDayDto {
-    /// Converts this DTO into canonical [`StressSummary`].
+    /// Converts this DTO into canonical [`StressSummary`], preferring flat fields and falling back to nested `values`.
     #[must_use]
-    pub const fn to_summary(&self) -> StressSummary {
+    pub fn to_summary(&self) -> StressSummary {
+        let nested = self.values.as_ref();
         StressSummary {
-            avg_level: self.overall_stress_level,
-            max_level: self.max_stress_level,
-            rest_sec: self.rest_stress_duration,
-            low_sec: self.low_stress_duration,
-            medium_sec: self.medium_stress_duration,
-            high_sec: self.high_stress_duration,
+            avg_level: self
+                .overall_stress_level
+                .or_else(|| nested.and_then(|v| v.overall_stress_level)),
+            max_level: self
+                .max_stress_level
+                .or_else(|| nested.and_then(|v| v.max_stress_level)),
+            rest_sec: self
+                .rest_stress_duration
+                .or_else(|| nested.and_then(|v| v.rest_stress_duration)),
+            low_sec: self
+                .low_stress_duration
+                .or_else(|| nested.and_then(|v| v.low_stress_duration)),
+            medium_sec: self
+                .medium_stress_duration
+                .or_else(|| nested.and_then(|v| v.medium_stress_duration)),
+            high_sec: self
+                .high_stress_duration
+                .or_else(|| nested.and_then(|v| v.high_stress_duration)),
         }
     }
 }
@@ -414,10 +631,13 @@ pub struct GarminStepsDayDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Total daily steps.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub total_steps: Option<i64>,
     /// Configured step goal.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub step_goal: Option<i64>,
     /// Distance (meters).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub total_distance: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -431,10 +651,20 @@ pub struct GarminHydrationDayDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Daily fluid intake in milliliters.
-    #[serde(alias = "valueInMl", alias = "valueInML")]
+    #[serde(
+        alias = "valueInMl",
+        alias = "valueInML",
+        alias = "valueInMilliliters",
+        deserialize_with = "de_opt_i64"
+    )]
     pub value_in_ml: Option<i64>,
     /// Daily goal in milliliters.
-    #[serde(alias = "goalInMl", alias = "goalInML")]
+    #[serde(
+        alias = "goalInMl",
+        alias = "goalInML",
+        alias = "goalInMilliliters",
+        deserialize_with = "de_opt_i64"
+    )]
     pub goal_in_ml: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -448,12 +678,16 @@ pub struct GarminDailyHrDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Resting heart rate (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub resting_heart_rate: Option<i64>,
     /// Maximum heart rate (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub max_heart_rate: Option<i64>,
     /// Minimum heart rate (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub min_heart_rate: Option<i64>,
     /// 7-day rolling resting heart rate average (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub last_seven_days_avg_resting_heart_rate: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -467,13 +701,25 @@ pub struct GarminSpo2Dto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Average `SpO2` percentage.
-    #[serde(rename = "averageSpO2", alias = "averageSpo2")]
+    #[serde(
+        rename = "averageSpO2",
+        alias = "averageSpo2",
+        deserialize_with = "de_opt_f64"
+    )]
     pub average_spo2: Option<f64>,
     /// Lowest `SpO2` percentage.
-    #[serde(rename = "lowestSpO2", alias = "lowestSpo2")]
+    #[serde(
+        rename = "lowestSpO2",
+        alias = "lowestSpo2",
+        deserialize_with = "de_opt_f64"
+    )]
     pub lowest_spo2: Option<f64>,
     /// Latest `SpO2` percentage.
-    #[serde(rename = "latestSpO2", alias = "latestSpo2")]
+    #[serde(
+        rename = "latestSpO2",
+        alias = "latestSpo2",
+        deserialize_with = "de_opt_f64"
+    )]
     pub latest_spo2: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -499,29 +745,43 @@ pub struct GarminDailySummaryV2ItemDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Resting heart rate (bpm).
-    #[serde(alias = "restingHeartRateInBeatsPerMinute")]
+    #[serde(
+        alias = "restingHeartRateInBeatsPerMinute",
+        deserialize_with = "de_opt_i64"
+    )]
     pub resting_heart_rate: Option<i64>,
     /// Total step count.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub total_steps: Option<i64>,
     /// Active kilocalories burned.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub active_kilocalories: Option<i64>,
     /// Average stress level (`0..=100`).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub average_stress_level: Option<i64>,
     /// Max stress level (`0..=100`).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub max_stress_level: Option<i64>,
     /// Average `SpO2` percentage.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub average_spo2: Option<f64>,
     /// Lowest `SpO2` percentage.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub lowest_spo2: Option<f64>,
     /// Body Battery charged value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_charged_value: Option<i64>,
     /// Body Battery drained value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_drained_value: Option<i64>,
     /// Body Battery highest value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_highest_value: Option<i64>,
     /// Body Battery lowest value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_lowest_value: Option<i64>,
     /// Body Battery most recent value.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub body_battery_most_recent_value: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -533,6 +793,7 @@ pub struct GarminDailySummaryV2ItemDto {
 #[serde(default)]
 pub struct GarminDailySummariesV2Dto {
     /// Daily summary items (Garmin wraps even single-day responses inside `data`).
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub data: Vec<GarminDailySummaryV2ItemDto>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -546,10 +807,13 @@ pub struct GarminWeightEntryDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Weight in **grams**.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub weight: Option<f64>,
     /// Optional body mass index.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub bmi: Option<f64>,
     /// Optional body fat percentage.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub body_fat: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -563,8 +827,10 @@ pub struct GarminDailyWeightSummaryDto {
     /// Summary date (`YYYY-MM-DD`).
     pub summary_date: Option<String>,
     /// Latest weight summary for the day.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub latest_weight: Option<GarminWeightEntryDto>,
     /// All weight measurements recorded on the day.
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub all_weight_metrics: Vec<GarminWeightEntryDto>,
 }
 
@@ -573,10 +839,13 @@ pub struct GarminDailyWeightSummaryDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminWeightRangeDto {
     /// Grouped daily weight summaries.
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub daily_weight_summaries: Vec<GarminDailyWeightSummaryDto>,
     /// Flat list of weight entries used by some Garmin API versions.
+    #[serde(deserialize_with = "de_vec_or_null")]
     pub date_weight_list: Vec<GarminWeightEntryDto>,
     /// Aggregate average across the requested range.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub total_average: Option<GarminWeightEntryDto>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -638,7 +907,11 @@ pub struct GarminWeightGoalDto {
     /// Effective start date.
     pub effective_date: Option<String>,
     /// Goal weight in **grams** (or kg if upstream already normalized — see [`Self::goal_weight_kg`]).
-    #[serde(alias = "userGoalWeight", alias = "value")]
+    #[serde(
+        alias = "userGoalWeight",
+        alias = "value",
+        deserialize_with = "de_opt_f64"
+    )]
     pub goal_weight: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -670,10 +943,13 @@ pub struct GarminVo2MetricDto {
     /// Sport name (`"RUNNING"`, `"CYCLING"`, etc.).
     pub sport: Option<String>,
     /// Exact floating-point VO2 max value (preferred over rounded `vo2MaxValue`).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub vo2_max_precise_value: Option<f64>,
     /// Potentially rounded integer/float VO2 max value.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub vo2_max_value: Option<f64>,
     /// Optional fitness age bundled with VO2 max.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub fitness_age: Option<f64>,
 }
 
@@ -696,10 +972,13 @@ pub struct GarminVo2MaxDayDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Generic (often running) VO2 max metric.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub generic: Option<GarminVo2MetricDto>,
     /// Running VO2 max metric.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub running: Option<GarminVo2MetricDto>,
     /// Cycling VO2 max metric.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub cycling: Option<GarminVo2MetricDto>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -760,10 +1039,13 @@ pub struct GarminFitnessAgeDto {
     /// Calendar date (`YYYY-MM-DD`).
     pub calendar_date: Option<String>,
     /// Chronological age in years.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub chronological_age: Option<f64>,
     /// Estimated fitness age in years.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub fitness_age: Option<f64>,
     /// Achievable fitness age in years.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub achievable_fitness_age: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -779,20 +1061,28 @@ pub struct GarminHrZoneDto {
     /// Training method string.
     pub training_method: Option<String>,
     /// Resting HR used to calculate zones.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub resting_heart_rate_used: Option<i64>,
     /// Lactate threshold HR used to calculate zones.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub lactate_threshold_heart_rate_used: Option<i64>,
     /// Max HR used to calculate zones.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub max_heart_rate_used: Option<i64>,
     /// Zone 1 lower bound (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub zone1_floor: Option<i64>,
     /// Zone 2 lower bound (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub zone2_floor: Option<i64>,
     /// Zone 3 lower bound (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub zone3_floor: Option<i64>,
     /// Zone 4 lower bound (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub zone4_floor: Option<i64>,
     /// Zone 5 lower bound (bpm).
+    #[serde(deserialize_with = "de_opt_i64")]
     pub zone5_floor: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -860,10 +1150,13 @@ pub struct GarminWellnessActivityDto {
     /// Upstream activity type key.
     pub activity_type: Option<String>,
     /// Duration (seconds).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub duration: Option<f64>,
     /// Distance (meters).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub distance: Option<f64>,
     /// Calories burned.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub calories: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -875,10 +1168,12 @@ pub struct GarminWellnessActivityDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminActivityTypeDto {
     /// Numeric type identifier.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub type_id: Option<i64>,
     /// Upstream type key.
     pub type_key: Option<String>,
     /// Parent type identifier.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub parent_type_id: Option<i64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -906,6 +1201,7 @@ pub struct GarminActivityTypeRefDto {
     /// Type key (e.g., `"trail_running"`).
     pub type_key: Option<String>,
     /// Numeric type ID.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub type_id: Option<i64>,
 }
 
@@ -914,10 +1210,12 @@ pub struct GarminActivityTypeRefDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminActivitySummaryDto {
     /// Numeric Garmin activity ID.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub activity_id: Option<i64>,
     /// Activity display name.
     pub activity_name: Option<String>,
     /// Nested activity type descriptor.
+    #[serde(deserialize_with = "de_opt_lenient")]
     pub activity_type: Option<GarminActivityTypeRefDto>,
     /// Optional description.
     pub description: Option<String>,
@@ -927,60 +1225,73 @@ pub struct GarminActivitySummaryDto {
     /// Start timestamp in local time.
     pub start_time_local: Option<Value>,
     /// Duration (seconds).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub duration: Option<f64>,
     /// Elapsed duration (seconds).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub elapsed_duration: Option<f64>,
     /// Moving duration (seconds).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub moving_duration: Option<f64>,
     /// Distance (meters).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub distance: Option<f64>,
     /// Elevation gain (meters).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub elevation_gain: Option<f64>,
     /// Average heart rate (bpm).
-    #[serde(rename = "averageHR")]
+    #[serde(rename = "averageHR", deserialize_with = "de_opt_f64")]
     pub average_hr: Option<f64>,
     /// Max heart rate (bpm).
-    #[serde(rename = "maxHR")]
+    #[serde(rename = "maxHR", deserialize_with = "de_opt_f64")]
     pub max_hr: Option<f64>,
     /// Average power (W).
-    #[serde(alias = "averagePower")]
+    #[serde(alias = "averagePower", deserialize_with = "de_opt_f64")]
     pub avg_power: Option<f64>,
     /// Normalized power (W).
-    #[serde(alias = "normalizedPower")]
+    #[serde(alias = "normalizedPower", deserialize_with = "de_opt_f64")]
     pub norm_power: Option<f64>,
     /// Max power (W).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub max_power: Option<f64>,
     /// Average speed (m/s).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub average_speed: Option<f64>,
     /// Running cadence (spm).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub average_running_cadence_in_steps_per_minute: Option<f64>,
     /// Cycling cadence (rpm).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub average_biking_cadence_in_rev_per_minute: Option<f64>,
     /// Swim cadence (strokes/min).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub average_swim_cadence_in_strokes_per_minute: Option<f64>,
     /// Calories burned (kcal).
+    #[serde(deserialize_with = "de_opt_f64")]
     pub calories: Option<f64>,
     /// Aerobic training effect.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub aerobic_training_effect: Option<f64>,
     /// Anaerobic training effect.
+    #[serde(deserialize_with = "de_opt_f64")]
     pub anaerobic_training_effect: Option<f64>,
     /// Provider-reported training load.
-    #[serde(alias = "activityTrainingLoad")]
+    #[serde(alias = "activityTrainingLoad", deserialize_with = "de_opt_f64")]
     pub training_load: Option<f64>,
     /// Seconds in HR zone 1.
-    #[serde(rename = "hrTimeInZone_1")]
+    #[serde(rename = "hrTimeInZone_1", deserialize_with = "de_opt_f64")]
     pub hr_time_in_zone_1: Option<f64>,
     /// Seconds in HR zone 2.
-    #[serde(rename = "hrTimeInZone_2")]
+    #[serde(rename = "hrTimeInZone_2", deserialize_with = "de_opt_f64")]
     pub hr_time_in_zone_2: Option<f64>,
     /// Seconds in HR zone 3.
-    #[serde(rename = "hrTimeInZone_3")]
+    #[serde(rename = "hrTimeInZone_3", deserialize_with = "de_opt_f64")]
     pub hr_time_in_zone_3: Option<f64>,
     /// Seconds in HR zone 4.
-    #[serde(rename = "hrTimeInZone_4")]
+    #[serde(rename = "hrTimeInZone_4", deserialize_with = "de_opt_f64")]
     pub hr_time_in_zone_4: Option<f64>,
     /// Seconds in HR zone 5.
-    #[serde(rename = "hrTimeInZone_5")]
+    #[serde(rename = "hrTimeInZone_5", deserialize_with = "de_opt_f64")]
     pub hr_time_in_zone_5: Option<f64>,
     /// Preserved unknown vendor fields.
     #[serde(flatten)]
@@ -1086,11 +1397,11 @@ impl GarminActivitySummaryDto {
 #[serde(untagged)]
 pub enum GarminActivitySearchResponse {
     /// Bare array response shape.
-    Array(Vec<GarminActivitySummaryDto>),
+    Array(#[serde(deserialize_with = "de_vec_or_null")] Vec<GarminActivitySummaryDto>),
     /// Wrapped object response shape.
     Wrapped {
         /// Matching activity summaries.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_vec_or_null")]
         activities: Vec<GarminActivitySummaryDto>,
     },
 }
@@ -1111,16 +1422,17 @@ impl GarminActivitySearchResponse {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminActivityDetailDto {
     /// Numeric activity ID.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub activity_id: Option<i64>,
     /// Activity name.
     pub activity_name: Option<String>,
     /// Optional activity description.
     pub description: Option<String>,
     /// Activity type metadata.
-    #[serde(rename = "activityTypeDTO")]
+    #[serde(rename = "activityTypeDTO", deserialize_with = "de_opt_lenient")]
     pub activity_type_dto: Option<GarminActivityTypeRefDto>,
     /// Nested summary DTO returned on detail payloads.
-    #[serde(rename = "summaryDTO")]
+    #[serde(rename = "summaryDTO", deserialize_with = "de_opt_lenient")]
     pub summary_dto: Option<GarminActivitySummaryDto>,
     /// Flat fallback fields when Garmin omits `summaryDTO`.
     #[serde(flatten)]
@@ -1164,6 +1476,7 @@ impl GarminActivityDetailDto {
 #[serde(default, rename_all = "camelCase")]
 pub struct GarminActivityWorkoutDto {
     /// Numeric workout identifier.
+    #[serde(deserialize_with = "de_opt_i64")]
     pub workout_id: Option<i64>,
     /// Workout name.
     pub workout_name: Option<String>,
@@ -1286,7 +1599,9 @@ mod tests {
             r#"{"dailySleepDTO":{"calendarDate":"2026-12-31","sleepTimeSeconds":21600,"unknownDeviceField":true},"sleepScores":{"overall":{"value":78}}}"#,
         )
         .unwrap();
-        assert_eq!(sleep.to_summary().duration_sec, Some(21600));
+        let summary = sleep.to_summary();
+        assert_eq!(summary.duration_sec, Some(21600));
+        assert_eq!(summary.score, Some(78));
 
         let hrv: GarminHrvDayDto = serde_json::from_str(
             r#"{"hrvSummary":{"calendarDate":"2026-12-31","lastNightAvg":48.5,"status":"LOW","extra":"ok"},"mystery":1}"#,
@@ -1312,6 +1627,10 @@ mod tests {
         let items = wrapped.into_items();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].activity_id, Some(202));
+
+        let null_wrapped: GarminActivitySearchResponse =
+            serde_json::from_str(r#"{"activities":null}"#).unwrap();
+        assert!(null_wrapped.into_items().is_empty());
     }
 
     #[test]
@@ -1342,5 +1661,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(alias.resting_heart_rate, Some(52));
+    }
+
+    #[test]
+    fn test_permissive_dtos_accept_floats_numeric_strings_null_arrays_and_nested_stress() {
+        let hydration: GarminHydrationDayDto = serde_json::from_str(
+            r#"{"calendarDate":"2026-12-10","valueInML":1750.0,"goalInML":"2400.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(hydration.value_in_ml, Some(1750));
+        assert_eq!(hydration.goal_in_ml, Some(2400));
+
+        let v2: GarminDailySummariesV2Dto = serde_json::from_str(
+            r#"{"data":[{"calendarDate":"2026-12-10","restingHeartRate":51.0,"activeKilocalories":543.6,"totalSteps":"8120"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(v2.data.len(), 1);
+        assert_eq!(v2.data[0].resting_heart_rate, Some(51));
+        assert_eq!(v2.data[0].active_kilocalories, Some(544));
+        assert_eq!(v2.data[0].total_steps, Some(8120));
+
+        let null_v2: GarminDailySummariesV2Dto = serde_json::from_str(r#"{"data":null}"#).unwrap();
+        assert!(null_v2.data.is_empty());
+
+        let null_hrv: GarminHrvRangeDto = serde_json::from_str(r#"{"hrvSummaries":null}"#).unwrap();
+        assert!(null_hrv.hrv_summaries.is_empty());
+
+        let null_weight: GarminWeightRangeDto = serde_json::from_str(
+            r#"{"dailyWeightSummaries":null,"dateWeightList":null,"totalAverage":null}"#,
+        )
+        .unwrap();
+        assert!(null_weight.daily_weights_kg().is_empty());
+
+        let bb: GarminBodyBatteryDayDto = serde_json::from_str(
+            r#"{"date":"2026-12-10","charged":45.0,"drained":60.0,"bodyBatteryValuesArray":null}"#,
+        )
+        .unwrap();
+        let bb_summary = bb.to_summary();
+        assert_eq!(bb_summary.charged, Some(45));
+        assert_eq!(bb_summary.drained, Some(60));
+
+        let nested_stress: GarminStressDayDto = serde_json::from_str(
+            r#"{"calendarDate":"2026-12-10","values":{"overallStressLevel":34.0,"restStressDuration":30000,"highStressDuration":1200}}"#,
+        )
+        .unwrap();
+        let stress_summary = nested_stress.to_summary();
+        assert_eq!(stress_summary.avg_level, Some(34));
+        assert_eq!(stress_summary.rest_sec, Some(30_000));
+        assert_eq!(stress_summary.high_sec, Some(1200));
+
+        let empty_obj_list: GarminListResponse<GarminStressDayDto> =
+            serde_json::from_str("{}").unwrap();
+        assert!(empty_obj_list.items.is_empty());
+
+        let null_list: GarminListResponse<GarminStressDayDto> =
+            serde_json::from_str("null").unwrap();
+        assert!(null_list.items.is_empty());
     }
 }

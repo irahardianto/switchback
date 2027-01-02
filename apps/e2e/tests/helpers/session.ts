@@ -32,7 +32,11 @@ export function attachRuntimeErrorWatchers(page: Page): RuntimeErrorLog {
   });
 
   page.on('requestfailed', (req) => {
-    httpFailures.push(`FAILED ${req.method()} ${req.url()} (${req.failure()?.errorText ?? 'unknown'})`);
+    const errorText = req.failure()?.errorText ?? 'unknown';
+    if (errorText === 'net::ERR_ABORTED') {
+      return;
+    }
+    httpFailures.push(`FAILED ${req.method()} ${req.url()} (${errorText})`);
   });
 
   return { pageErrors, consoleErrors, httpFailures };

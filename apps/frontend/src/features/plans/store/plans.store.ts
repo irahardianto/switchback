@@ -53,7 +53,7 @@ export const usePlansStore = defineStore('plans', () => {
   const mutationError = ref<string | null>(null);
 
   const activePlans = computed(() => plans.value.filter((p) => p.status === 'active'));
-  const pausedPlans = computed(() => plans.value.filter((p) => p.status !== 'active'));
+  const pausedPlans = computed(() => plans.value.filter((p) => p.status === 'paused'));
   const primaryPlan = computed(
     () => plans.value.find((p) => p.priority === 'primary' && p.status === 'active') ?? null,
   );

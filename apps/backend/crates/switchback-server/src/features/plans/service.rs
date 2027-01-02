@@ -60,6 +60,14 @@ impl PlansService {
         let tz = self.telemetry.get_user_timezone(uid).await?;
         let today = self.clock.today_in_tz(tz);
         let plans = self.repo.list_plans(uid, status, kind).await?;
+        let plans = if status.is_none() {
+            plans
+                .into_iter()
+                .filter(|plan| plan.status != PlanStatus::Archived)
+                .collect()
+        } else {
+            plans
+        };
         let mut items = Vec::with_capacity(plans.len());
         for plan in &plans {
             let workouts = self.repo.list_workouts_for_plan(uid, &plan.id).await?;
@@ -575,5 +583,85 @@ mod tests {
         service.archive_plan(&uid, &created.plan_id).await.unwrap();
         let archived = service.get_plan(&uid, &created.plan_id).await.unwrap();
         assert_eq!(archived.status, "archived");
+    }
+
+    #[tokio::test]
+    async fn test_list_plans_excludes_archived_unless_explicitly_requested() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap();
+        let uid = UserId::new("athlete-archive-list").unwrap();
+        let service = PlansService::new(
+            Arc::new(MockPlansRepo::new()),
+            Arc::new(EmptyPlansTelemetryPort),
+            Arc::new(DeterministicPlanGeneratorPort),
+            Arc::new(FixedClock::new(now)),
+        );
+
+        let kept = service
+            .create_plan(
+                &uid,
+                CreatePlanRequest {
+                    title: "Kept Base Plan".to_owned(),
+                    kind: "ongoing".to_owned(),
+                    priority: "supporting".to_owned(),
+                    sports: vec!["running".to_owned()],
+                    start_date: "2026-12-31".to_owned(),
+                    target_date: None,
+                    goal_metric: None,
+                    weekly_target_hours: Some(5.0),
+                    weekly_target_load: Some(240.0),
+                    notes: None,
+                    generate_with_ai: false,
+                },
+            )
+            .await
+            .unwrap();
+        let removed = service
+            .create_plan(
+                &uid,
+                CreatePlanRequest {
+                    title: "Archived Plan".to_owned(),
+                    kind: "ongoing".to_owned(),
+                    priority: "supporting".to_owned(),
+                    sports: vec!["running".to_owned()],
+                    start_date: "2026-12-31".to_owned(),
+                    target_date: None,
+                    goal_metric: None,
+                    weekly_target_hours: Some(4.0),
+                    weekly_target_load: Some(200.0),
+                    notes: None,
+                    generate_with_ai: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        service.archive_plan(&uid, &removed.plan_id).await.unwrap();
+
+        let default_list = service
+            .list_plans(
+                &uid,
+                &ListPlansQuery {
+                    status: None,
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_list.items.len(), 1);
+        assert_eq!(default_list.items[0].plan_id, kept.plan_id);
+
+        let archived_list = service
+            .list_plans(
+                &uid,
+                &ListPlansQuery {
+                    status: Some("archived".to_owned()),
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(archived_list.items.len(), 1);
+        assert_eq!(archived_list.items[0].plan_id, removed.plan_id);
+        assert_eq!(archived_list.items[0].status, "archived");
     }
 }

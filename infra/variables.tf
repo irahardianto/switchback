@@ -206,7 +206,7 @@ variable "log_level" {
 variable "rate_limit_general_per_min" {
   description = "Per-user general API requests per minute."
   type        = number
-  default     = 120
+  default     = 300
 
   validation {
     condition     = var.rate_limit_general_per_min >= 1 && floor(var.rate_limit_general_per_min) == var.rate_limit_general_per_min

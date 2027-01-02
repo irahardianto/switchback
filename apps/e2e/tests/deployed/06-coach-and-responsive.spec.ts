@@ -16,7 +16,7 @@ const MOBILE_QUICK_ROUTES = [
   { navName: 'Today', heading: /Good (morning|afternoon|evening),/i },
   { navName: 'Readiness', heading: 'Readiness & Recovery' },
   { navName: 'Plans', heading: 'Training Plans' },
-  { navName: 'Proposals', heading: 'Proposals' },
+  { navName: 'Activities', heading: 'Activities' },
   { navName: 'Coach', heading: 'AI Coach' },
 ] as const;
 
@@ -43,8 +43,10 @@ test.describe('Deployed AI Coach Drawer & Full Responsive Route Sweep', () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const mainNav = page.getByRole('navigation', { name: 'Main navigation' });
     for (const route of CORE_ROUTES) {
+      await expect(mainNav).toHaveCount(1);
       await mainNav.getByRole('link', { name: route.navName }).click();
       await expect(page.getByRole('heading', { level: 1, name: route.heading })).toBeVisible();
+      await expect(mainNav).toHaveCount(1);
 
       const metrics = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
@@ -59,11 +61,14 @@ test.describe('Deployed AI Coach Drawer & Full Responsive Route Sweep', () => {
     // 3. Mobile (390x844) navigation via mobile quick nav bar
     await page.setViewportSize({ width: 390, height: 844 });
     const mobileNav = page.getByRole('navigation', { name: 'Mobile quick navigation' });
+    await expect(mobileNav).toHaveCount(1);
     await expect(mobileNav).toBeVisible();
 
     for (const route of MOBILE_QUICK_ROUTES) {
+      await expect(mobileNav).toHaveCount(1);
       await mobileNav.getByRole('link', { name: route.navName }).click();
       await expect(page.getByRole('heading', { level: 1, name: route.heading })).toBeVisible();
+      await expect(mobileNav).toHaveCount(1);
 
       const metrics = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,

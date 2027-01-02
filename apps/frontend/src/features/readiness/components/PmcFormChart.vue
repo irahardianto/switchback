@@ -18,6 +18,7 @@ import { Chart } from 'vue-chartjs';
 import { Table2 } from 'lucide-vue-next';
 import { useTheme } from '@/composables/useTheme';
 import { BaseButton, BaseCard } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatDelta, formatShortDate } from '@/lib/format';
 import { buildBaseTooltipAndScales, colorWithAlpha, readChartThemePalette } from '../chartTheme';
 import type { ReadinessTrendPoint } from '../types';
@@ -224,44 +225,53 @@ const recentTableRows = computed(() => [...props.points].slice(-10).reverse());
 
     <div class="sb-pmc-card__body">
       <div class="sb-legend" aria-label="Toggle chart series">
-        <button
-          type="button"
-          :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showCtl }]"
-          :aria-pressed="showCtl"
-          @click="showCtl = !showCtl"
-        >
-          <span class="sb-legend__line sb-legend__line--ctl" aria-hidden="true" />
-          <span>CTL</span>
-          <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
-            latestPoint.ctl.toFixed(1)
-          }}</span>
-        </button>
+        <div class="sb-legend__group">
+          <button
+            type="button"
+            :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showCtl }]"
+            :aria-pressed="showCtl"
+            @click="showCtl = !showCtl"
+          >
+            <span class="sb-legend__line sb-legend__line--ctl" aria-hidden="true" />
+            <span>CTL</span>
+            <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
+              latestPoint.ctl.toFixed(1)
+            }}</span>
+          </button>
+          <TermInfoPopover term-id="ctl" />
+        </div>
 
-        <button
-          type="button"
-          :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showAtl }]"
-          :aria-pressed="showAtl"
-          @click="showAtl = !showAtl"
-        >
-          <span class="sb-legend__line sb-legend__line--atl" aria-hidden="true" />
-          <span>ATL</span>
-          <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
-            latestPoint.atl.toFixed(1)
-          }}</span>
-        </button>
+        <div class="sb-legend__group">
+          <button
+            type="button"
+            :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showAtl }]"
+            :aria-pressed="showAtl"
+            @click="showAtl = !showAtl"
+          >
+            <span class="sb-legend__line sb-legend__line--atl" aria-hidden="true" />
+            <span>ATL</span>
+            <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
+              latestPoint.atl.toFixed(1)
+            }}</span>
+          </button>
+          <TermInfoPopover term-id="atl" />
+        </div>
 
-        <button
-          type="button"
-          :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showTsb }]"
-          :aria-pressed="showTsb"
-          @click="showTsb = !showTsb"
-        >
-          <span class="sb-legend__swatch sb-legend__swatch--tsb" aria-hidden="true" />
-          <span>TSB</span>
-          <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
-            formatDelta(latestPoint.tsb, 1)
-          }}</span>
-        </button>
+        <div class="sb-legend__group">
+          <button
+            type="button"
+            :class="['sb-legend__pill', { 'sb-legend__pill--muted': !showTsb }]"
+            :aria-pressed="showTsb"
+            @click="showTsb = !showTsb"
+          >
+            <span class="sb-legend__swatch sb-legend__swatch--tsb" aria-hidden="true" />
+            <span>TSB</span>
+            <span v-if="latestPoint" class="font-telemetry sb-legend__val">{{
+              formatDelta(latestPoint.tsb, 1)
+            }}</span>
+          </button>
+          <TermInfoPopover term-id="tsb" />
+        </div>
       </div>
 
       <div
@@ -368,7 +378,13 @@ const recentTableRows = computed(() => [...props.points].slice(-10).reverse());
 .sb-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-2-5);
+}
+
+.sb-legend__group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .sb-legend__pill {
@@ -462,5 +478,24 @@ const recentTableRows = computed(() => [...props.points].slice(-10).reverse());
 
 .sb-chart-table tbody tr:last-child td {
   border-bottom: 0;
+}
+
+@media (pointer: coarse) {
+  .sb-seg-toggle__btn {
+    min-height: var(--space-11);
+    padding: 0 var(--space-3);
+  }
+
+  .sb-legend {
+    gap: var(--space-3-5);
+  }
+
+  .sb-legend__group {
+    gap: var(--space-2-5);
+  }
+
+  .sb-legend__pill {
+    min-height: 36px;
+  }
 }
 </style>

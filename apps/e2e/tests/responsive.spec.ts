@@ -12,6 +12,7 @@ const CORE_ROUTES = [
   { path: '/proposals', heading: 'Proposals' },
   { path: '/activities', heading: 'Activities' },
   { path: '/coach', heading: 'AI Coach' },
+  { path: '/glossary', heading: 'Training Glossary' },
   { path: '/settings', heading: 'Settings' },
 ] as const;
 

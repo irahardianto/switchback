@@ -1,3 +1,5 @@
+import { sanitizeRedirectPath } from './redirect';
+
 const CHUNK_RELOAD_KEY_PREFIX = 'switchback-chunk-reload:';
 
 const CHUNK_ERROR_PATTERNS: readonly RegExp[] = [
@@ -7,6 +9,11 @@ const CHUNK_ERROR_PATTERNS: readonly RegExp[] = [
   /expected a javascript-or-wasm module script/i,
   /loading chunk [^\s]+ failed/i,
 ];
+
+function buildGuardKey(safePath: string): string {
+  const withoutHash = safePath.split('#')[0] || '/';
+  return `${CHUNK_RELOAD_KEY_PREFIX}${withoutHash}`;
+}
 
 /**
  * Pure check determining whether an error is caused by a stale hashed JS chunk
@@ -64,8 +71,8 @@ export function recoverFromStaleChunkError(
   if (!isStaleChunkError(err)) {
     return false;
   }
-  const safePath = targetPath.startsWith('/') && !targetPath.startsWith('//') ? targetPath : '/';
-  const guardKey = `${CHUNK_RELOAD_KEY_PREFIX}${safePath}`;
+  const safePath = sanitizeRedirectPath(targetPath);
+  const guardKey = buildGuardKey(safePath);
   if (adapter.getStorageItem(guardKey) === '1') {
     return false;
   }
@@ -76,8 +83,8 @@ export function recoverFromStaleChunkError(
 
 /** Clears any stale-chunk reload guard once the route renders cleanly. */
 export function clearStaleChunkGuard(path: string, removeItem?: (key: string) => void): void {
-  const safePath = path.startsWith('/') && !path.startsWith('//') ? path : '/';
-  const guardKey = `${CHUNK_RELOAD_KEY_PREFIX}${safePath}`;
+  const safePath = sanitizeRedirectPath(path);
+  const guardKey = buildGuardKey(safePath);
   try {
     if (removeItem) {
       removeItem(guardKey);

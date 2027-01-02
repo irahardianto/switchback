@@ -138,7 +138,9 @@ describe('Activities components', () => {
     expect(wrapper.text()).toContain('5-zone heart rate distribution');
     expect(wrapper.findAll('[role="listitem"]')).toHaveLength(5);
 
-    const powerTab = wrapper.findAll('[role="tab"]').find((t) => t.text().includes('Power'));
+    const powerTab = wrapper
+      .findAll('button[aria-pressed]')
+      .find((t) => t.text().includes('Power'));
     await powerTab?.trigger('click');
     expect(wrapper.text()).toContain('7-zone cycling / running power distribution');
     expect(wrapper.findAll('[role="listitem"]')).toHaveLength(7);

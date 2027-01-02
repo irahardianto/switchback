@@ -21,6 +21,7 @@ function createShellRouter() {
       { path: '/proposals', name: 'proposals', component: { template: '<div />' } },
       { path: '/activities', name: 'activities', component: { template: '<div />' } },
       { path: '/coach', name: 'coach', component: CoachView },
+      { path: '/glossary', name: 'glossary', component: { template: '<div />' } },
       { path: '/settings', name: 'settings', component: { template: '<div />' } },
       { path: '/login', name: 'login', component: { template: '<div />' } },
     ],
@@ -176,7 +177,7 @@ describe('AppShell, CoachDrawer & Router integration', () => {
     wrapper.unmount();
   });
 
-  it('registers all 9 lazy views without placeholders and enforces auth redirects safely', async () => {
+  it('registers all 10 lazy views without placeholders and enforces auth redirects safely', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const app = createApp({ render: () => null });
@@ -194,6 +195,7 @@ describe('AppShell, CoachDrawer & Router integration', () => {
       'activities',
       'activity-detail',
       'coach',
+      'glossary',
       'settings',
     ];
     for (const name of expectedNames) {

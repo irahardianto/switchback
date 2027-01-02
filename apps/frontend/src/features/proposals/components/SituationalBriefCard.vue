@@ -3,6 +3,8 @@ import { computed } from 'vue';
 import { Activity, AlertTriangle, ShieldCheck } from 'lucide-vue-next';
 import { BaseBadge, BaseCard } from '@/components/ui';
 import type { BadgeTone, CardAccent } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
+import type { GlossaryTermId } from '@/features/glossary';
 import type { ProposalResponse, RecommendedAction } from '../types';
 
 interface Props {
@@ -47,6 +49,7 @@ interface TelemetryChip {
   readonly label: string;
   readonly value: string;
   readonly tone: BadgeTone;
+  readonly glossaryTermId: GlossaryTermId;
 }
 
 const telemetryDeltas = computed<readonly TelemetryChip[]>(() => {
@@ -55,13 +58,13 @@ const telemetryDeltas = computed<readonly TelemetryChip[]>(() => {
 
   const hrvMatch = /HRV[^0-9+-]*([+-]?\d+(?:\.\d+)?%)/i.exec(text);
   if (hrvMatch?.[1]) {
-    chips.push({ label: 'HRV vs 30d', value: hrvMatch[1], tone: 'rest' });
+    chips.push({ label: 'HRV vs 30d', value: hrvMatch[1], tone: 'rest', glossaryTermId: 'hrv' });
   }
 
   const sleepMatch = /(\d+(?:\.\d+)?h)\s*sleep|sleep[^0-9]*(\d+(?:\.\d+)?h)/i.exec(text);
   const sleepVal = sleepMatch?.[1] ?? sleepMatch?.[2];
   if (sleepVal) {
-    chips.push({ label: 'Sleep', value: sleepVal, tone: 'caution' });
+    chips.push({ label: 'Sleep', value: sleepVal, tone: 'caution', glossaryTermId: 'sleep-debt' });
   }
 
   const acwrMatch = /ACWR[^0-9]*(\d+(?:\.\d+)?)/i.exec(text);
@@ -71,6 +74,7 @@ const telemetryDeltas = computed<readonly TelemetryChip[]>(() => {
       label: 'ACWR',
       value: acwrMatch[1],
       tone: val >= 1.3 ? 'caution' : 'ready',
+      glossaryTermId: 'acwr',
     });
   }
 
@@ -108,7 +112,10 @@ const telemetryDeltas = computed<readonly TelemetryChip[]>(() => {
 
       <div v-if="telemetryDeltas.length > 0" class="sb-brief__chips">
         <div v-for="chip in telemetryDeltas" :key="chip.label" class="sb-brief__chip">
-          <span class="sb-brief__chip-label">{{ chip.label }}</span>
+          <span class="sb-brief__chip-label">
+            <span>{{ chip.label }}</span>
+            <TermInfoPopover :term-id="chip.glossaryTermId" />
+          </span>
           <BaseBadge :tone="chip.tone" dot>
             <span class="font-telemetry">{{ chip.value }}</span>
           </BaseBadge>
@@ -207,6 +214,9 @@ const telemetryDeltas = computed<readonly TelemetryChip[]>(() => {
 }
 
 .sb-brief__chip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-caption);
   font-weight: 500;
   color: var(--text-secondary);

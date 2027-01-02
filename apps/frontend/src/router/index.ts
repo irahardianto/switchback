@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
 import { useAuthStore } from '@/features/auth';
+import { closeAllTermPopovers } from '@/features/glossary/popoverState';
 import { clearStaleChunkGuard, recoverFromStaleChunkError } from './chunkRecovery';
 import { sanitizeRedirectPath } from './redirect';
 
@@ -54,6 +55,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: 'AI Coach' },
   },
   {
+    path: '/glossary',
+    name: 'glossary',
+    component: () => import('@/views/GlossaryView.vue'),
+    meta: { title: 'Glossary' },
+  },
+  {
     path: '/settings',
     name: 'settings',
     component: () => import('@/views/SettingsView.vue'),
@@ -96,6 +103,7 @@ router.beforeEach(async (to) => {
 router.afterEach((to) => {
   const pageTitle = typeof to.meta['title'] === 'string' ? to.meta['title'] : 'Switchback';
   document.title = `${pageTitle} — Switchback`;
+  closeAllTermPopovers();
   clearStaleChunkGuard(to.fullPath);
 });
 

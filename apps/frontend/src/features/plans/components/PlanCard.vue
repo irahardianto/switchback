@@ -3,6 +3,8 @@ import { computed } from 'vue';
 import { ArrowUpRight, Calendar, CheckCircle2, Pause, Pencil, Play, Trash2 } from 'lucide-vue-next';
 import { BaseBadge, BaseButton, BaseCard } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
+import type { GlossaryTermId } from '@/features/glossary';
 import { formatDuration, formatShortDate, formatSwimPace, todayIsoDate } from '@/lib/format';
 import type { PlanBenchmarkItem, PlanBenchmarksResponse, PlanSportId, PlanSummary } from '../types';
 
@@ -109,9 +111,13 @@ function isBenchmarkRelevantForPlan(item: PlanBenchmarkItem, plan: PlanSummary):
   return true;
 }
 
-const visibleBenchmarks = computed<readonly PlanBenchmarkItem[]>(() => {
+const visibleBenchmarks = computed<
+  readonly { readonly item: PlanBenchmarkItem; readonly termId: GlossaryTermId | null }[]
+>(() => {
   if (!props.benchmarks) return [];
-  return props.benchmarks.benchmarks.filter((item) => isBenchmarkRelevantForPlan(item, props.plan));
+  return props.benchmarks.benchmarks
+    .filter((item) => isBenchmarkRelevantForPlan(item, props.plan))
+    .map((item) => ({ item, termId: resolveBenchmarkTermId(item) }));
 });
 
 function formatBenchmarkValue(value: number, unit: string): string {
@@ -145,6 +151,18 @@ function formatTrend(trend: number | null, unit: string): string | null {
     return `${sign}${trend.toFixed(2)}`;
   }
   return `${sign}${Math.round(trend)} ${unit}`;
+}
+
+function resolveBenchmarkTermId(item: PlanBenchmarkItem): GlossaryTermId | null {
+  const label = item.label.toLowerCase();
+  const unit = item.unit.toLowerCase();
+  if (unit === 'vdot' || /\bvdot\b/.test(label)) return 'vdot';
+  if (/\bftp\b/.test(label)) return 'ftp';
+  if (unit === 'sec/100m' || /\bcss\b/.test(label)) return 'css';
+  if (/\bvo2\b/.test(label)) return 'vo2-max';
+  if (/\bhrv\b/.test(label)) return 'hrv';
+  if (/\bzone\s*2\b/.test(label)) return 'hr-zones';
+  return null;
 }
 </script>
 
@@ -207,9 +225,12 @@ function formatTrend(trend: number | null, unit: string): string | null {
             </strong>
           </span>
           <span class="font-telemetry sb-plan-card__telemetry-line">
-            {{ plan.weekly_target_hours.toFixed(1) }} h/wk ·
-            {{ Math.round(plan.weekly_target_load) }} TSS/wk · {{ Math.round(plan.adherence_pct) }}%
-            adherence
+            <span>{{ plan.weekly_target_hours.toFixed(1) }} h/wk ·</span>
+            <span class="sb-plan-card__tss-inline">
+              <span>{{ Math.round(plan.weekly_target_load) }} TSS/wk</span>
+              <TermInfoPopover term-id="tss" />
+            </span>
+            <span>· {{ Math.round(plan.adherence_pct) }}% adherence</span>
           </span>
         </div>
 
@@ -241,17 +262,24 @@ function formatTrend(trend: number | null, unit: string): string | null {
         </div>
 
         <div v-if="visibleBenchmarks.length > 0" class="sb-plan-card__bench-grid">
-          <div v-for="item in visibleBenchmarks" :key="item.label" class="sb-plan-card__bench-cell">
-            <span class="sb-plan-card__bench-eyebrow">{{ item.label }}</span>
+          <div
+            v-for="entry in visibleBenchmarks"
+            :key="entry.item.label"
+            class="sb-plan-card__bench-cell"
+          >
+            <span class="sb-plan-card__bench-eyebrow">
+              <span>{{ entry.item.label }}</span>
+              <TermInfoPopover v-if="entry.termId" :term-id="entry.termId" />
+            </span>
             <div class="sb-plan-card__bench-row">
               <span class="font-telemetry sb-plan-card__bench-val">
-                {{ formatBenchmarkValue(item.value, item.unit) }}
+                {{ formatBenchmarkValue(entry.item.value, entry.item.unit) }}
               </span>
               <span
-                v-if="formatTrend(item.trend_30d, item.unit)"
+                v-if="formatTrend(entry.item.trend_30d, entry.item.unit)"
                 class="font-telemetry sb-plan-card__bench-delta"
               >
-                {{ formatTrend(item.trend_30d, item.unit) }}
+                {{ formatTrend(entry.item.trend_30d, entry.item.unit) }}
               </span>
             </div>
           </div>
@@ -422,8 +450,18 @@ function formatTrend(trend: number | null, unit: string): string | null {
 }
 
 .sb-plan-card__telemetry-line {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-caption);
   color: var(--text-muted);
+}
+
+.sb-plan-card__tss-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .sb-plan-card__track {
@@ -463,6 +501,9 @@ function formatTrend(trend: number | null, unit: string): string | null {
 }
 
 .sb-plan-card__bench-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-label-caps);
   font-weight: 600;
   letter-spacing: 0.06em;

@@ -28,7 +28,10 @@ if (typeof window !== 'undefined') {
     const preloadEvent = event as CustomEvent<unknown> & { payload?: unknown };
     const reason = preloadEvent.payload ?? new Error('Failed to fetch dynamically imported module');
     if (
-      recoverFromStaleChunkError(reason, `${window.location.pathname}${window.location.search}`)
+      recoverFromStaleChunkError(
+        reason,
+        `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      )
     ) {
       event.preventDefault();
     }

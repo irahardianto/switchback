@@ -37,6 +37,7 @@ describe('DashboardView', () => {
         { path: '/activities', component: { template: '<div />' } },
         { path: '/activities/:id', component: { template: '<div />' } },
         { path: '/coach', component: { template: '<div />' } },
+        { path: '/glossary', component: { template: '<div />' } },
         { path: '/settings', component: { template: '<div />' } },
         { path: '/login', component: { template: '<div />' } },
       ],

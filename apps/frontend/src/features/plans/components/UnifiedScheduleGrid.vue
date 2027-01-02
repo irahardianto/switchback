@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import { AlertTriangle, CheckCircle2, Clock, ShieldAlert } from 'lucide-vue-next';
 import { BaseBadge, BaseCard } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatMinutesCompact, formatShortDate } from '@/lib/format';
 import type {
   ScheduleDay,
@@ -132,9 +133,12 @@ function sessionStatusLabel(session: ScheduleSession): string {
           </div>
 
           <span class="font-telemetry sb-budget__totals">
-            Planned {{ Math.round(schedule.weekly_planned_load) }} / Budget
-            {{ Math.round(schedule.weekly_budget_load) }} TSS · Completed
-            {{ Math.round(schedule.weekly_completed_load) }} TSS
+            <span>
+              Planned {{ Math.round(schedule.weekly_planned_load) }} / Budget
+              {{ Math.round(schedule.weekly_budget_load) }} TSS · Completed
+              {{ Math.round(schedule.weekly_completed_load) }} TSS
+            </span>
+            <TermInfoPopover term-id="tss" />
           </span>
         </div>
 
@@ -338,6 +342,9 @@ function sessionStatusLabel(session: ScheduleSession): string {
 }
 
 .sb-budget__totals {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
   font-size: var(--text-mono-table);
   color: var(--text-secondary);
 }

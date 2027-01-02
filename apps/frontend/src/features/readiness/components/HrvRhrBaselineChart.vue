@@ -16,6 +16,7 @@ import { Line } from 'vue-chartjs';
 import { Table2 } from 'lucide-vue-next';
 import { useTheme } from '@/composables/useTheme';
 import { BaseButton, BaseCard } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatShortDate } from '@/lib/format';
 import { buildBaseTooltipAndScales, colorWithAlpha, readChartThemePalette } from '../chartTheme';
 import type { ReadinessTrendPoint } from '../types';
@@ -120,7 +121,7 @@ const chartData = computed<ChartData<'line', (number | null)[], string>>(() => {
       if (ref30 && ref30 > 0) {
         const pctDiff = ((val - ref30) / ref30) * 100;
         if (pctDiff <= -15) return pal.signalRest;
-        if (pctDiff <= -10) return pal.signalCaution;
+        if (pctDiff <= -8) return pal.signalCaution;
       }
       return pal.seriesHrv;
     }
@@ -229,7 +230,10 @@ const recentTableRows = computed(() => [...seriesData.value].slice(-10).reverse(
         <div>
           <span class="sb-baseline-card__eyebrow">Autonomic Baselines</span>
           <h2 class="sb-baseline-card__title">
-            {{ activeMetric === 'hrv' ? 'HRV Rolling Baseline' : 'Resting HR Baseline' }}
+            <span>{{
+              activeMetric === 'hrv' ? 'HRV Rolling Baseline' : 'Resting HR Baseline'
+            }}</span>
+            <TermInfoPopover :term-id="activeMetric === 'hrv' ? 'hrv' : 'rhr'" />
           </h2>
         </div>
 
@@ -368,6 +372,9 @@ const recentTableRows = computed(() => [...seriesData.value].slice(-10).reverse(
 }
 
 .sb-baseline-card__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
   font-family: var(--font-display);
   font-size: var(--text-h3);
   font-weight: 600;
@@ -502,5 +509,12 @@ const recentTableRows = computed(() => [...seriesData.value].slice(-10).reverse(
 
 .sb-chart-table tbody tr:last-child td {
   border-bottom: 0;
+}
+
+@media (pointer: coarse) {
+  .sb-seg-toggle__btn {
+    min-height: var(--space-11);
+    padding: 0 var(--space-3);
+  }
 }
 </style>

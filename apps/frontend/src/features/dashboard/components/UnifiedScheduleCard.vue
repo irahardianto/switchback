@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router';
 import { AlertTriangle, Calendar, CheckCircle2, ChevronRight } from 'lucide-vue-next';
 import { BaseBadge, BaseCard, BaseEmptyState } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatMinutesCompact, formatShortDate } from '@/lib/format';
 import type { ScheduleDay, ScheduleSession, SessionIntensity } from '../types';
 
@@ -87,7 +88,10 @@ const barWidthPct = computed<number>(() => Math.min(100, Math.max(0, displayLoad
     <div v-else class="sb-schedule-card__body">
       <div class="sb-schedule-budget">
         <div class="sb-schedule-budget__row">
-          <span class="sb-schedule-budget__label">Daily Load Budget</span>
+          <span class="sb-schedule-budget__label">
+            <span>Daily Load Budget</span>
+            <TermInfoPopover term-id="tss" />
+          </span>
           <span class="font-telemetry sb-schedule-budget__nums">
             {{ Math.round(day.planned_load) }} / {{ Math.round(day.daily_budget_load) }} TSS
             <span class="sb-schedule-budget__pct">({{ displayLoadPct }}%)</span>
@@ -243,6 +247,9 @@ const barWidthPct = computed<number>(() => Math.min(100, Math.max(0, displayLoad
 }
 
 .sb-schedule-budget__label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-secondary);

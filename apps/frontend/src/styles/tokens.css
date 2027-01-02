@@ -188,7 +188,7 @@
   /* App Shell Geometry */
   --sidebar-width: 240px;
   --sidebar-collapsed-width: 68px;
-  --coach-drawer-width: 380px;
+  --coach-drawer-width: 440px;
   --topbar-height: 60px;
   --bottom-nav-height: 64px;
   --content-max-width: 1280px;
@@ -207,8 +207,10 @@
   --z-dropdown: 100;
   --z-sticky: 200;
   --z-fixed: 300;
+  --z-drawer-backdrop: 340;
   --z-drawer: 350;
-  --z-overlay: 400;
+  --z-popover: 450;
+  --z-overlay: 480;
   --z-modal: 500;
   --z-toast: 600;
   --z-tooltip: 700;

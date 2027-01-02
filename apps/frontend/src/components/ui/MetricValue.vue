@@ -36,7 +36,10 @@ const valueClass = computed(() => [
 <template>
   <div class="sb-metric">
     <div class="sb-metric__main">
-      <span class="sb-metric__label">{{ label }}</span>
+      <div class="sb-metric__label-row">
+        <span class="sb-metric__label">{{ label }}</span>
+        <slot name="label-info" />
+      </div>
 
       <div class="sb-metric__row">
         <span :class="valueClass">{{ value }}</span>
@@ -53,7 +56,10 @@ const valueClass = computed(() => [
           <Minus v-else :size="12" aria-hidden="true" />
           {{ delta }}
         </span>
-        <span v-if="baselineNote" class="sb-metric__note">{{ baselineNote }}</span>
+        <span v-if="baselineNote" class="sb-metric__note">
+          <span>{{ baselineNote }}</span>
+          <slot name="note-info" />
+        </span>
       </div>
     </div>
 
@@ -74,6 +80,13 @@ const valueClass = computed(() => [
 .sb-metric__main {
   display: flex;
   flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.sb-metric__label-row {
+  display: inline-flex;
+  align-items: center;
   gap: var(--space-1);
   min-width: 0;
 }
@@ -160,6 +173,9 @@ const valueClass = computed(() => [
 }
 
 .sb-metric__note {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-caption);
   color: var(--text-muted);
 }

@@ -46,7 +46,7 @@ describe('chunkRecovery', () => {
     expect(navigate).toHaveBeenCalledTimes(2);
   });
 
-  it('sanitizes protocol-relative or external paths to root', () => {
+  it('sanitizes protocol-relative, backslash, or external paths to root and normalizes hash guard keys', () => {
     const store = new Map<string, string>();
     const navigate = vi.fn();
     const adapter: ChunkRecoveryAdapter = {
@@ -60,5 +60,17 @@ describe('chunkRecovery', () => {
 
     expect(recoverFromStaleChunkError(err, '//evil.example/phish', adapter)).toBe(true);
     expect(navigate).toHaveBeenCalledWith('/');
+
+    clearStaleChunkGuard('/', (k) => store.delete(k));
+    expect(recoverFromStaleChunkError(err, '/\\evil.example/phish', adapter)).toBe(true);
+    expect(navigate).toHaveBeenLastCalledWith('/');
+
+    // Guard key ignores hash fragment while navigation target preserves it
+    expect(recoverFromStaleChunkError(err, '/glossary#atl', adapter)).toBe(true);
+    expect(navigate).toHaveBeenLastCalledWith('/glossary#atl');
+    expect(recoverFromStaleChunkError(err, '/glossary#ctl', adapter)).toBe(false);
+    clearStaleChunkGuard('/glossary', (k) => store.delete(k));
+    expect(recoverFromStaleChunkError(err, '/glossary#ctl', adapter)).toBe(true);
+    expect(navigate).toHaveBeenLastCalledWith('/glossary#ctl');
   });
 });

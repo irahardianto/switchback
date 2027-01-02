@@ -9,6 +9,8 @@ import type {
   UiDeltaTone,
 } from '@/features/readiness';
 import { BaseCard, MetricValue, SparklineSvg } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
+import type { GlossaryTermId } from '@/features/glossary';
 import { formatDelta, formatMinutesCompact, formatWeight } from '@/lib/format';
 import type { UnitSystem } from '@/lib/format';
 
@@ -28,6 +30,7 @@ const props = withDefaults(defineProps<Props>(), {
 interface TelemetryCardItem {
   readonly id: string;
   readonly label: string;
+  readonly glossaryTermId?: GlossaryTermId | undefined;
   readonly value: string;
   readonly unit?: string | undefined;
   readonly delta?: string | undefined;
@@ -65,6 +68,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'hrv',
       label: 'HRV (7d vs 30d)',
+      glossaryTermId: 'hrv',
       value: hrvVal !== null ? hrvVal.toFixed(1) : '—',
       unit: 'ms',
       delta: hrvDelta !== null ? formatDelta(hrvDelta, 1, '%') : undefined,
@@ -98,6 +102,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'resting_hr',
       label: 'Resting HR',
+      glossaryTermId: 'rhr',
       value: rhrVal !== null ? String(Math.round(rhrVal)) : '—',
       unit: 'bpm',
       delta: rhrDelta !== null ? formatDelta(rhrDelta, 1, ' bpm') : undefined,
@@ -131,6 +136,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'sleep',
       label: 'Sleep Debt',
+      glossaryTermId: 'sleep-debt',
       value: debt !== null ? `${debt.toFixed(1)}h` : formatMinutesCompact(sleepMin),
       unit: debt !== null ? '7d debt' : undefined,
       delta: sleepMin !== null ? formatMinutesCompact(sleepMin) : undefined,
@@ -173,6 +179,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
   cards.push({
     id: 'acwr',
     label: 'ACWR Load Ratio',
+    glossaryTermId: 'acwr',
     value: acwrVal !== null ? acwrVal.toFixed(2) : '—',
     delta: acwrBandLabel,
     deltaTone: acwrTone,
@@ -192,6 +199,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'body_battery',
       label: 'Body Battery',
+      glossaryTermId: 'body-battery',
       value: bbVal !== null ? String(Math.round(bbVal)) : '—',
       unit: '/ 100',
       delta:
@@ -217,6 +225,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'stress',
       label: 'Daily Stress',
+      glossaryTermId: 'daily-stress',
       value: stressVal !== null ? String(Math.round(stressVal)) : '—',
       unit: 'avg',
       delta: stressVal !== null ? (stressVal >= 36 ? 'Elevated' : 'Calm') : undefined,
@@ -245,11 +254,13 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'spo2',
       label: 'SpO2',
+      glossaryTermId: 'spo2',
       value: spo2Val !== null ? spo2Val.toFixed(1) : '—',
       unit: '%',
       delta: spo2Val !== null ? (spo2Val >= 96 ? 'Normal' : 'Low') : undefined,
-      deltaTone: spo2Val === null ? 'neutral' : spo2Val < 95 ? 'caution' : 'ready',
-      deltaDirection: 'flat',
+      deltaTone:
+        spo2Val === null ? 'neutral' : spo2Val < 94 ? 'rest' : spo2Val < 96 ? 'caution' : 'ready',
+      deltaDirection: spo2Val !== null && spo2Val < 96 ? 'down' : 'flat',
       baselineNote: 'Overnight avg',
       values: spo2Vals.slice(-14),
       baseline: 97,
@@ -266,6 +277,7 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
     cards.push({
       id: 'vo2_max',
       label: 'VO2 Max (Run)',
+      glossaryTermId: 'vo2-max',
       value: vo2Val !== null ? vo2Val.toFixed(1) : '—',
       unit: 'mL/kg',
       delta: vo2Val !== null ? 'Trained' : undefined,
@@ -361,6 +373,9 @@ const visibleCards = computed<readonly TelemetryCardItem[]>(() => {
           :delta-direction="card.deltaDirection"
           :baseline-note="card.baselineNote"
         >
+          <template v-if="card.glossaryTermId" #label-info>
+            <TermInfoPopover :term-id="card.glossaryTermId" />
+          </template>
           <template #sparkline>
             <SparklineSvg
               :values="card.values"

@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { ArrowLeft, CheckCircle2, FileCheck2 } from 'lucide-vue-next';
 import { BaseBadge, BaseCard, MetricValue } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import {
   formatBpm,
   formatDuration,
@@ -38,6 +39,7 @@ const primaryPaceOrPower = computed(() => {
         act.normalized_power_watts !== null
           ? `NP ${formatWatts(act.normalized_power_watts)}`
           : undefined,
+      hasNp: act.normalized_power_watts !== null,
     };
   }
   if (act.sport === 'swimming' && act.avg_pace_sec_per_km !== null) {
@@ -45,26 +47,38 @@ const primaryPaceOrPower = computed(() => {
       label: 'Avg Pace',
       value: formatSwimPace(act.avg_pace_sec_per_km / 10),
       note: undefined,
+      hasNp: false,
     };
   }
   if (act.avg_pace_sec_per_km !== null) {
+    const hasNp = act.normalized_power_watts !== null;
     return {
       label: 'Avg Pace',
       value: formatPace(act.avg_pace_sec_per_km, props.units),
-      note: act.avg_power_watts !== null ? `Power ${formatWatts(act.avg_power_watts)}` : undefined,
+      note: hasNp
+        ? `NP ${formatWatts(act.normalized_power_watts)}`
+        : act.avg_power_watts !== null
+          ? `Power ${formatWatts(act.avg_power_watts)}`
+          : undefined,
+      hasNp,
     };
   }
   if (act.avg_power_watts !== null) {
     return {
       label: 'Avg Power',
       value: formatWatts(act.avg_power_watts),
-      note: undefined,
+      note:
+        act.normalized_power_watts !== null
+          ? `NP ${formatWatts(act.normalized_power_watts)}`
+          : undefined,
+      hasNp: act.normalized_power_watts !== null,
     };
   }
   return {
     label: 'Calories',
     value: act.calories !== null ? `${Math.round(act.calories)}` : '—',
     note: act.calories !== null ? 'kcal' : undefined,
+    hasNp: false,
   };
 });
 
@@ -198,7 +212,11 @@ const sourceLabel = computed(() =>
           :value="primaryPaceOrPower.value"
           size="metric"
           :baseline-note="primaryPaceOrPower.note"
-        />
+        >
+          <template v-if="primaryPaceOrPower.hasNp" #note-info>
+            <TermInfoPopover term-id="np" />
+          </template>
+        </MetricValue>
       </BaseCard>
 
       <BaseCard padding="sm">
@@ -217,7 +235,14 @@ const sourceLabel = computed(() =>
           unit="TSS"
           size="metric"
           :baseline-note="loadNote"
-        />
+        >
+          <template #label-info>
+            <TermInfoPopover term-id="tss" />
+          </template>
+          <template v-if="activity.aerobic_te !== null" #note-info>
+            <TermInfoPopover term-id="aerobic-te" />
+          </template>
+        </MetricValue>
       </BaseCard>
 
       <BaseCard padding="sm">

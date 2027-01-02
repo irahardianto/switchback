@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { BaseCard } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatDuration } from '@/lib/format';
 import { buildHrZoneRows, buildPowerZoneRows } from './sportMeta';
 import type { ZoneRowDescriptor } from './sportMeta';
@@ -46,7 +47,10 @@ const totalZoneSeconds = computed(() =>
     <template #header>
       <div class="sb-zones-hdr">
         <div>
-          <h2 class="sb-zones-hdr__title">Time in Zones</h2>
+          <h2 class="sb-zones-hdr__title">
+            <span>Time in Zones</span>
+            <TermInfoPopover term-id="hr-zones" />
+          </h2>
           <p class="sb-zones-hdr__sub">
             {{
               activeTab === 'power'
@@ -59,13 +63,12 @@ const totalZoneSeconds = computed(() =>
         <div
           v-if="hasHr && hasPower"
           class="sb-zones-tabs"
-          role="tablist"
+          role="group"
           aria-label="Zone breakdown type"
         >
           <button
             type="button"
-            role="tab"
-            :aria-selected="activeTab === 'hr'"
+            :aria-pressed="activeTab === 'hr'"
             :class="['sb-zones-tab', { 'sb-zones-tab--active': activeTab === 'hr' }]"
             @click="activeTab = 'hr'"
           >
@@ -73,8 +76,7 @@ const totalZoneSeconds = computed(() =>
           </button>
           <button
             type="button"
-            role="tab"
-            :aria-selected="activeTab === 'power'"
+            :aria-pressed="activeTab === 'power'"
             :class="['sb-zones-tab', { 'sb-zones-tab--active': activeTab === 'power' }]"
             @click="activeTab = 'power'"
           >
@@ -133,6 +135,9 @@ const totalZoneSeconds = computed(() =>
 }
 
 .sb-zones-hdr__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
   font-family: var(--font-display);
   font-size: var(--text-h3);
   font-weight: 600;
@@ -259,7 +264,7 @@ const totalZoneSeconds = computed(() =>
 
 @media (pointer: coarse) {
   .sb-zones-tab {
-    min-height: 36px;
+    min-height: var(--space-11);
   }
 }
 </style>

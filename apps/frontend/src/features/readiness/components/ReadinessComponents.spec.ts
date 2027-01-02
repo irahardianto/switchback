@@ -45,7 +45,18 @@ describe('Readiness components', () => {
     expect(wrapper.text()).toContain('1.42');
     expect(wrapper.find('.font-telemetry').exists()).toBe(true);
 
-    await wrapper.find('button').trigger('click');
+    // Info icon beside ATL opens brief glossary popover
+    const atlInfoBtn = wrapper.find('button[aria-label*="ATL"]');
+    expect(atlInfoBtn.exists()).toBe(true);
+    await atlInfoBtn.trigger('click');
+    await nextTick();
+    expect(document.body.textContent).toContain('Acute Training Load');
+    expect(document.body.textContent).toContain('Learn more in Glossary');
+
+    const logLifeEventBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Log Life Event'));
+    await logLifeEventBtn?.trigger('click');
     expect(wrapper.emitted('logLifeEvent')).toHaveLength(1);
   });
 
@@ -89,7 +100,8 @@ describe('Readiness components', () => {
     });
     expect(pmc.find('[role="img"]').attributes('aria-label')).toContain('CTL 58.4');
     expect(pmc.find('table').exists()).toBe(false);
-    await pmc.find('button[aria-expanded]').trigger('click');
+    const pmcTableBtn = pmc.findAll('button').find((b) => b.text().includes('Data table'));
+    await pmcTableBtn?.trigger('click');
     expect(pmc.find('table').exists()).toBe(true);
 
     const acwr = mount(AcwrRiskChart, {
@@ -97,6 +109,7 @@ describe('Readiness components', () => {
     });
     expect(acwr.find('[role="img"]').attributes('aria-label')).toContain('1.42');
     expect(acwr.text()).toContain('Caution');
+    expect(acwr.find('button[aria-label*="ACWR"]').exists()).toBe(true);
   });
 
   it('renders em-dash gracefully when acwr and acwr_zone are null', async () => {
@@ -114,7 +127,8 @@ describe('Readiness components', () => {
     const acwr = mount(AcwrRiskChart, { props: { points: nullPoints } });
     expect(acwr.find('[role="img"]').attributes('aria-label')).toContain('unavailable');
     expect(acwr.text()).toContain('No data');
-    await acwr.find('button[aria-expanded]').trigger('click');
+    const acwrTableBtn = acwr.findAll('button').find((b) => b.text().includes('Data table'));
+    await acwrTableBtn?.trigger('click');
     const firstRowCells = acwr.findAll('tbody tr')[0]?.findAll('td');
     expect(firstRowCells?.[1]?.text()).toBe('—');
     expect(firstRowCells?.[2]?.text()).toBe('—');

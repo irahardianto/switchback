@@ -10,6 +10,8 @@ import {
 } from 'lucide-vue-next';
 import { BaseBadge, BaseButton, BaseCard, MetricValue } from '@/components/ui';
 import type { BadgeTone, CardAccent } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
+import type { GlossaryTermId } from '@/features/glossary';
 import { formatDelta, formatHrv, formatMinutesCompact, formatShortDate } from '@/lib/format';
 import type { ReadinessOverview, RecommendedAction } from '../types';
 
@@ -34,6 +36,7 @@ interface GuardrailCheck {
   readonly label: string;
   readonly detail: string;
   readonly state: 'ok' | 'caution' | 'rest';
+  readonly glossaryTermId: GlossaryTermId;
 }
 
 const statusTone = computed<BadgeTone>(() => {
@@ -133,6 +136,7 @@ const guardrailChecks = computed<readonly GuardrailCheck[]>(() => {
           ? `${formatHrv(signals.hrv_ms)} (${formatDelta(hrvDelta, 1, '%')} vs 30d)`
           : 'No overnight HRV',
       state: hrvState,
+      glossaryTermId: 'hrv',
     },
     {
       id: 'rhr',
@@ -142,6 +146,7 @@ const guardrailChecks = computed<readonly GuardrailCheck[]>(() => {
           ? `${Math.round(signals.resting_hr_bpm)} bpm (${formatDelta(rhrDelta, 1, ' bpm')})`
           : 'No RHR reading',
       state: rhrState,
+      glossaryTermId: 'rhr',
     },
     {
       id: 'sleep',
@@ -151,12 +156,14 @@ const guardrailChecks = computed<readonly GuardrailCheck[]>(() => {
           ? `${formatMinutesCompact(signals.sleep_duration_min)} last night · ${debt !== null ? `${debt.toFixed(1)}h debt` : 'on target'}`
           : 'No sleep logged',
       state: sleepState,
+      glossaryTermId: 'sleep-debt',
     },
     {
       id: 'acwr',
       label: 'ACWR Load Ratio',
       detail: acwrDetail,
       state: acwrState,
+      glossaryTermId: 'acwr',
     },
   ];
 });
@@ -200,23 +207,36 @@ const scoreDeltaNote = computed<string>(() => {
           unit="/ 100"
           size="hero"
           :baseline-note="scoreDeltaNote"
-        />
+        >
+          <template #label-info>
+            <TermInfoPopover term-id="readiness-score" />
+          </template>
+        </MetricValue>
 
         <div class="sb-hero-card__load-pills">
           <div class="sb-hero-card__mini-stat">
-            <span class="sb-hero-card__mini-label">CTL</span>
+            <span class="sb-hero-card__mini-label">
+              <span>CTL</span>
+              <TermInfoPopover term-id="ctl" />
+            </span>
             <span class="font-telemetry sb-hero-card__mini-val">{{
               overview.training_load.ctl.toFixed(1)
             }}</span>
           </div>
           <div class="sb-hero-card__mini-stat">
-            <span class="sb-hero-card__mini-label">ATL</span>
+            <span class="sb-hero-card__mini-label">
+              <span>ATL</span>
+              <TermInfoPopover term-id="atl" />
+            </span>
             <span class="font-telemetry sb-hero-card__mini-val">{{
               overview.training_load.atl.toFixed(1)
             }}</span>
           </div>
           <div class="sb-hero-card__mini-stat">
-            <span class="sb-hero-card__mini-label">TSB</span>
+            <span class="sb-hero-card__mini-label">
+              <span>TSB</span>
+              <TermInfoPopover term-id="tsb" />
+            </span>
             <span class="font-telemetry sb-hero-card__mini-val">{{
               formatDelta(overview.training_load.tsb, 1)
             }}</span>
@@ -243,7 +263,10 @@ const scoreDeltaNote = computed<string>(() => {
             <AlertOctagon v-else :size="15" />
           </span>
           <div class="sb-guardrail__content">
-            <span class="sb-guardrail__label">{{ check.label }}</span>
+            <span class="sb-guardrail__label">
+              <span>{{ check.label }}</span>
+              <TermInfoPopover :term-id="check.glossaryTermId" />
+            </span>
             <span class="font-telemetry sb-guardrail__detail">{{ check.detail }}</span>
           </div>
         </li>
@@ -347,6 +370,9 @@ const scoreDeltaNote = computed<string>(() => {
 }
 
 .sb-hero-card__mini-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: var(--text-label-caps);
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -449,6 +475,9 @@ const scoreDeltaNote = computed<string>(() => {
 }
 
 .sb-guardrail__label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-caption);
   font-weight: 600;
   color: var(--text-primary);

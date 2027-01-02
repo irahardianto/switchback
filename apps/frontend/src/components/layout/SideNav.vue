@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import {
   Activity,
+  BookOpen,
   CalendarRange,
   Compass,
   GitPullRequest,
@@ -35,6 +36,7 @@ const emit = defineEmits<{
 }>();
 
 const route = useRoute();
+const isMobileViewport = ref(false);
 
 interface NavItem {
   readonly label: string;
@@ -65,23 +67,77 @@ const initials = computed(() => {
   return `${first}${second}`.toUpperCase();
 });
 
-function isActive(item: NavItem): boolean {
-  if (item.to === '/') {
+function isActivePath(to: string, matchPrefix?: string): boolean {
+  if (to === '/') {
     return route.path === '/';
   }
-  const prefix = item.matchPrefix ?? item.to;
+  const prefix = matchPrefix ?? to;
   return route.path === prefix || route.path.startsWith(`${prefix}/`);
+}
+
+function isActive(item: NavItem): boolean {
+  return isActivePath(item.to, item.matchPrefix);
+}
+
+function navAriaLabel(item: NavItem): string {
+  return item.badge !== undefined ? `${item.label}, ${item.badge} pending` : item.label;
 }
 
 function closeMobile(): void {
   emit('update:mobileOpen', false);
 }
+
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && props.mobileOpen) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMobile();
+  }
+}
+
+let mediaQuery: MediaQueryList | null = null;
+function syncViewport(): void {
+  isMobileViewport.value = mediaQuery?.matches ?? false;
+}
+
+watch(
+  () => props.mobileOpen,
+  (open) => {
+    if (typeof document === 'undefined') return;
+    if (open) {
+      document.addEventListener('keydown', onKeydown);
+    } else {
+      document.removeEventListener('keydown', onKeydown);
+    }
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mediaQuery = window.matchMedia('(max-width: 767px)');
+    syncViewport();
+    mediaQuery.addEventListener('change', syncViewport);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onKeydown);
+  }
+  mediaQuery?.removeEventListener('change', syncViewport);
+});
 </script>
 
 <template>
   <div v-if="mobileOpen" class="sb-sidenav-backdrop" aria-hidden="true" @click="closeMobile" />
 
-  <aside :class="['sb-sidenav', { 'sb-sidenav--mobile-open': mobileOpen }]" aria-label="Primary">
+  <aside
+    id="switchback-side-nav"
+    :class="['sb-sidenav', { 'sb-sidenav--mobile-open': mobileOpen }]"
+    :inert="isMobileViewport && !mobileOpen"
+    aria-label="Primary"
+  >
     <div class="sb-sidenav__brand">
       <RouterLink to="/" class="sb-sidenav__brand-link" @click="closeMobile">
         <SwitchbackLogo :size="28" show-wordmark />
@@ -102,7 +158,7 @@ function closeMobile(): void {
         :key="item.to"
         :to="item.to"
         :title="item.label"
-        :aria-label="item.label"
+        :aria-label="navAriaLabel(item)"
         :aria-current="isActive(item) ? 'page' : undefined"
         :class="['sb-nav-link', { 'sb-nav-link--active': isActive(item) }]"
         @click="closeMobile"
@@ -117,11 +173,23 @@ function closeMobile(): void {
       <div class="sb-sidenav__divider" role="separator" />
 
       <RouterLink
+        to="/glossary"
+        title="Glossary"
+        aria-label="Glossary"
+        :aria-current="isActivePath('/glossary') ? 'page' : undefined"
+        :class="['sb-nav-link', { 'sb-nav-link--active': isActivePath('/glossary') }]"
+        @click="closeMobile"
+      >
+        <BookOpen :size="18" class="sb-nav-link__icon" aria-hidden="true" />
+        <span class="sb-nav-link__label">Glossary</span>
+      </RouterLink>
+
+      <RouterLink
         to="/settings"
         title="Settings"
         aria-label="Settings"
-        :aria-current="route.path === '/settings' ? 'page' : undefined"
-        :class="['sb-nav-link', { 'sb-nav-link--active': route.path === '/settings' }]"
+        :aria-current="isActivePath('/settings') ? 'page' : undefined"
+        :class="['sb-nav-link', { 'sb-nav-link--active': isActivePath('/settings') }]"
         @click="closeMobile"
       >
         <Settings :size="18" class="sb-nav-link__icon" aria-hidden="true" />
@@ -158,7 +226,7 @@ function closeMobile(): void {
 .sb-sidenav-backdrop {
   position: fixed;
   inset: 0;
-  z-index: var(--z-overlay);
+  z-index: var(--z-drawer-backdrop);
   background-color: var(--bg-backdrop);
 }
 
@@ -396,6 +464,7 @@ function closeMobile(): void {
     position: sticky;
     top: 0;
     height: 100svh;
+    height: 100dvh;
     width: var(--sidebar-collapsed-width);
     transform: none;
     z-index: var(--z-fixed);

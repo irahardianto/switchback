@@ -15,6 +15,7 @@ import { Line } from 'vue-chartjs';
 import { Table2 } from 'lucide-vue-next';
 import { useTheme } from '@/composables/useTheme';
 import { BaseBadge, BaseButton, BaseCard } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatShortDate } from '@/lib/format';
 import {
   buildBaseTooltipAndScales,
@@ -161,7 +162,10 @@ const recentTableRows = computed(() => [...props.points].slice(-10).reverse());
       <div class="sb-acwr-card__header">
         <div>
           <span class="sb-acwr-card__eyebrow">Workload Ramp</span>
-          <h2 class="sb-acwr-card__title">ACWR Risk Zones</h2>
+          <h2 class="sb-acwr-card__title">
+            <span>ACWR Risk Zones</span>
+            <TermInfoPopover term-id="acwr" />
+          </h2>
         </div>
 
         <div class="sb-acwr-card__right">
@@ -245,6 +249,9 @@ const recentTableRows = computed(() => [...props.points].slice(-10).reverse());
 }
 
 .sb-acwr-card__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
   font-family: var(--font-display);
   font-size: var(--text-h3);
   font-weight: 600;

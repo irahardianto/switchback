@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { BaseCard, MetricValue, SparklineSvg } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
+import type { GlossaryTermId } from '@/features/glossary';
 import { formatDelta, formatMinutesCompact } from '@/lib/format';
 import type {
   DailyWellnessItem,
@@ -33,6 +35,7 @@ const props = withDefaults(defineProps<Props>(), {
 interface TrendCardModel {
   readonly id: string;
   readonly label: string;
+  readonly glossaryTermId: GlossaryTermId;
   readonly value: string;
   readonly unit?: string | undefined;
   readonly delta?: string | undefined;
@@ -77,6 +80,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'hrv',
       label: 'HRV (Overnight)',
+      glossaryTermId: 'hrv',
       value: hrvVal !== null ? hrvVal.toFixed(1) : '—',
       unit: 'ms',
       delta: hrvDelta !== null ? formatDelta(hrvDelta, 1, '%') : undefined,
@@ -105,6 +109,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'resting_hr',
       label: 'Resting HR',
+      glossaryTermId: 'rhr',
       value: rhrVal !== null ? String(Math.round(rhrVal)) : '—',
       unit: 'bpm',
       delta: rhrDelta !== null ? formatDelta(rhrDelta, 1, ' bpm') : undefined,
@@ -133,6 +138,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'sleep',
       label: 'Sleep Duration',
+      glossaryTermId: 'sleep-debt',
       value: formatMinutesCompact(sleepMin),
       delta: debt !== null ? `${debt.toFixed(1)}h debt` : undefined,
       deltaTone: sleepTone,
@@ -159,6 +165,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'body_battery',
       label: 'Body Battery',
+      glossaryTermId: 'body-battery',
       value: bbVal !== null ? String(Math.round(bbVal)) : '—',
       unit: '/ 100',
       delta: charged !== null ? `+${Math.round(charged)} chg` : undefined,
@@ -188,6 +195,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'stress',
       label: 'Daily Stress',
+      glossaryTermId: 'daily-stress',
       value: stressVal !== null ? String(Math.round(stressVal)) : '—',
       unit: 'avg',
       delta: stressVal !== null ? (stressVal >= 36 ? 'Elevated' : 'Calm') : undefined,
@@ -211,6 +219,7 @@ const cards = computed<readonly TrendCardModel[]>(() => {
     items.push({
       id: 'spo2',
       label: 'SpO2 Saturation',
+      glossaryTermId: 'spo2',
       value: spo2Val !== null ? spo2Val.toFixed(1) : '—',
       unit: '%',
       delta: spo2Val !== null ? (spo2Val >= 96 ? 'Normal' : 'Low') : undefined,
@@ -249,6 +258,9 @@ const cards = computed<readonly TrendCardModel[]>(() => {
         :delta-direction="card.deltaDirection"
         :baseline-note="card.baselineNote"
       >
+        <template #label-info>
+          <TermInfoPopover :term-id="card.glossaryTermId" />
+        </template>
         <template #sparkline>
           <SparklineSvg
             :values="card.values"

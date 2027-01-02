@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import { Activity, Bike, Footprints, Waves } from 'lucide-vue-next';
 import { BaseBadge, BaseCard } from '@/components/ui';
+import { TermInfoPopover } from '@/features/glossary';
 import { formatDelta, formatDuration, formatPace, formatSwimPace, formatWatts } from '@/lib/format';
 import type { UnitSystem } from '@/lib/format';
 import type { TelemetryBenchmarksResponse } from '../types';
@@ -55,7 +56,8 @@ const hrvStabilityPct = computed(() => {
             <span class="sb-bench-panel__name">Running</span>
           </div>
           <span class="font-telemetry sb-bench-panel__kpi">
-            VDOT {{ benchmarks.running?.vdot?.toFixed(1) ?? '—' }}
+            <span>VDOT {{ benchmarks.running?.vdot?.toFixed(1) ?? '—' }}</span>
+            <TermInfoPopover term-id="vdot" />
           </span>
         </div>
 
@@ -90,10 +92,13 @@ const hrvStabilityPct = computed(() => {
             <span class="sb-bench-panel__name">Cycling</span>
           </div>
           <span class="font-telemetry sb-bench-panel__kpi">
-            FTP {{ formatWatts(benchmarks.cycling.estimated_ftp_watts) }}
-            <span class="sb-bench-panel__subkpi">
-              ({{ benchmarks.cycling.w_per_kg?.toFixed(2) ?? '—' }} W/kg)
+            <span>
+              FTP {{ formatWatts(benchmarks.cycling.estimated_ftp_watts) }}
+              <span class="sb-bench-panel__subkpi">
+                ({{ benchmarks.cycling.w_per_kg?.toFixed(2) ?? '—' }} W/kg)
+              </span>
             </span>
+            <TermInfoPopover term-id="ftp" />
           </span>
         </div>
 
@@ -123,6 +128,7 @@ const hrvStabilityPct = computed(() => {
               aria-hidden="true"
             />
             <span class="sb-bench-panel__name">Swimming CSS</span>
+            <TermInfoPopover term-id="css" />
           </div>
           <span class="font-telemetry sb-bench-panel__kpi">
             {{ formatSwimPace(benchmarks.swimming.critical_swim_speed_sec_per_100m) }}
@@ -163,7 +169,8 @@ const hrvStabilityPct = computed(() => {
             <span class="sb-bench-panel__name">Aerobic Health</span>
           </div>
           <span class="font-telemetry sb-bench-panel__kpi">
-            VO2 {{ benchmarks.general_health.vo2_max_latest?.toFixed(1) ?? '—' }}
+            <span>VO2 {{ benchmarks.general_health.vo2_max_latest?.toFixed(1) ?? '—' }}</span>
+            <TermInfoPopover term-id="vo2-max" />
           </span>
         </div>
 
@@ -175,7 +182,10 @@ const hrvStabilityPct = computed(() => {
             </dd>
           </div>
           <div class="sb-bench-list__row">
-            <dt class="sb-bench-list__label">Zone 2 / Week</dt>
+            <dt class="sb-bench-list__label">
+              <span>Zone 2 / Week</span>
+              <TermInfoPopover term-id="hr-zones" />
+            </dt>
             <dd class="font-telemetry sb-bench-list__val">
               {{
                 benchmarks.general_health.zone2_weekly_minutes !== null
@@ -185,7 +195,10 @@ const hrvStabilityPct = computed(() => {
             </dd>
           </div>
           <div class="sb-bench-list__row">
-            <dt class="sb-bench-list__label">HRV Stability</dt>
+            <dt class="sb-bench-list__label">
+              <span>HRV Stability</span>
+              <TermInfoPopover term-id="hrv" />
+            </dt>
             <dd class="font-telemetry sb-bench-list__val">
               {{ hrvStabilityPct }}
             </dd>
@@ -291,6 +304,9 @@ const hrvStabilityPct = computed(() => {
 }
 
 .sb-bench-panel__kpi {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-body-sm);
   font-weight: 600;
   color: var(--text-primary);
@@ -319,6 +335,9 @@ const hrvStabilityPct = computed(() => {
 }
 
 .sb-bench-list__label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-body-sm);
   color: var(--text-secondary);
 }
@@ -376,5 +395,11 @@ const hrvStabilityPct = computed(() => {
   margin: 0;
   font-size: var(--text-body-sm);
   color: var(--text-muted);
+}
+
+@media (pointer: coarse) {
+  .sb-bench-list {
+    gap: var(--space-3-5);
+  }
 }
 </style>

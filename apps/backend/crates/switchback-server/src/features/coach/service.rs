@@ -32,6 +32,8 @@ use crate::features::coach::repo::{CoachAiResolver, CoachRepo, CoachToolsPort, R
 const SSE_CHANNEL_CAPACITY: usize = 64;
 const CONTEXT_HISTORY_LIMIT: usize = 20;
 const DETAIL_MESSAGE_LIMIT: usize = 200;
+const COACH_CHAT_MAX_OUTPUT_TOKENS: u32 = 4_096;
+const COACH_PLANNING_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 /// Constructor-injected service implementing all `coach` endpoints and cross-slice hooks.
 pub struct CoachService {
@@ -699,6 +701,14 @@ async fn run_coach_stream(ctx: StreamTurnContext, tx: mpsc::Sender<CoachStreamEv
     .await;
 }
 
+fn max_output_tokens_for_intent(intent: CoachIntentWire) -> u32 {
+    if logic::should_escalate_to_planning_llm(intent) {
+        COACH_PLANNING_MAX_OUTPUT_TOKENS
+    } else {
+        COACH_CHAT_MAX_OUTPUT_TOKENS
+    }
+}
+
 async fn run_tool_loop(
     ctx: &StreamTurnContext,
     tx: &mpsc::Sender<CoachStreamEvent>,
@@ -710,6 +720,7 @@ async fn run_tool_loop(
 ) -> bool {
     let mut llm_messages = logic::build_llm_history(&ctx.history, &ctx.user_content);
     let tools_defs = coach_tool_definitions();
+    let max_output_tokens = max_output_tokens_for_intent(ctx.wire_intent);
 
     for _round in 0..MAX_TOOL_ROUNDS {
         let req = LlmRequest {
@@ -718,7 +729,7 @@ async fn run_tool_loop(
             messages: llm_messages.clone(),
             tools: tools_defs.clone(),
             temperature: Some(0.3),
-            max_output_tokens: Some(1_024),
+            max_output_tokens: Some(max_output_tokens),
         };
         let mut rx = match active_llm.stream_chat(req).await {
             Ok(stream) => stream,
@@ -1120,7 +1131,7 @@ async fn finalize_stream_turn(
     let done = CoachStreamEvent::Done(SseDoneEvent {
         conversation_id: ctx.conversation_id.as_str().to_owned(),
         assistant_message_id: ctx.assistant_msg_id.as_str().to_owned(),
-        finish_reason,
+        finish_reason: finish_reason.clone(),
         safety_verified,
         usage: MessageUsageDto {
             provider: provider_name.to_owned(),
@@ -1141,6 +1152,7 @@ async fn finalize_stream_turn(
         userId = %ctx.uid,
         conversationId = %ctx.conversation_id,
         durationMs = duration_ms,
+        finishReason = %finish_reason,
         safetyVerified = safety_verified,
         "operation succeeded"
     );
@@ -1633,6 +1645,26 @@ mod tests {
                 Some("gemini-helium".to_owned()),
                 Some("gemini-helium".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn test_max_output_tokens_for_intent_allocates_sufficient_budgets() {
+        assert_eq!(
+            max_output_tokens_for_intent(CoachIntentWire::GeneralQa),
+            COACH_CHAT_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            max_output_tokens_for_intent(CoachIntentWire::FormGuidance),
+            COACH_CHAT_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            max_output_tokens_for_intent(CoachIntentWire::ModifyPlan),
+            COACH_PLANNING_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            max_output_tokens_for_intent(CoachIntentWire::CreatePlan),
+            COACH_PLANNING_MAX_OUTPUT_TOKENS
         );
     }
 }

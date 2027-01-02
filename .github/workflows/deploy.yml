@@ -164,6 +164,7 @@ jobs:
       - name: Install frontend dependencies & build
         env:
           VITE_API_MODE: backend
+          VITE_STREAM_API_BASE_URL: ${{ steps.cloudrun.outputs.url }}
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}

@@ -62,7 +62,12 @@ async function scrollToBottom(): Promise<void> {
 }
 
 watch(
-  () => [messages.value.length, messages.value.at(-1)?.content ?? ''] as const,
+  () =>
+    [
+      messages.value.length,
+      messages.value.at(-1)?.content ?? '',
+      messages.value.at(-1)?.tool_calls.length ?? 0,
+    ] as const,
   async () => {
     await scrollToBottom();
   },

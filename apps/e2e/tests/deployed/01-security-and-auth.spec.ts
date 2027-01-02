@@ -21,6 +21,7 @@ test.describe('Deployed Security Posture & Firebase Authentication', () => {
     expect(rootHeaders['x-content-type-options']).toBe('nosniff');
     expect(rootHeaders['x-frame-options']).toBe('DENY');
     expect(rootHeaders['content-security-policy']).toContain("default-src 'self'");
+    expect(rootHeaders['content-security-policy']).toContain('https://*.run.app');
 
     const authConfigRes = await request.get('/api/v1/auth/config');
     expect(authConfigRes.status()).toBe(200);

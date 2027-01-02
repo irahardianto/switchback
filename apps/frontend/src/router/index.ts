@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
 import { useAuthStore } from '@/features/auth';
+import { clearStaleChunkGuard, recoverFromStaleChunkError } from './chunkRecovery';
 import { sanitizeRedirectPath } from './redirect';
 
 const routes: RouteRecordRaw[] = [
@@ -95,4 +96,9 @@ router.beforeEach(async (to) => {
 router.afterEach((to) => {
   const pageTitle = typeof to.meta['title'] === 'string' ? to.meta['title'] : 'Switchback';
   document.title = `${pageTitle} — Switchback`;
+  clearStaleChunkGuard(to.fullPath);
+});
+
+router.onError((err, to) => {
+  recoverFromStaleChunkError(err, to.fullPath);
 });

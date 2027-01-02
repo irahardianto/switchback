@@ -14,6 +14,7 @@ import { PROPOSALS_API_KEY, createProposalsApi } from '@/features/proposals';
 import { READINESS_API_KEY, createReadinessApi } from '@/features/readiness';
 import App from './App.vue';
 import { router } from './router';
+import { recoverFromStaleChunkError } from './router/chunkRecovery';
 
 const app = createApp(App);
 const pinia = createPinia();
@@ -22,11 +23,24 @@ app.use(pinia);
 // Ensure prefers-color-scheme listener is attached before initial route renders.
 useTheme();
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    const preloadEvent = event as CustomEvent<unknown> & { payload?: unknown };
+    const reason = preloadEvent.payload ?? new Error('Failed to fetch dynamically imported module');
+    if (
+      recoverFromStaleChunkError(reason, `${window.location.pathname}${window.location.search}`)
+    ) {
+      event.preventDefault();
+    }
+  });
+}
+
 let getToken = (): string | null => null;
 let refreshToken = (): Promise<string | null> => Promise.resolve(null);
 
 const apiClient = createApiClient({
   baseUrl: env.VITE_API_BASE_URL,
+  streamBaseUrl: env.VITE_STREAM_API_BASE_URL || env.VITE_API_BASE_URL,
   getAccessToken: () => getToken(),
   onUnauthorized: () => refreshToken(),
 });

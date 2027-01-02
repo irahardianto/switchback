@@ -196,4 +196,56 @@ describe('FetchApiClient', () => {
     const retryHeaders = new Headers(fetchMock.mock.calls[1]?.[1]?.headers);
     expect(retryHeaders.get('Authorization')).toBe('Bearer fresh-jwt');
   });
+
+  it('routes openStream to streamBaseUrl while keeping REST requests on baseUrl and recovers 401 on stream open', async () => {
+    const encoder = new TextEncoder();
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('event: delta\ndata: {"text":"Hi"}\n\n'));
+        controller.close();
+      },
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 401 }), { status: 401 }))
+      .mockResolvedValueOnce(
+        new Response(sseBody, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+    const onUnauthorized = vi
+      .fn<() => Promise<string | null>>()
+      .mockResolvedValue('fresh-stream-jwt');
+
+    const client = createApiClient({
+      baseUrl: '',
+      streamBaseUrl: 'https://switchback-api.example.run.app/',
+      getAccessToken: () => 'expired-jwt',
+      onUnauthorized,
+      fetchImpl: fetchMock,
+    });
+
+    await client.get('/api/v1/auth/me');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/auth/me');
+
+    const frames = [];
+    for await (const frame of client.openStream('/api/v1/coach/conversations/c1/messages', {
+      content: 'hi',
+    })) {
+      frames.push(frame);
+    }
+
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      'https://switchback-api.example.run.app/api/v1/coach/conversations/c1/messages',
+    );
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      'https://switchback-api.example.run.app/api/v1/coach/conversations/c1/messages',
+    );
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    const retryHeaders = new Headers(fetchMock.mock.calls[2]?.[1]?.headers);
+    expect(retryHeaders.get('Authorization')).toBe('Bearer fresh-stream-jwt');
+    expect(frames).toEqual([{ event: 'delta', data: '{"text":"Hi"}' }]);
+  });
 });

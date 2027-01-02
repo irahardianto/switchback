@@ -90,6 +90,7 @@ export interface ApiClient {
 /** Configuration for constructing a `FetchApiClient`. */
 export interface ApiClientConfig {
   readonly baseUrl: string;
+  readonly streamBaseUrl?: string | undefined;
   readonly getAccessToken: () => string | null;
   readonly onUnauthorized?: (() => Promise<string | null>) | undefined;
   readonly defaultTimeoutMs?: number;
@@ -242,6 +243,7 @@ function parseSseBlock(block: string): SseEvent | null {
 /** Default `fetch`-based `ApiClient` enforcing W3C tracing and RFC 7807 error parsing. */
 export class FetchApiClient implements ApiClient {
   private readonly baseUrl: string;
+  private readonly streamBaseUrl: string;
   private readonly getAccessToken: () => string | null;
   private readonly onUnauthorized: (() => Promise<string | null>) | undefined;
   private readonly defaultTimeoutMs: number;
@@ -249,6 +251,7 @@ export class FetchApiClient implements ApiClient {
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/+$/, '');
+    this.streamBaseUrl = (config.streamBaseUrl ?? config.baseUrl).replace(/\/+$/, '');
     this.getAccessToken = config.getAccessToken;
     this.onUnauthorized = config.onUnauthorized;
     this.defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -299,7 +302,14 @@ export class FetchApiClient implements ApiClient {
     body: unknown,
     options?: RequestOptions,
   ): AsyncGenerator<SseEvent> {
-    const response = await this.execute('POST', path, body, options, 'text/event-stream');
+    const response = await this.execute(
+      'POST',
+      path,
+      body,
+      options,
+      'text/event-stream',
+      this.streamBaseUrl,
+    );
     if (!response.ok) {
       throw await toProblemError(
         response,
@@ -320,11 +330,25 @@ export class FetchApiClient implements ApiClient {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    const callerSignal = options?.signal;
+    const onCallerAbort = (): void => {
+      void reader.cancel();
+    };
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        await reader.cancel();
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
     let buffer = '';
 
     try {
       for (;;) {
         const chunk = await reader.read();
+        if (callerSignal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
         if (chunk.done) {
           break;
         }
@@ -345,6 +369,7 @@ export class FetchApiClient implements ApiClient {
         }
       }
     } finally {
+      callerSignal?.removeEventListener('abort', onCallerAbort);
       reader.releaseLock();
     }
   }
@@ -379,6 +404,7 @@ export class FetchApiClient implements ApiClient {
     body: unknown,
     options: RequestOptions | undefined,
     accept: string,
+    baseUrlOverride?: string,
   ): Promise<Response> {
     const correlationId = generateCorrelationId();
     const headers = new Headers(options?.headers);
@@ -400,7 +426,7 @@ export class FetchApiClient implements ApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    const url = buildUrl(this.baseUrl, path, options?.query);
+    const url = buildUrl(baseUrlOverride ?? this.baseUrl, path, options?.query);
     const { signal, cleanup, timedOut } = composeAbortSignal(
       options?.timeoutMs ?? this.defaultTimeoutMs,
       options?.signal,

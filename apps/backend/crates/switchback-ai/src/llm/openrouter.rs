@@ -543,6 +543,7 @@ async fn finish_openrouter_stream(
             duration_ms = started.elapsed().as_millis(),
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
+            finish_reason = %finish_reason,
             "ai stream succeeded"
         );
         if tx.send(Ok(LlmStreamEvent::Usage(usage))).await.is_err() {

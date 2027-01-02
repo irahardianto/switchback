@@ -27,6 +27,19 @@ const emit = defineEmits<{
 const isUser = computed(() => props.message.role === 'user');
 const blocks = computed(() => parseMarkdownSubset(props.message.content));
 const formattedTime = computed(() => formatTimestampShort(props.message.created_at));
+const streamingStatusLabel = computed(() => {
+  if (!props.streaming || props.message.content.length > 0) {
+    return null;
+  }
+  const hasActiveTool = props.message.tool_calls.some((tc) => tc.status === 'started');
+  if (hasActiveTool) {
+    return 'Reading your latest metrics…';
+  }
+  if (props.message.tool_calls.length > 0) {
+    return 'Synthesizing coaching response…';
+  }
+  return 'Analyzing your training context…';
+});
 </script>
 
 <template>
@@ -62,7 +75,15 @@ const formattedTime = computed(() => formatTimestampShort(props.message.created_
         />
       </div>
 
-      <div class="sb-msg__prose prose-measure">
+      <div v-if="streamingStatusLabel" class="sb-msg__status" role="status" aria-live="polite">
+        <span class="spinner sb-msg__status-spinner" aria-hidden="true" />
+        <span>{{ streamingStatusLabel }}</span>
+      </div>
+
+      <div
+        v-if="blocks.length > 0 || (streaming && !streamingStatusLabel)"
+        class="sb-msg__prose prose-measure"
+      >
         <template v-for="(block, bIdx) in blocks" :key="`b-${bIdx}`">
           <h4 v-if="block.kind === 'heading'" class="sb-msg__md-heading">
             <template v-for="(span, sIdx) in block.inlines" :key="`s-${sIdx}`">
@@ -204,6 +225,21 @@ const formattedTime = computed(() => formatTimestampShort(props.message.created_
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1-5);
+}
+
+.sb-msg__status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-body-sm);
+  color: var(--text-secondary);
+}
+
+.sb-msg__status-spinner {
+  width: 14px;
+  height: 14px;
+  color: var(--brand-primary);
+  flex-shrink: 0;
 }
 
 .sb-msg__prose {

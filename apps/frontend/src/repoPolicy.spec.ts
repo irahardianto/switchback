@@ -710,34 +710,32 @@ describe('cross-tool quality threshold alignment and governance policy', () => {
     expect(vitestConfig).toMatch(/branches:\s*76\b/);
   });
 
-  it('wires SHA-pinned Qlty OIDC coverage upload and completion in CI', () => {
+  it('wires SHA-pinned Qlty OIDC server-side coverage merging in CI', () => {
     const ciYml = readRepoFile('.github', 'workflows', 'ci.yml');
 
     const qltyCoverageRefs = ciYml.match(/uses:\s*qltysh\/qlty-action\/coverage@[^\n]+/g) ?? [];
-    expect(qltyCoverageRefs.length).toBeGreaterThanOrEqual(3);
+    expect(qltyCoverageRefs.length).toBe(2);
     for (const ref of qltyCoverageRefs) {
       expect(ref).toMatch(/qltysh\/qlty-action\/coverage@[0-9a-f]{40}\s+#\s*v\d+\.\d+\.\d+/);
     }
 
     const idTokenGrants = ciYml.match(/^\s*id-token:\s*write\b/gm) ?? [];
-    expect(idTokenGrants.length).toBeGreaterThanOrEqual(3);
+    expect(idTokenGrants.length).toBeGreaterThanOrEqual(2);
 
     expect(ciYml).toContain('llvm-tools-preview');
     expect(ciYml).toContain('cargo-llvm-cov');
     expect(ciYml).toContain('--fail-under-lines 88');
     expect(ciYml).toContain('lcov-backend.info');
     expect(ciYml).toContain('strip-prefix: ${{ github.workspace }}');
-    expect(ciYml).toContain('tag: backend');
 
     expect(ciYml).toContain('pnpm --dir apps/frontend test:coverage');
     expect(ciYml).toContain('apps/frontend/coverage/lcov.info');
     expect(ciYml).toContain('add-prefix: apps/frontend');
-    expect(ciYml).toContain('tag: frontend');
 
     expect(ciYml).toContain('oidc: true');
     expect(ciYml).toContain('skip-errors: true');
     expect(ciYml).toContain('total-parts-count: 2');
-    expect(ciYml).toContain('command: complete');
+    expect(ciYml).not.toMatch(/^\s*tag:\s*(backend|frontend)\b/m);
   });
 
   it('documents every RawEnvSchema VITE_* key in both root and frontend .env.example templates', () => {

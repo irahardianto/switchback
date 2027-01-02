@@ -129,7 +129,6 @@ jobs:
           files: lcov-backend.info
           format: lcov
           strip-prefix: ${{ github.workspace }}
-          tag: backend
           total-parts-count: 2
           skip-errors: true
 
@@ -204,7 +203,6 @@ jobs:
           files: apps/frontend/coverage/lcov.info
           format: lcov
           add-prefix: apps/frontend
-          tag: frontend
           total-parts-count: 2
           skip-errors: true
 
@@ -213,26 +211,6 @@ jobs:
 
       - name: Dependency vulnerability audit
         run: pnpm --dir apps/frontend audit --audit-level=high
-
-  coverage-complete:
-    name: Coverage Complete (Qlty)
-    needs: [backend, frontend]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Mark Qlty coverage upload complete
-        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
-        with:
-          command: complete
-          oidc: true
-          total-parts-count: 2
-          skip-errors: true
 
   terraform:
     name: Terraform & IaC Security

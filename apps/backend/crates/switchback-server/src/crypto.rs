@@ -8,7 +8,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::RngCore as _;
+use rand::Rng as _;
 use switchback_domain::validate_doc_id;
 use zeroize::Zeroizing;
 

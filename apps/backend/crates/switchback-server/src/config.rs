@@ -5,7 +5,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use rand::RngCore as _;
+use rand::Rng as _;
 use url::Url;
 use zeroize::Zeroizing;
 

@@ -134,31 +134,41 @@ pub async fn send_empty(
     request_bytes(app, req).await
 }
 
+/// Parameters for [`send_json_with_headers`].
+pub struct JsonRequest<'a> {
+    /// HTTP method.
+    pub method: Method,
+    /// Target URI path (and optional query string).
+    pub uri: &'a str,
+    /// Optional bearer token (`Authorization: Bearer <token>`).
+    pub bearer_token: Option<&'a str>,
+    /// Additional request headers.
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    /// JSON request body.
+    pub body: &'a Value,
+}
+
 /// Sends a JSON request with optional bearer token and optional custom headers.
 pub async fn send_json_with_headers(
     app: &Router,
-    method: Method,
-    uri: &str,
-    bearer_token: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    body: &Value,
+    req: &JsonRequest<'_>,
 ) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut builder = Request::builder()
-        .method(method)
-        .uri(uri)
+        .method(req.method.clone())
+        .uri(req.uri)
         .header(CONTENT_TYPE, "application/json");
-    if let Some(tok) = bearer_token {
+    if let Some(tok) = req.bearer_token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
     }
-    for &(name, val) in extra_headers {
+    for &(name, val) in req.extra_headers {
         let header_name = HeaderName::from_bytes(name.as_bytes()).expect("valid header name");
         builder = builder.header(header_name, val);
     }
-    let payload = serde_json::to_vec(body).expect("serialize request json");
-    let req = builder
+    let payload = serde_json::to_vec(req.body).expect("serialize request json");
+    let http_req = builder
         .body(Body::from(payload))
         .expect("build json request");
-    request_bytes(app, req).await
+    request_bytes(app, http_req).await
 }
 
 /// Sends a JSON request using the default local dev token and decodes JSON output.
@@ -168,8 +178,17 @@ pub async fn send_dev_json(
     uri: &str,
     body: &Value,
 ) -> (StatusCode, HeaderMap, Value) {
-    let (status, headers, bytes) =
-        send_json_with_headers(app, method, uri, Some(DEV_LOCAL_TOKEN), &[], body).await;
+    let (status, headers, bytes) = send_json_with_headers(
+        app,
+        &JsonRequest {
+            method,
+            uri,
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body,
+        },
+    )
+    .await;
     let json = decode_json(&bytes);
     (status, headers, json)
 }
@@ -421,7 +440,7 @@ fn deflate_zeroes(repeat_258: usize) -> (Vec<u8>, usize) {
 pub fn build_stored_zip(entry_name: &str, content: &[u8]) -> Vec<u8> {
     let crc = crc32_ieee(content);
     let size = u32::try_from(content.len()).expect("zip content size fits u32");
-    assemble_single_entry_zip(entry_name.as_bytes(), 0, crc, size, content, size)
+    assemble_single_entry_zip(entry_name.as_bytes(), 0, crc, size, content)
 }
 
 /// Builds a high-compression deflated ZIP bomb (`1 + repeat_258 * 258` zeroes).
@@ -431,14 +450,7 @@ pub fn build_deflated_zip_bomb(entry_name: &str, repeat_258: usize) -> Vec<u8> {
     let raw = vec![0_u8; raw_len];
     let crc = crc32_ieee(&raw);
     let uncomp_size = u32::try_from(raw_len).expect("uncompressed size fits u32");
-    assemble_single_entry_zip(
-        entry_name.as_bytes(),
-        8,
-        crc,
-        uncomp_size,
-        &compressed,
-        u32::try_from(compressed.len()).expect("compressed size fits u32"),
-    )
+    assemble_single_entry_zip(entry_name.as_bytes(), 8, crc, uncomp_size, &compressed)
 }
 
 fn assemble_single_entry_zip(
@@ -447,8 +459,8 @@ fn assemble_single_entry_zip(
     crc: u32,
     uncompressed_size: u32,
     payload: &[u8],
-    compressed_size: u32,
 ) -> Vec<u8> {
+    let compressed_size = u32::try_from(payload.len()).expect("zip payload size fits u32");
     let name_len = u16::try_from(name.len()).expect("entry name fits u16");
     let mut out = Vec::new();
     // Local file header

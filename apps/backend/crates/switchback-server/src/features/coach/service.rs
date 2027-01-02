@@ -35,6 +35,37 @@ const DETAIL_MESSAGE_LIMIT: usize = 200;
 const COACH_CHAT_MAX_OUTPUT_TOKENS: u32 = 4_096;
 const COACH_PLANNING_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
+/// Input parameters for [`CoachService::create_escalated_conversation`].
+pub struct EscalatedConversationInput<'a> {
+    /// Proposal being escalated to a coach conversation.
+    pub proposal_id: &'a ProposalId,
+    /// Conversation title.
+    pub title: String,
+    /// Situational brief seeded as a system message.
+    pub situational_brief: &'a str,
+    /// Optional opening user message.
+    pub initial_message: Option<String>,
+}
+
+/// Target identifiers for inline proposal actions inside a coach conversation.
+#[derive(Debug, Clone, Copy)]
+pub struct CoachProposalTarget<'a> {
+    /// Verified conversation ID.
+    pub conversation_id: &'a ConversationId,
+    /// Target proposal ID.
+    pub proposal_id: &'a ProposalId,
+    /// Correlation ID for audit logging and message records.
+    pub correlation_id: &'a str,
+}
+
+struct RouteIntentInput<'a> {
+    conv: &'a ConversationRecord,
+    history: &'a [MessageRecord],
+    user_content: &'a str,
+    ai: &'a ResolvedCoachAi,
+    correlation_id: &'a str,
+}
+
 /// Constructor-injected service implementing all `coach` endpoints and cross-slice hooks.
 pub struct CoachService {
     repo: Arc<dyn CoachRepo>,
@@ -224,11 +255,14 @@ impl CoachService {
     pub async fn create_escalated_conversation(
         &self,
         uid: &UserId,
-        proposal_id: &ProposalId,
-        title: String,
-        situational_brief: &str,
-        initial_message: Option<String>,
+        input: EscalatedConversationInput<'_>,
     ) -> Result<ConversationId, CoachError> {
+        let EscalatedConversationInput {
+            proposal_id,
+            title,
+            situational_brief,
+            initial_message,
+        } = input;
         let clean_title = logic::validate_title(&title)?;
         let clean_initial_message = match initial_message.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(logic::validate_message_content(raw)?),
@@ -327,11 +361,14 @@ impl CoachService {
     pub async fn accept_proposal_in_conversation(
         &self,
         uid: &UserId,
-        conversation_id: &ConversationId,
-        proposal_id: &ProposalId,
+        target: &CoachProposalTarget<'_>,
         req: AcceptProposalNoteRequest,
-        correlation_id: &str,
     ) -> Result<CoachAcceptProposalResponse, CoachError> {
+        let CoachProposalTarget {
+            conversation_id,
+            proposal_id,
+            correlation_id,
+        } = *target;
         let note = logic::validate_optional_note(req.note.as_deref(), "note")?;
         let _conv = self
             .repo
@@ -352,27 +389,7 @@ impl CoachService {
                 outcome.proposal.title
             ),
         };
-        let now = self.clock.now_utc();
-        self.repo
-            .append_message(
-                uid,
-                conversation_id,
-                AppendMessageInput {
-                    id: MessageId::generate(),
-                    role: MessageRole::System,
-                    content: summary,
-                    intent: None,
-                    provider: None,
-                    model: None,
-                    decision_layer: None,
-                    tool_calls_summary: Vec::new(),
-                    embedded_cards: Vec::new(),
-                    usage: None,
-                    correlation_id: correlation_id.to_owned(),
-                    created_at: now,
-                    last_message_preview: None,
-                },
-            )
+        self.append_system_message(uid, conversation_id, summary, correlation_id)
             .await?;
         Ok(CoachAcceptProposalResponse {
             conversation_id: conversation_id.as_str().to_owned(),
@@ -382,6 +399,37 @@ impl CoachService {
         })
     }
 
+    async fn append_system_message(
+        &self,
+        uid: &UserId,
+        conversation_id: &ConversationId,
+        content: String,
+        correlation_id: &str,
+    ) -> Result<(), CoachError> {
+        self.repo
+            .append_message(
+                uid,
+                conversation_id,
+                AppendMessageInput {
+                    id: MessageId::generate(),
+                    role: MessageRole::System,
+                    content,
+                    intent: None,
+                    provider: None,
+                    model: None,
+                    decision_layer: None,
+                    tool_calls_summary: Vec::new(),
+                    embedded_cards: Vec::new(),
+                    usage: None,
+                    correlation_id: correlation_id.to_owned(),
+                    created_at: self.clock.now_utc(),
+                    last_message_preview: None,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Dismisses a proposal inside a verified conversation and records a system decision message.
     ///
     /// # Errors
@@ -389,11 +437,14 @@ impl CoachService {
     pub async fn dismiss_proposal_in_conversation(
         &self,
         uid: &UserId,
-        conversation_id: &ConversationId,
-        proposal_id: &ProposalId,
+        target: &CoachProposalTarget<'_>,
         req: DismissProposalReasonRequest,
-        correlation_id: &str,
     ) -> Result<CoachDismissProposalResponse, CoachError> {
+        let CoachProposalTarget {
+            conversation_id,
+            proposal_id,
+            correlation_id,
+        } = *target;
         let reason = logic::validate_optional_note(req.reason.as_deref(), "reason")?;
         let _conv = self
             .repo
@@ -411,27 +462,7 @@ impl CoachService {
             ),
             None => format!("Proposal '{}' ({proposal_id}) dismissed.", proposal.title),
         };
-        let now = self.clock.now_utc();
-        self.repo
-            .append_message(
-                uid,
-                conversation_id,
-                AppendMessageInput {
-                    id: MessageId::generate(),
-                    role: MessageRole::System,
-                    content: summary,
-                    intent: None,
-                    provider: None,
-                    model: None,
-                    decision_layer: None,
-                    tool_calls_summary: Vec::new(),
-                    embedded_cards: Vec::new(),
-                    usage: None,
-                    correlation_id: correlation_id.to_owned(),
-                    created_at: now,
-                    last_message_preview: None,
-                },
-            )
+        self.append_system_message(uid, conversation_id, summary, correlation_id)
             .await?;
         Ok(CoachDismissProposalResponse {
             conversation_id: conversation_id.as_str().to_owned(),
@@ -469,7 +500,13 @@ impl CoachService {
         let ai = self.ai_resolver.resolve(uid, &user_ctx).await?;
 
         let (wire_intent, effective_layer, jev_intent_usage, jev_intent_calls) = self
-            .route_intent(&conv, &history, &user_content, &ai, &correlation_id)
+            .route_intent(&RouteIntentInput {
+                conv: &conv,
+                history: &history,
+                user_content: &user_content,
+                ai: &ai,
+                correlation_id: &correlation_id,
+            })
             .await;
 
         let now = self.clock.now_utc();
@@ -542,12 +579,15 @@ impl CoachService {
 
     async fn route_intent(
         &self,
-        conv: &ConversationRecord,
-        history: &[MessageRecord],
-        user_content: &str,
-        ai: &ResolvedCoachAi,
-        correlation_id: &str,
+        input: &RouteIntentInput<'_>,
     ) -> (CoachIntentWire, DecisionLayer, TokenUsage, i64) {
+        let RouteIntentInput {
+            conv,
+            history,
+            user_content,
+            ai,
+            correlation_id,
+        } = *input;
         let recent_topic = history
             .iter()
             .rev()
@@ -675,29 +715,28 @@ async fn run_coach_stream(ctx: StreamTurnContext, tx: mpsc::Sender<CoachStreamEv
         finish_reason: "stop".to_owned(),
         seen_tool_calls: BTreeSet::new(),
     };
-    if !run_tool_loop(
-        &ctx,
-        &tx,
+    let mut loop_params = ToolLoopParams {
+        ctx: &ctx,
+        tx: &tx,
         start,
-        active_llm.as_ref(),
-        active_llm_model.as_deref(),
-        &provider_name,
-        &mut acc,
-    )
-    .await
-    {
+        active_llm: active_llm.as_ref(),
+        active_llm_model: active_llm_model.as_deref(),
+        provider_name: &provider_name,
+        acc: &mut acc,
+    };
+    if !run_tool_loop(&mut loop_params).await {
         return;
     }
 
-    finalize_stream_turn(
-        &ctx,
-        &tx,
+    finalize_stream_turn(FinalizeTurnParams {
+        ctx: &ctx,
+        tx: &tx,
         start,
-        &provider_name,
-        &model_name,
-        &layer_str,
+        provider_name: &provider_name,
+        model_name: &model_name,
+        layer_str: &layer_str,
         acc,
-    )
+    })
     .await;
 }
 
@@ -709,65 +748,93 @@ fn max_output_tokens_for_intent(intent: CoachIntentWire) -> u32 {
     }
 }
 
-async fn run_tool_loop(
-    ctx: &StreamTurnContext,
-    tx: &mpsc::Sender<CoachStreamEvent>,
+struct ToolLoopParams<'a> {
+    ctx: &'a StreamTurnContext,
+    tx: &'a mpsc::Sender<CoachStreamEvent>,
     start: Instant,
-    active_llm: &dyn switchback_ai::LlmProvider,
-    active_llm_model: Option<&str>,
-    provider_name: &str,
-    acc: &mut StreamAccumulator,
-) -> bool {
-    let mut llm_messages = logic::build_llm_history(&ctx.history, &ctx.user_content);
+    active_llm: &'a dyn switchback_ai::LlmProvider,
+    active_llm_model: Option<&'a str>,
+    provider_name: &'a str,
+    acc: &'a mut StreamAccumulator,
+}
+
+enum RoundOutcome {
+    Continue,
+    Break,
+    Abort,
+}
+
+async fn run_tool_loop(params: &mut ToolLoopParams<'_>) -> bool {
+    let mut llm_messages = logic::build_llm_history(&params.ctx.history, &params.ctx.user_content);
     let tools_defs = coach_tool_definitions();
-    let max_output_tokens = max_output_tokens_for_intent(ctx.wire_intent);
+    let max_output_tokens = max_output_tokens_for_intent(params.ctx.wire_intent);
 
     for _round in 0..MAX_TOOL_ROUNDS {
-        let req = LlmRequest {
-            model: active_llm_model.map(str::to_owned),
-            system_prompt: Some(ctx.system_prompt.clone()),
-            messages: llm_messages.clone(),
-            tools: tools_defs.clone(),
-            temperature: Some(0.3),
-            max_output_tokens: Some(max_output_tokens),
-        };
-        let mut rx = match active_llm.stream_chat(req).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                emit_stream_failure(ctx, tx, start, CoachError::Ai(err)).await;
-                return false;
-            }
-        };
-        let pending_calls = match drain_llm_round(ctx, tx, &mut rx, acc).await {
-            Ok(Some(calls)) => calls,
-            Ok(None) => return false, // Client disconnected.
-            Err(err) => {
-                emit_stream_failure(ctx, tx, start, err).await;
-                return false;
-            }
-        };
-        if pending_calls.is_empty() {
-            break;
-        }
-        let fresh_calls = filter_unseen_calls(&pending_calls, &mut acc.seen_tool_calls);
-        if fresh_calls.is_empty() {
-            break;
-        }
-        llm_messages.push(LlmMessage::assistant_tool_calls(
-            String::new(),
-            fresh_calls.clone(),
-        ));
-        if !execute_tool_round(ctx, tx, &fresh_calls, &mut llm_messages, acc).await {
-            return false;
-        }
-        if provider_name == "mock"
-            && !acc.accumulated_text.is_empty()
-            && acc.finish_reason == "stop"
-        {
-            break;
+        match run_tool_round_step(params, &mut llm_messages, &tools_defs, max_output_tokens).await {
+            RoundOutcome::Continue => {}
+            RoundOutcome::Break => break,
+            RoundOutcome::Abort => return false,
         }
     }
     true
+}
+
+async fn run_tool_round_step(
+    params: &mut ToolLoopParams<'_>,
+    llm_messages: &mut Vec<LlmMessage>,
+    tools_defs: &[switchback_ai::ToolDefinition],
+    max_output_tokens: u32,
+) -> RoundOutcome {
+    let req = LlmRequest {
+        model: params.active_llm_model.map(str::to_owned),
+        system_prompt: Some(params.ctx.system_prompt.clone()),
+        messages: llm_messages.clone(),
+        tools: tools_defs.to_vec(),
+        temperature: Some(0.3),
+        max_output_tokens: Some(max_output_tokens),
+    };
+    let mut rx = match params.active_llm.stream_chat(req).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            emit_stream_failure(params.ctx, params.tx, params.start, CoachError::Ai(err)).await;
+            return RoundOutcome::Abort;
+        }
+    };
+    let pending_calls = match drain_llm_round(params.ctx, params.tx, &mut rx, params.acc).await {
+        Ok(Some(calls)) => calls,
+        Ok(None) => return RoundOutcome::Abort, // Client disconnected.
+        Err(err) => {
+            emit_stream_failure(params.ctx, params.tx, params.start, err).await;
+            return RoundOutcome::Abort;
+        }
+    };
+    let fresh_calls = filter_unseen_calls(&pending_calls, &mut params.acc.seen_tool_calls);
+    if fresh_calls.is_empty() {
+        return RoundOutcome::Break;
+    }
+    llm_messages.push(LlmMessage::assistant_tool_calls(
+        String::new(),
+        fresh_calls.clone(),
+    ));
+    if !execute_tool_round(
+        params.ctx,
+        params.tx,
+        &fresh_calls,
+        llm_messages,
+        params.acc,
+    )
+    .await
+    {
+        return RoundOutcome::Abort;
+    }
+    let mock_finished = params.provider_name == "mock"
+        && !params.acc.accumulated_text.is_empty()
+        && params.acc.finish_reason == "stop";
+    if mock_finished {
+        RoundOutcome::Break
+    } else {
+        RoundOutcome::Continue
+    }
 }
 
 async fn drain_llm_round(
@@ -1050,99 +1117,145 @@ async fn handle_proposal_tool(
     ))
 }
 
-async fn finalize_stream_turn(
-    ctx: &StreamTurnContext,
-    tx: &mpsc::Sender<CoachStreamEvent>,
+struct FinalizeTurnParams<'a> {
+    ctx: &'a StreamTurnContext,
+    tx: &'a mpsc::Sender<CoachStreamEvent>,
     start: Instant,
-    provider_name: &str,
-    model_name: &str,
-    layer_str: &str,
+    provider_name: &'a str,
+    model_name: &'a str,
+    layer_str: &'a str,
     acc: StreamAccumulator,
-) {
-    let StreamAccumulator {
-        accumulated_text,
-        tool_summaries,
-        embedded_cards,
-        llm_usage,
-        jev_usage,
-        llm_requests,
-        jev_calls,
-        safety_verified,
-        finish_reason,
-        seen_tool_calls: _,
-    } = acc;
+}
 
-    let total_input = llm_usage
+struct AssistantMsgMeta<'a> {
+    ctx: &'a StreamTurnContext,
+    provider_name: &'a str,
+    model_name: &'a str,
+    layer_str: &'a str,
+    now: chrono::DateTime<chrono::Utc>,
+}
+
+struct BuiltAssistantMsg {
+    input: AppendMessageInput,
+    stored_usage: StoredMessageUsage,
+    finish_reason: String,
+    safety_verified: bool,
+    llm_requests: i64,
+    llm_usage: switchback_ai::TokenUsage,
+    jev_calls: i64,
+    jev_usage: switchback_ai::TokenUsage,
+}
+
+fn build_assistant_message_input(
+    meta: &AssistantMsgMeta<'_>,
+    acc: StreamAccumulator,
+) -> BuiltAssistantMsg {
+    let total_input = acc
+        .llm_usage
         .input_tokens
-        .saturating_add(jev_usage.input_tokens);
-    let total_output = llm_usage
+        .saturating_add(acc.jev_usage.input_tokens);
+    let total_output = acc
+        .llm_usage
         .output_tokens
-        .saturating_add(jev_usage.output_tokens);
-    let total_cost_micro_usd = llm_usage
+        .saturating_add(acc.jev_usage.output_tokens);
+    let total_cost_micro_usd = acc
+        .llm_usage
         .estimated_cost_micro_usd
-        .saturating_add(jev_usage.estimated_cost_micro_usd);
+        .saturating_add(acc.jev_usage.estimated_cost_micro_usd);
     let stored_usage = StoredMessageUsage {
         input_tokens: i64::try_from(total_input).unwrap_or(i64::MAX),
         output_tokens: i64::try_from(total_output).unwrap_or(i64::MAX),
-        jev_calls,
+        jev_calls: acc.jev_calls,
         estimated_cost_micro_usd: total_cost_micro_usd,
     };
+    let input = AppendMessageInput {
+        id: meta.ctx.assistant_msg_id.clone(),
+        role: MessageRole::Assistant,
+        content: acc.accumulated_text,
+        intent: Some(meta.ctx.wire_intent.as_str().to_owned()),
+        provider: Some(meta.provider_name.to_owned()),
+        model: Some(meta.model_name.to_owned()),
+        decision_layer: Some(meta.layer_str.to_owned()),
+        tool_calls_summary: acc.tool_summaries,
+        embedded_cards: acc.embedded_cards,
+        usage: Some(stored_usage),
+        correlation_id: meta.ctx.correlation_id.clone(),
+        created_at: meta.now,
+        last_message_preview: None,
+    };
+    BuiltAssistantMsg {
+        input,
+        stored_usage,
+        finish_reason: acc.finish_reason,
+        safety_verified: acc.safety_verified,
+        llm_requests: acc.llm_requests,
+        llm_usage: acc.llm_usage,
+        jev_calls: acc.jev_calls,
+        jev_usage: acc.jev_usage,
+    }
+}
 
+async fn finalize_stream_turn(params: FinalizeTurnParams<'_>) {
+    let FinalizeTurnParams {
+        ctx,
+        tx,
+        start,
+        provider_name,
+        model_name,
+        layer_str,
+        acc,
+    } = params;
     let now = ctx.clock.now_utc();
-    let append_res = ctx
+    let meta = AssistantMsgMeta {
+        ctx,
+        provider_name,
+        model_name,
+        layer_str,
+        now,
+    };
+    let built = build_assistant_message_input(&meta, acc);
+    if let Err(err) = ctx
         .repo
-        .append_message(
-            &ctx.uid,
-            &ctx.conversation_id,
-            AppendMessageInput {
-                id: ctx.assistant_msg_id.clone(),
-                role: MessageRole::Assistant,
-                content: accumulated_text,
-                intent: Some(ctx.wire_intent.as_str().to_owned()),
-                provider: Some(provider_name.to_owned()),
-                model: Some(model_name.to_owned()),
-                decision_layer: Some(layer_str.to_owned()),
-                tool_calls_summary: tool_summaries,
-                embedded_cards,
-                usage: Some(stored_usage),
-                correlation_id: ctx.correlation_id.clone(),
-                created_at: now,
-                last_message_preview: None,
-            },
-        )
-        .await;
-    if let Err(err) = append_res {
+        .append_message(&ctx.uid, &ctx.conversation_id, built.input)
+        .await
+    {
         emit_stream_failure(ctx, tx, start, err).await;
         return;
     }
 
     let month = logic::current_month_key(now);
-    record_turn_usage_counters(
+    record_turn_usage_counters(&TurnUsageParams {
         ctx,
-        &month,
+        month: &month,
         provider_name,
-        llm_requests,
-        &llm_usage,
-        jev_calls,
-        &jev_usage,
-    )
+        llm_requests: built.llm_requests,
+        llm_usage: &built.llm_usage,
+        jev_calls: built.jev_calls,
+        jev_usage: &built.jev_usage,
+    })
     .await;
 
-    let done = CoachStreamEvent::Done(SseDoneEvent {
-        conversation_id: ctx.conversation_id.as_str().to_owned(),
-        assistant_message_id: ctx.assistant_msg_id.as_str().to_owned(),
-        finish_reason: finish_reason.clone(),
-        safety_verified,
-        usage: MessageUsageDto {
-            provider: provider_name.to_owned(),
-            model: model_name.to_owned(),
-            decision_layer: layer_str.to_owned(),
-            intent: ctx.wire_intent.as_str().to_owned(),
+    let total_input = built
+        .llm_usage
+        .input_tokens
+        .saturating_add(built.jev_usage.input_tokens);
+    let total_output = built
+        .llm_usage
+        .output_tokens
+        .saturating_add(built.jev_usage.output_tokens);
+    let done = build_sse_done_event(
+        ctx,
+        &SseDoneMeta {
+            provider_name,
+            model_name,
+            layer_str,
+            finish_reason: &built.finish_reason,
+            safety_verified: built.safety_verified,
             input_tokens: total_input,
             output_tokens: total_output,
-            estimated_cost_usd: switchback_ai::micro_usd_to_usd(total_cost_micro_usd),
+            total_cost_micro_usd: built.stored_usage.estimated_cost_micro_usd,
         },
-    });
+    );
     let _ = tx.send(done).await;
 
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1152,67 +1265,117 @@ async fn finalize_stream_turn(
         userId = %ctx.uid,
         conversationId = %ctx.conversation_id,
         durationMs = duration_ms,
-        finishReason = %finish_reason,
-        safetyVerified = safety_verified,
+        finishReason = %built.finish_reason,
+        safetyVerified = built.safety_verified,
         "operation succeeded"
     );
 }
 
-async fn record_turn_usage_counters(
-    ctx: &StreamTurnContext,
-    month: &str,
-    provider_name: &str,
+struct SseDoneMeta<'a> {
+    provider_name: &'a str,
+    model_name: &'a str,
+    layer_str: &'a str,
+    finish_reason: &'a str,
+    safety_verified: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    total_cost_micro_usd: i64,
+}
+
+fn build_sse_done_event(ctx: &StreamTurnContext, meta: &SseDoneMeta<'_>) -> CoachStreamEvent {
+    CoachStreamEvent::Done(SseDoneEvent {
+        conversation_id: ctx.conversation_id.as_str().to_owned(),
+        assistant_message_id: ctx.assistant_msg_id.as_str().to_owned(),
+        finish_reason: meta.finish_reason.to_owned(),
+        safety_verified: meta.safety_verified,
+        usage: MessageUsageDto {
+            provider: meta.provider_name.to_owned(),
+            model: meta.model_name.to_owned(),
+            decision_layer: meta.layer_str.to_owned(),
+            intent: ctx.wire_intent.as_str().to_owned(),
+            input_tokens: meta.input_tokens,
+            output_tokens: meta.output_tokens,
+            estimated_cost_usd: switchback_ai::micro_usd_to_usd(meta.total_cost_micro_usd),
+        },
+    })
+}
+
+struct TurnUsageParams<'a> {
+    ctx: &'a StreamTurnContext,
+    month: &'a str,
+    provider_name: &'a str,
     llm_requests: i64,
-    llm_usage: &TokenUsage,
+    llm_usage: &'a TokenUsage,
     jev_calls: i64,
-    jev_usage: &TokenUsage,
-) {
-    if llm_requests > 0 || llm_usage.input_tokens > 0 || llm_usage.output_tokens > 0 {
-        crate::telemetry::record_llm_tokens(
-            provider_name,
-            &llm_usage.model,
-            llm_usage.input_tokens,
-            llm_usage.output_tokens,
-        );
-        let delta = UsageDelta::for_llm(
-            provider_name,
-            llm_requests.max(1),
-            i64::try_from(llm_usage.input_tokens).unwrap_or(i64::MAX),
-            i64::try_from(llm_usage.output_tokens).unwrap_or(i64::MAX),
-            llm_usage.estimated_cost_micro_usd,
-        );
-        if let Err(err) = ctx.repo.record_usage_delta(&ctx.uid, month, &delta).await {
-            tracing::error!(
-                correlationId = %ctx.correlation_id,
-                error = %err,
-                "failed to persist LLM monthly usage delta"
-            );
-        }
+    jev_usage: &'a TokenUsage,
+}
+
+async fn record_turn_usage_counters(params: &TurnUsageParams<'_>) {
+    if params.llm_requests > 0
+        || params.llm_usage.input_tokens > 0
+        || params.llm_usage.output_tokens > 0
+    {
+        record_llm_usage_counter(params).await;
     }
-    if jev_calls > 0 {
-        crate::telemetry::record_llm_tokens(
-            &jev_usage.provider,
-            &jev_usage.model,
-            jev_usage.input_tokens,
-            jev_usage.output_tokens,
+    if params.jev_calls > 0 {
+        record_jev_usage_counter(params).await;
+    }
+}
+
+async fn record_llm_usage_counter(params: &TurnUsageParams<'_>) {
+    let llm_usage = params.llm_usage;
+    crate::telemetry::record_llm_tokens(
+        params.provider_name,
+        &llm_usage.model,
+        llm_usage.input_tokens,
+        llm_usage.output_tokens,
+    );
+    let delta = UsageDelta::for_llm(
+        params.provider_name,
+        params.llm_requests.max(1),
+        i64::try_from(llm_usage.input_tokens).unwrap_or(i64::MAX),
+        i64::try_from(llm_usage.output_tokens).unwrap_or(i64::MAX),
+        llm_usage.estimated_cost_micro_usd,
+    );
+    if let Err(err) = params
+        .ctx
+        .repo
+        .record_usage_delta(&params.ctx.uid, params.month, &delta)
+        .await
+    {
+        tracing::error!(
+            correlationId = %params.ctx.correlation_id,
+            error = %err,
+            "failed to persist LLM monthly usage delta"
         );
-        let jev_delta = UsageDelta::for_jev(
-            jev_calls,
-            i64::try_from(jev_usage.input_tokens).unwrap_or(i64::MAX),
-            i64::try_from(jev_usage.output_tokens).unwrap_or(i64::MAX),
-            jev_usage.estimated_cost_micro_usd,
+    }
+}
+
+async fn record_jev_usage_counter(params: &TurnUsageParams<'_>) {
+    let jev_usage = params.jev_usage;
+    crate::telemetry::record_llm_tokens(
+        &jev_usage.provider,
+        &jev_usage.model,
+        jev_usage.input_tokens,
+        jev_usage.output_tokens,
+    );
+    let jev_delta = UsageDelta::for_jev(
+        params.jev_calls,
+        i64::try_from(jev_usage.input_tokens).unwrap_or(i64::MAX),
+        i64::try_from(jev_usage.output_tokens).unwrap_or(i64::MAX),
+        jev_usage.estimated_cost_micro_usd,
+    );
+    if let Err(err) = params
+        .ctx
+        .repo
+        .record_usage_delta(&params.ctx.uid, params.month, &jev_delta)
+        .await
+    {
+        tracing::error!(
+            correlationId = %params.ctx.correlation_id,
+            error = %err,
+            "failed to persist Jev monthly usage delta"
         );
-        if let Err(err) = ctx
-            .repo
-            .record_usage_delta(&ctx.uid, month, &jev_delta)
-            .await
-        {
-            tracing::error!(
-                correlationId = %ctx.correlation_id,
-                error = %err,
-                "failed to persist Jev monthly usage delta"
-            );
-        }
     }
 }
 
@@ -1400,10 +1563,12 @@ mod tests {
         let conv_id = svc
             .create_escalated_conversation(
                 &uid,
-                &prop_id,
-                "Review proposal".into(),
-                "HRV down 19%",
-                Some("Can we keep Friday?".into()),
+                EscalatedConversationInput {
+                    proposal_id: &prop_id,
+                    title: "Review proposal".into(),
+                    situational_brief: "HRV down 19%",
+                    initial_message: Some("Can we keep Friday?".into()),
+                },
             )
             .await
             .unwrap();
@@ -1411,12 +1576,14 @@ mod tests {
         let accepted = svc
             .accept_proposal_in_conversation(
                 &uid,
-                &conv_id,
-                &prop_id,
+                &CoachProposalTarget {
+                    conversation_id: &conv_id,
+                    proposal_id: &prop_id,
+                    correlation_id: "corr-acc",
+                },
                 AcceptProposalNoteRequest {
                     note: Some("Looks good".into()),
                 },
-                "corr-acc",
             )
             .await
             .unwrap();
@@ -1425,10 +1592,12 @@ mod tests {
         let dup = svc
             .dismiss_proposal_in_conversation(
                 &uid,
-                &conv_id,
-                &prop_id,
+                &CoachProposalTarget {
+                    conversation_id: &conv_id,
+                    proposal_id: &prop_id,
+                    correlation_id: "corr-dis",
+                },
                 DismissProposalReasonRequest::default(),
-                "corr-dis",
             )
             .await;
         assert!(matches!(dup, Err(CoachError::Conflict(_))));
@@ -1493,10 +1662,12 @@ mod tests {
         let bad_esc = svc
             .create_escalated_conversation(
                 &owner,
-                &ProposalId::new("prop-1").unwrap(),
-                "Esc".into(),
-                "Brief",
-                Some("y".repeat(4_001)),
+                EscalatedConversationInput {
+                    proposal_id: &ProposalId::new("prop-1").unwrap(),
+                    title: "Esc".into(),
+                    situational_brief: "Brief",
+                    initial_message: Some("y".repeat(4_001)),
+                },
             )
             .await;
         assert!(matches!(bad_esc, Err(CoachError::Validation { .. })));

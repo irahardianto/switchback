@@ -29,18 +29,45 @@ const props = withDefaults(defineProps<Props>(), {
 const sportMeta = computed(() => getSportMeta(props.activity.sport));
 const subSportLabel = computed(() => formatSubSport(props.activity.sub_sport));
 
-const primaryPaceOrPower = computed(() => {
-  const act = props.activity;
+interface PrimaryMetricDisplay {
+  readonly label: string;
+  readonly value: string;
+  readonly note: string | undefined;
+  readonly hasNp: boolean;
+}
+
+function buildPowerMetric(act: ActivityDetailResponse): PrimaryMetricDisplay {
+  const hasNp = act.normalized_power_watts !== null;
+  return {
+    label: 'Avg Power',
+    value: formatWatts(act.avg_power_watts),
+    note: hasNp ? `NP ${formatWatts(act.normalized_power_watts)}` : undefined,
+    hasNp,
+  };
+}
+
+function buildPaceMetric(act: ActivityDetailResponse, units: UnitSystem): PrimaryMetricDisplay {
+  const hasNp = act.normalized_power_watts !== null;
+  let note: string | undefined;
+  if (hasNp) {
+    note = `NP ${formatWatts(act.normalized_power_watts)}`;
+  } else if (act.avg_power_watts !== null) {
+    note = `Power ${formatWatts(act.avg_power_watts)}`;
+  }
+  return {
+    label: 'Avg Pace',
+    value: formatPace(act.avg_pace_sec_per_km, units),
+    note,
+    hasNp,
+  };
+}
+
+function resolvePrimaryMetric(
+  act: ActivityDetailResponse,
+  units: UnitSystem,
+): PrimaryMetricDisplay {
   if (act.sport === 'cycling' && act.avg_power_watts !== null) {
-    return {
-      label: 'Avg Power',
-      value: formatWatts(act.avg_power_watts),
-      note:
-        act.normalized_power_watts !== null
-          ? `NP ${formatWatts(act.normalized_power_watts)}`
-          : undefined,
-      hasNp: act.normalized_power_watts !== null,
-    };
+    return buildPowerMetric(act);
   }
   if (act.sport === 'swimming' && act.avg_pace_sec_per_km !== null) {
     return {
@@ -51,28 +78,10 @@ const primaryPaceOrPower = computed(() => {
     };
   }
   if (act.avg_pace_sec_per_km !== null) {
-    const hasNp = act.normalized_power_watts !== null;
-    return {
-      label: 'Avg Pace',
-      value: formatPace(act.avg_pace_sec_per_km, props.units),
-      note: hasNp
-        ? `NP ${formatWatts(act.normalized_power_watts)}`
-        : act.avg_power_watts !== null
-          ? `Power ${formatWatts(act.avg_power_watts)}`
-          : undefined,
-      hasNp,
-    };
+    return buildPaceMetric(act, units);
   }
   if (act.avg_power_watts !== null) {
-    return {
-      label: 'Avg Power',
-      value: formatWatts(act.avg_power_watts),
-      note:
-        act.normalized_power_watts !== null
-          ? `NP ${formatWatts(act.normalized_power_watts)}`
-          : undefined,
-      hasNp: act.normalized_power_watts !== null,
-    };
+    return buildPowerMetric(act);
   }
   return {
     label: 'Calories',
@@ -80,7 +89,11 @@ const primaryPaceOrPower = computed(() => {
     note: act.calories !== null ? 'kcal' : undefined,
     hasNp: false,
   };
-});
+}
+
+const primaryPaceOrPower = computed<PrimaryMetricDisplay>(() =>
+  resolvePrimaryMetric(props.activity, props.units),
+);
 
 const elevationNote = computed(() => {
   const gain = props.activity.elevation_gain_m;

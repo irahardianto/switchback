@@ -207,4 +207,53 @@ describe('createBackendPlansApi', () => {
     expect(benchmarks.running?.vdot).toBe(48.6);
     expect(get).toHaveBeenCalledWith('/api/v1/telemetry/benchmarks');
   });
+
+  it('covers getPlan, createPlan, updatePlan, deletePlan, getPlanBenchmarks, and updateSession', async () => {
+    const { createMockPlansApi } = await import('./mock');
+    const mockPlans = createMockPlansApi();
+    const benchmarks = await mockPlans.getPlanBenchmarks('plan-hm-2027');
+
+    const { client, get, post, patch, del } = createStubClient();
+    get.mockResolvedValueOnce(VALID_PLAN_DETAIL).mockResolvedValueOnce(benchmarks);
+    post.mockResolvedValueOnce(VALID_PLAN_DETAIL);
+    patch.mockResolvedValueOnce(VALID_PLAN_DETAIL).mockResolvedValueOnce({
+      session_id: 'sess-1',
+      plan_id: 'plan-hm-2027',
+      date: '2026-12-31',
+      sport: 'running',
+      title: 'Easy Shakeout',
+      intensity: 'easy',
+      planned_duration_min: 35,
+      planned_load: 28,
+      status: 'modified',
+      description: null,
+      matched_activity_id: null,
+    });
+
+    const api = createBackendPlansApi(client);
+    await expect(api.getPlan('plan-hm-2027')).resolves.toMatchObject({ plan_id: 'plan-hm-2027' });
+    await expect(
+      api.createPlan({
+        title: 'Ongoing Base',
+        kind: 'ongoing',
+        priority: 'supporting',
+        sports: ['cycling'],
+        start_date: '2026-12-01',
+        target_date: null,
+        weekly_target_hours: 4,
+        weekly_target_load: 180,
+      }),
+    ).resolves.toMatchObject({ plan_id: 'plan-hm-2027' });
+    await expect(api.updatePlan('plan-hm-2027', { title: 'Updated HM' })).resolves.toMatchObject({
+      plan_id: 'plan-hm-2027',
+    });
+    await api.deletePlan('plan-hm-2027');
+    expect(del).toHaveBeenCalledWith('/api/v1/plans/plan-hm-2027');
+    await expect(api.getPlanBenchmarks('plan-hm-2027')).resolves.toMatchObject({
+      plan_id: benchmarks.plan_id,
+    });
+    await expect(
+      api.updateSession('plan-hm-2027', 'sess-1', { title: 'Easy Shakeout' }),
+    ).resolves.toMatchObject({ session_id: 'sess-1' });
+  });
 });

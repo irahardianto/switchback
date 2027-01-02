@@ -6,8 +6,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use switchback_domain::{
-    Activity, ActivityId, Benchmark, DailyWellness, PhysioZones, ReadinessSnapshot, StreamChunk,
-    UserId,
+    Activity, ActivityId, Benchmark, DailyWellness, PhysioZones, StreamChunk, UserId,
 };
 
 use crate::features::telemetry::error::TelemetryError;
@@ -89,11 +88,14 @@ impl TelemetryRepo for MockTelemetryRepo {
     async fn update_wellness_readiness(
         &self,
         uid: &UserId,
-        date: NaiveDate,
-        total_daily_tss: f64,
-        readiness: &ReadinessSnapshot,
-        updated_at: DateTime<Utc>,
+        input: &crate::features::telemetry::repo::UpdateWellnessReadinessInput<'_>,
     ) -> Result<(), TelemetryError> {
+        let crate::features::telemetry::repo::UpdateWellnessReadinessInput {
+            date,
+            total_daily_tss,
+            readiness,
+            updated_at,
+        } = *input;
         let mut guard = self.state.write().map_err(|_| {
             TelemetryError::Internal(anyhow::anyhow!("mock telemetry lock poisoned"))
         })?;

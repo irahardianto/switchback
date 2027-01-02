@@ -163,139 +163,68 @@ pub struct ToolCallSummaryDto {
     pub summary: String,
 }
 
-/// Risk scores sub-object embedded in [`ProposalCardDto`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct ProposalRiskScoresDto {
-    /// Overtraining risk probability (`0.0..=1.0`).
-    pub overtraining_risk: f64,
-    /// Missed key session risk probability (`0.0..=1.0`).
-    pub missed_key_session: f64,
-    /// Schedule conflict risk probability (`0.0..=1.0`).
-    pub schedule_conflict: f64,
-    /// Overall triage confidence (`0.0..=1.0`).
-    pub confidence: f64,
-}
+pub use crate::features::proposals::models::{
+    ProposalDiffDto, ProposalResponse as ProposalCardDto, ProposalRiskScoresDto,
+};
 
-/// Diff item embedded in [`ProposalCardDto`] matching `api_contracts.md` §9.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct ProposalDiffDto {
-    /// Diff item identifier.
-    pub diff_id: String,
-    /// Allowlisted operation (`modify_session | move_session | skip_session | add_session | scale_load`).
-    pub operation: String,
-    /// Target plan identifier.
-    pub plan_id: String,
-    /// Target plan priority (`primary | supporting`).
-    pub plan_priority: String,
-    /// Optional target session identifier.
-    pub session_id: Option<String>,
-    /// Previous session/plan snapshot JSON, if applicable.
-    #[schema(value_type = Option<Object>)]
-    pub before: Option<Value>,
-    /// Proposed session/plan snapshot JSON, if applicable.
-    #[schema(value_type = Option<Object>)]
-    pub after: Option<Value>,
-}
-
-/// Full proposal card payload matching `ProposalResponse` in `api_contracts.md` §9.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct ProposalCardDto {
-    /// Proposal identifier.
-    pub proposal_id: String,
-    /// Lifecycle status (`pending | accepted | dismissed | escalated | superseded | expired`).
-    pub status: String,
-    /// Trigger source (`sync | life_event | coach | manual`).
-    pub trigger: String,
-    /// Derived severity badge (`info | caution | critical`).
-    pub severity: String,
-    /// Crisp card headline.
-    pub title: String,
-    /// Data-backed situational brief.
-    pub situational_brief: String,
-    /// Trade-off rationale.
-    pub rationale: String,
-    /// Recommended action (`keep_plan | downgrade_today | swap_rest | restructure_week`).
-    pub recommended_action: String,
-    /// Originating decision layer (`deterministic | jev | llm_fallback | mock`).
-    pub decision_layer: String,
-    /// Triage risk score breakdown.
-    pub risk_scores: ProposalRiskScoresDto,
-    /// Affected plan identifiers.
-    pub affected_plan_ids: Vec<String>,
-    /// Structured diff mutations.
-    pub diffs: Vec<ProposalDiffDto>,
-    /// Escalated coach conversation identifier, if any.
-    pub escalated_conversation_id: Option<String>,
-    /// Optional user decision note or dismissal reason.
-    pub decision_note: Option<String>,
-    /// Decision timestamp (UTC), if decided.
-    pub decided_at: Option<DateTime<Utc>>,
-    /// Expiration timestamp (UTC).
-    pub expires_at: DateTime<Utc>,
-    /// Creation timestamp (UTC).
-    pub created_at: DateTime<Utc>,
-    /// Last update timestamp (UTC).
-    pub updated_at: DateTime<Utc>,
-}
-
-impl From<&Proposal> for ProposalCardDto {
-    fn from(proposal: &Proposal) -> Self {
-        let severity = derive_severity(
-            proposal.overtraining_risk,
-            proposal.schedule_conflict,
-            proposal.recommended_action,
-        );
-        let diffs = proposal
-            .diffs
+/// Converts a domain [`Proposal`] into a coach [`ProposalCardDto`] using coach severity rules.
+#[must_use]
+pub fn proposal_card_from_domain(proposal: &Proposal) -> ProposalCardDto {
+    let severity = derive_severity(
+        proposal.overtraining_risk,
+        proposal.schedule_conflict,
+        proposal.recommended_action,
+    );
+    let diffs = proposal
+        .diffs
+        .iter()
+        .map(|diff| ProposalDiffDto {
+            diff_id: diff.diff_id.clone(),
+            operation: enum_to_wire(&diff.operation),
+            plan_id: diff.plan_id.as_str().to_owned(),
+            plan_priority: enum_to_wire(&diff.plan_priority),
+            session_id: diff.session_id.as_ref().map(|s| s.as_str().to_owned()),
+            before: diff
+                .before
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+            after: diff
+                .after
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        })
+        .collect();
+    ProposalCardDto {
+        proposal_id: proposal.id.as_str().to_owned(),
+        status: enum_to_wire(&proposal.status),
+        trigger: enum_to_wire(&proposal.trigger),
+        severity: severity.to_owned(),
+        title: proposal.title.clone(),
+        situational_brief: proposal.situational_brief.clone(),
+        rationale: proposal.rationale.clone(),
+        recommended_action: enum_to_wire(&proposal.recommended_action),
+        decision_layer: enum_to_wire(&proposal.decision_layer),
+        risk_scores: ProposalRiskScoresDto {
+            overtraining_risk: proposal.overtraining_risk,
+            missed_key_session: proposal.missed_key_session,
+            schedule_conflict: proposal.schedule_conflict,
+            confidence: proposal.confidence,
+        },
+        affected_plan_ids: proposal
+            .affected_plan_ids
             .iter()
-            .map(|diff| ProposalDiffDto {
-                diff_id: diff.diff_id.clone(),
-                operation: enum_to_wire(&diff.operation),
-                plan_id: diff.plan_id.as_str().to_owned(),
-                plan_priority: enum_to_wire(&diff.plan_priority),
-                session_id: diff.session_id.as_ref().map(|s| s.as_str().to_owned()),
-                before: diff
-                    .before
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-                after: diff
-                    .after
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-            })
-            .collect();
-        Self {
-            proposal_id: proposal.id.as_str().to_owned(),
-            status: enum_to_wire(&proposal.status),
-            trigger: enum_to_wire(&proposal.trigger),
-            severity: severity.to_owned(),
-            title: proposal.title.clone(),
-            situational_brief: proposal.situational_brief.clone(),
-            rationale: proposal.rationale.clone(),
-            recommended_action: enum_to_wire(&proposal.recommended_action),
-            decision_layer: enum_to_wire(&proposal.decision_layer),
-            risk_scores: ProposalRiskScoresDto {
-                overtraining_risk: proposal.overtraining_risk,
-                missed_key_session: proposal.missed_key_session,
-                schedule_conflict: proposal.schedule_conflict,
-                confidence: proposal.confidence,
-            },
-            affected_plan_ids: proposal
-                .affected_plan_ids
-                .iter()
-                .map(|p| p.as_str().to_owned())
-                .collect(),
-            diffs,
-            escalated_conversation_id: proposal
-                .conversation_id
-                .as_ref()
-                .map(|c| c.as_str().to_owned()),
-            decision_note: proposal.decision_note.clone(),
-            decided_at: proposal.decided_at,
-            expires_at: proposal.expires_at,
-            created_at: proposal.created_at,
-            updated_at: proposal.updated_at,
-        }
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        diffs,
+        escalated_conversation_id: proposal
+            .conversation_id
+            .as_ref()
+            .map(|c| c.as_str().to_owned()),
+        decision_note: proposal.decision_note.clone(),
+        decided_at: proposal.decided_at,
+        expires_at: proposal.expires_at,
+        created_at: proposal.created_at,
+        updated_at: proposal.updated_at,
     }
 }
 

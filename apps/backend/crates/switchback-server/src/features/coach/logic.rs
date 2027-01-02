@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_title_content_month_and_limit() {
+    fn test_validate_title_and_content() {
         assert_eq!(
             resolve_create_title(None).unwrap(),
             DEFAULT_CONVERSATION_TITLE
@@ -889,7 +889,10 @@ mod tests {
         assert!(validate_message_content("   ").is_err());
         assert!(validate_message_content(&"a".repeat(4_001)).is_err());
         assert_eq!(validate_message_content("  hi  ").unwrap(), "hi");
+    }
 
+    #[test]
+    fn test_validate_month_and_limit() {
         assert!(validate_limit(Some(0)).is_err());
         assert!(validate_limit(Some(101)).is_err());
         assert_eq!(validate_limit(None).unwrap(), 20);
@@ -957,3 +960,7 @@ mod tests {
         assert!(bound_embedded_cards(cards).is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "logic_test.rs"]
+mod extra_tests;

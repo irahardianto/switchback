@@ -1,5 +1,20 @@
-# Lefthook pre-commit and commit-msg governance hooks
-# Install locally with: lefthook install
+# Lefthook pre-commit and commit-msg governance hooks.
+#
+# Local setup:
+#   lefthook install
+#
+# Governance policy (see .agents/rules/git-workflow-principles.md):
+#   - NEVER bypass hooks with `git commit --no-verify` or `git push --no-verify`.
+#     Fix the underlying violation or fix the hook itself.
+#   - `gitleaks` is mandatory and must never be skipped.
+#
+# Working-tree isolation note (see .agents/skills/git-commit-integrity/SKILL.md):
+#   - Index-native gates (`gitleaks`, `structural-guard` Layer 1) inspect staged
+#     git blobs directly and are unaffected by unstaged working-tree edits.
+#   - Filesystem-native gates (`cargo`, `eslint`, `vue-tsc`, `qlty`) read files
+#     from disk. When splitting a multi-commit change, keep unstaged edits clean
+#     or verify each commit in an isolated git worktree; CI runs authoritative
+#     clean-checkout verification on every push and pull request.
 
 parallel: true
 
@@ -9,18 +24,31 @@ pre-commit:
     gitleaks:
       run: gitleaks protect --staged --config .gitleaks.toml --redact
 
+    structural-guard:
+      run: bash scripts/structural-guard.sh
+
     rust-fmt:
       glob: "apps/backend/**/*.rs"
-      run: cargo fmt --manifest-path apps/backend/Cargo.toml --check
+      run: cargo fmt --manifest-path apps/backend/Cargo.toml --all -- --check
 
     rust-clippy:
-      glob: "apps/backend/**/*.rs"
+      glob: "apps/backend/**/*.{rs,toml}"
       run: cargo clippy --manifest-path apps/backend/Cargo.toml --workspace --all-targets -- -D warnings
 
     frontend-eslint:
       root: "apps/frontend/"
       glob: "**/*.{ts,tsx,vue,js,mjs}"
       run: pnpm exec eslint --max-warnings 0 {staged_files}
+
+    frontend-eslint-config:
+      root: "apps/frontend/"
+      glob: "eslint.config.js"
+      run: pnpm run lint
+
+    frontend-type-check:
+      root: "apps/frontend/"
+      glob: "**/*.{ts,tsx,vue}"
+      run: pnpm run type-check
 
     frontend-prettier:
       root: "apps/frontend/"
@@ -30,7 +58,26 @@ pre-commit:
     qlty:
       run: qlty check --no-fix --no-upgrade-check
 
+    qlty-smells:
+      run: >-
+        bash -c 'set -euo pipefail;
+        output="$(qlty smells --quiet --no-snippets --no-upgrade-check)";
+        if [ -n "$output" ]; then
+          printf "%s\n" "$output" >&2;
+          exit 1;
+        fi'
+
 commit-msg:
   commands:
     commitlint:
-      run: npx --no-install commitlint --config commitlint.config.cjs --edit {1}
+      run: >-
+        bash -c 'set -euo pipefail;
+        if command -v commitlint >/dev/null 2>&1; then
+          commitlint --config commitlint.config.cjs --edit "$1";
+        else
+          header="$(head -n 1 "$1")";
+          if [ "${#header}" -gt 100 ] || ! printf "%s\n" "$header" | grep -Eq "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+$"; then
+            printf "[commitlint] Invalid commit header (max 100 chars, Conventional Commits required): %s\n" "$header" >&2;
+            exit 1;
+          fi;
+        fi' -- {1}

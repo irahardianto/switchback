@@ -298,20 +298,39 @@ pub fn deterministic_triage_fallback(eval: &ReadinessEvaluation) -> SyncTriageRe
     }
 }
 
+/// Borrowed inputs for [`build_proposal_from_triage`].
+pub struct TriageProposalInput<'a> {
+    /// Sync job ID that triggered triage.
+    pub job_id: &'a SyncJobId,
+    /// Target local calendar date for the proposal.
+    pub end_date: NaiveDate,
+    /// UTC timestamp when the proposal is generated.
+    pub now: DateTime<Utc>,
+    /// Readiness evaluation result.
+    pub eval: &'a ReadinessEvaluation,
+    /// Score penalty from active life events.
+    pub event_penalty: f64,
+    /// Layer 2/3 triage result.
+    pub triage: &'a SyncTriageResult,
+    /// Today's scheduled workouts eligible for adjustment.
+    pub today_workouts: &'a [PlannedWorkout],
+}
+
 /// Builds an adaptive [`Proposal`] from triage output and today's scheduled workouts.
 ///
 /// Returns `None` when `recommended_action == KeepPlan` or when no actionable workout targets
 /// exist (avoids fabricating dangling `plan_id` / `workout_id` references).
 #[must_use]
-pub fn build_proposal_from_triage(
-    job_id: &SyncJobId,
-    end_date: NaiveDate,
-    now: DateTime<Utc>,
-    eval: &ReadinessEvaluation,
-    event_penalty: f64,
-    triage: &SyncTriageResult,
-    today_workouts: &[PlannedWorkout],
-) -> Option<Proposal> {
+pub fn build_proposal_from_triage(input: &TriageProposalInput<'_>) -> Option<Proposal> {
+    let TriageProposalInput {
+        job_id,
+        end_date,
+        now,
+        eval,
+        event_penalty,
+        triage,
+        today_workouts,
+    } = *input;
     if triage.recommended_action == RecommendedAction::KeepPlan || today_workouts.is_empty() {
         return None;
     }

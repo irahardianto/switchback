@@ -280,22 +280,33 @@ pub struct GarminProfileSettingsDto {
     pub extra: BTreeMap<String, Value>,
 }
 
+fn extract_string_or_key(
+    value: Option<Value>,
+    primary_key: &str,
+    fallback_key: &str,
+) -> Option<String> {
+    value.and_then(|v| match v {
+        Value::String(s) => Some(s),
+        Value::Object(map) => map
+            .get(primary_key)
+            .or_else(|| map.get(fallback_key))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    })
+}
+
 impl From<GarminProfileSettingsDto> for ProviderProfileSettings {
     fn from(dto: GarminProfileSettingsDto) -> Self {
-        let first_day_of_week = dto.first_day_of_week.and_then(|v| match v {
-            Value::String(s) => Some(s),
-            Value::Object(map) => map
-                .get("possibleEndDay")
-                .or_else(|| map.get("name"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        });
         Self {
             display_name: dto.display_name,
             measurement_system: dto.measurement_system,
             timezone: dto.time_zone,
-            first_day_of_week,
+            first_day_of_week: extract_string_or_key(
+                dto.first_day_of_week,
+                "possibleEndDay",
+                "name",
+            ),
         }
     }
 }
@@ -624,25 +635,43 @@ impl GarminStressDayDto {
     }
 }
 
-/// Item returned by `GET /usersummary-service/stats/steps/daily/{startDate}/{endDate}`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct GarminStepsDayDto {
-    /// Calendar date (`YYYY-MM-DD`).
-    pub calendar_date: Option<String>,
-    /// Total daily steps.
-    #[serde(deserialize_with = "de_opt_i64")]
-    pub total_steps: Option<i64>,
-    /// Configured step goal.
-    #[serde(deserialize_with = "de_opt_i64")]
-    pub step_goal: Option<i64>,
-    /// Distance (meters).
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub total_distance: Option<f64>,
-    /// Preserved unknown vendor fields.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+macro_rules! garmin_dated_dto {
+    (
+        $struct_doc:literal,
+        $name:ident,
+        $date_doc:literal,
+        [ $( ($field_doc:literal, $field:ident: $ty:ty, $de:literal) ),+ $(,)? ],
+        $extra_doc:literal
+    ) => {
+        #[doc = $struct_doc]
+        #[derive(Debug, Clone, Default, Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        pub struct $name {
+            #[doc = $date_doc]
+            pub calendar_date: Option<String>,
+            $(
+                #[doc = $field_doc]
+                #[serde(deserialize_with = $de)]
+                pub $field: Option<$ty>,
+            )+
+            #[doc = $extra_doc]
+            #[serde(flatten)]
+            pub extra: BTreeMap<String, Value>,
+        }
+    };
 }
+
+garmin_dated_dto!(
+    "Item returned by `GET /usersummary-service/stats/steps/daily/{startDate}/{endDate}`.",
+    GarminStepsDayDto,
+    "Calendar date (`YYYY-MM-DD`).",
+    [
+        ("Total daily steps.", total_steps: i64, "de_opt_i64"),
+        ("Configured step goal.", step_goal: i64, "de_opt_i64"),
+        ("Distance (meters).", total_distance: f64, "de_opt_f64"),
+    ],
+    "Preserved unknown vendor fields."
+);
 
 /// Item returned by `GET /usersummary-service/stats/hydration/daily/{startDate}/{endDate}`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -800,25 +829,17 @@ pub struct GarminDailySummariesV2Dto {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Individual weight entry (reported in **grams** by Garmin).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct GarminWeightEntryDto {
-    /// Calendar date (`YYYY-MM-DD`).
-    pub calendar_date: Option<String>,
-    /// Weight in **grams**.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub weight: Option<f64>,
-    /// Optional body mass index.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub bmi: Option<f64>,
-    /// Optional body fat percentage.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub body_fat: Option<f64>,
-    /// Preserved unknown vendor fields.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
+garmin_dated_dto!(
+    "Individual weight entry (reported in **grams** by Garmin).",
+    GarminWeightEntryDto,
+    "Calendar date (`YYYY-MM-DD`).",
+    [
+        ("Weight in **grams**.", weight: f64, "de_opt_f64"),
+        ("Optional body mass index.", bmi: f64, "de_opt_f64"),
+        ("Optional body fat percentage.", body_fat: f64, "de_opt_f64"),
+    ],
+    "Preserved unknown vendor fields."
+);
 
 /// Daily weight summary group inside `weight/range`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1032,25 +1053,17 @@ impl GarminVo2MaxDayDto {
     }
 }
 
-/// Response from `GET /fitnessage-service/fitnessage/v2/{calendarDate}`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct GarminFitnessAgeDto {
-    /// Calendar date (`YYYY-MM-DD`).
-    pub calendar_date: Option<String>,
-    /// Chronological age in years.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub chronological_age: Option<f64>,
-    /// Estimated fitness age in years.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub fitness_age: Option<f64>,
-    /// Achievable fitness age in years.
-    #[serde(deserialize_with = "de_opt_f64")]
-    pub achievable_fitness_age: Option<f64>,
-    /// Preserved unknown vendor fields.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
+garmin_dated_dto!(
+    "Response from `GET /fitnessage-service/fitnessage/v2/{calendarDate}`.",
+    GarminFitnessAgeDto,
+    "Calendar date (`YYYY-MM-DD`).",
+    [
+        ("Chronological age in years.", chronological_age: f64, "de_opt_f64"),
+        ("Estimated fitness age in years.", fitness_age: f64, "de_opt_f64"),
+        ("Achievable fitness age in years.", achievable_fitness_age: f64, "de_opt_f64"),
+    ],
+    "Preserved unknown vendor fields."
+);
 
 /// Item returned by `GET /biometric-service/heartRateZones/v2`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1491,20 +1504,11 @@ pub struct GarminActivityWorkoutDto {
 
 impl From<GarminActivityWorkoutDto> for ActivityWorkoutSummary {
     fn from(dto: GarminActivityWorkoutDto) -> Self {
-        let sport_type = dto.sport_type.and_then(|v| match v {
-            Value::String(s) => Some(s),
-            Value::Object(map) => map
-                .get("sportTypeKey")
-                .or_else(|| map.get("typeKey"))
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            _ => None,
-        });
         Self {
             workout_id: dto.workout_id,
             name: dto.workout_name,
             description: dto.description,
-            sport_type,
+            sport_type: extract_string_or_key(dto.sport_type, "sportTypeKey", "typeKey"),
         }
     }
 }
@@ -1664,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn test_permissive_dtos_accept_floats_numeric_strings_null_arrays_and_nested_stress() {
+    fn test_permissive_dtos_accept_floats_numeric_strings_and_nested_stress() {
         let hydration: GarminHydrationDayDto = serde_json::from_str(
             r#"{"calendarDate":"2026-12-10","valueInML":1750.0,"goalInML":"2400.0"}"#,
         )
@@ -1680,18 +1684,6 @@ mod tests {
         assert_eq!(v2.data[0].resting_heart_rate, Some(51));
         assert_eq!(v2.data[0].active_kilocalories, Some(544));
         assert_eq!(v2.data[0].total_steps, Some(8120));
-
-        let null_v2: GarminDailySummariesV2Dto = serde_json::from_str(r#"{"data":null}"#).unwrap();
-        assert!(null_v2.data.is_empty());
-
-        let null_hrv: GarminHrvRangeDto = serde_json::from_str(r#"{"hrvSummaries":null}"#).unwrap();
-        assert!(null_hrv.hrv_summaries.is_empty());
-
-        let null_weight: GarminWeightRangeDto = serde_json::from_str(
-            r#"{"dailyWeightSummaries":null,"dateWeightList":null,"totalAverage":null}"#,
-        )
-        .unwrap();
-        assert!(null_weight.daily_weights_kg().is_empty());
 
         let bb: GarminBodyBatteryDayDto = serde_json::from_str(
             r#"{"date":"2026-12-10","charged":45.0,"drained":60.0,"bodyBatteryValuesArray":null}"#,
@@ -1709,6 +1701,21 @@ mod tests {
         assert_eq!(stress_summary.avg_level, Some(34));
         assert_eq!(stress_summary.rest_sec, Some(30_000));
         assert_eq!(stress_summary.high_sec, Some(1200));
+    }
+
+    #[test]
+    fn test_permissive_dtos_accept_null_arrays_and_empty_envelopes() {
+        let null_v2: GarminDailySummariesV2Dto = serde_json::from_str(r#"{"data":null}"#).unwrap();
+        assert!(null_v2.data.is_empty());
+
+        let null_hrv: GarminHrvRangeDto = serde_json::from_str(r#"{"hrvSummaries":null}"#).unwrap();
+        assert!(null_hrv.hrv_summaries.is_empty());
+
+        let null_weight: GarminWeightRangeDto = serde_json::from_str(
+            r#"{"dailyWeightSummaries":null,"dateWeightList":null,"totalAverage":null}"#,
+        )
+        .unwrap();
+        assert!(null_weight.daily_weights_kg().is_empty());
 
         let empty_obj_list: GarminListResponse<GarminStressDayDto> =
             serde_json::from_str("{}").unwrap();

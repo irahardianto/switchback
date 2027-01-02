@@ -193,8 +193,7 @@ pub fn derive_running_benchmarks(
         .filter(|act| act.sport_category == SportCategory::Running && act.duration_sec >= 480)
         .filter_map(|act| {
             let dist = act.distance_m.filter(|d| d.is_finite() && *d >= 1_500.0)?;
-            // ALLOW: workout durations fit cleanly in f64.
-            #[allow(clippy::cast_precision_loss)]
+            #[allow(clippy::cast_precision_loss)] // ALLOW: workout durations fit cleanly in f64.
             let time_sec = act.duration_sec as f64;
             let vdot = compute_vdot(dist, time_sec)?;
             Some((vdot, dist, time_sec))
@@ -303,8 +302,7 @@ pub fn derive_cycling_benchmarks(
     let power_curve: Vec<PowerCurvePoint> = best_by_duration
         .into_iter()
         .map(|(duration_sec, label, watts_f)| {
-            // ALLOW: cycling power fits safely in i64.
-            #[allow(clippy::cast_possible_truncation)]
+            #[allow(clippy::cast_possible_truncation)] // ALLOW: cycling power fits safely in i64.
             let watts = watts_f.round().max(0.0) as i64;
             PowerCurvePoint {
                 duration_sec,
@@ -316,8 +314,7 @@ pub fn derive_cycling_benchmarks(
         .collect();
 
     let ftp_f = estimate_ftp_watts(&power_curve);
-    // ALLOW: FTP fits safely in i64.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)] // ALLOW: FTP fits safely in i64.
     let estimated_ftp_watts = ftp_f.map(|v| v.round().max(0.0) as i64);
     let w_per_kg = match (ftp_f, valid_weight) {
         (Some(ftp), Some(weight)) => Some(ftp / weight),
@@ -438,8 +435,7 @@ pub fn compute_hrv_stability_index(hrv_values_ms: &[f64]) -> Option<f64> {
     if valid.len() < 3 {
         return None;
     }
-    // ALLOW: HRV sample counts are small.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: HRV sample counts are small.
     let n = valid.len() as f64;
     let mean = valid.iter().sum::<f64>() / n;
     if mean <= 1e-6 {
@@ -477,16 +473,26 @@ pub fn derive_general_health_benchmarks(
     }
 }
 
+/// Inputs required to materialize canonical daily [`Benchmark`] snapshot records.
+#[derive(Debug, Clone, Copy)]
+pub struct BenchmarkSnapshotInput<'a> {
+    /// Calendar date associated with the snapshot IDs (`{recorded_date}__{slug}`).
+    pub recorded_date: NaiveDate,
+    /// Optional running benchmarks derived from recent race or threshold efforts.
+    pub running: Option<&'a RunningBenchmarks>,
+    /// Cycling benchmarks (power curve, FTP, W/kg).
+    pub cycling: &'a CyclingBenchmarks,
+    /// Swimming benchmarks (CSS and distance projections).
+    pub swimming: &'a SwimmingBenchmarks,
+    /// General health benchmarks (VO2 max, Zone 2 volume, HRV stability).
+    pub health: &'a GeneralHealthBenchmarks,
+    /// Timestamp stamped onto `created_at` and `updated_at` (UTC).
+    pub computed_at: DateTime<Utc>,
+}
+
 /// Materializes canonical [`Benchmark`] snapshot records for daily persistence.
 #[must_use]
-pub fn build_benchmark_snapshots(
-    recorded_date: NaiveDate,
-    running: Option<&RunningBenchmarks>,
-    cycling: &CyclingBenchmarks,
-    swimming: &SwimmingBenchmarks,
-    health: &GeneralHealthBenchmarks,
-    computed_at: DateTime<Utc>,
-) -> Vec<Benchmark> {
+pub fn build_benchmark_snapshots(input: &BenchmarkSnapshotInput<'_>) -> Vec<Benchmark> {
     let mut items = Vec::new();
     let push = |out: &mut Vec<Benchmark>,
                 sport: SportCategory,
@@ -499,8 +505,8 @@ pub fn build_benchmark_snapshots(
             return;
         }
         out.push(Benchmark {
-            id: format!("{recorded_date}__{slug}"),
-            recorded_date,
+            id: format!("{}__{slug}", input.recorded_date),
+            recorded_date: input.recorded_date,
             sport_category: sport,
             metric_key: key,
             value,
@@ -509,12 +515,12 @@ pub fn build_benchmark_snapshots(
             source_activity_id: None,
             plan_id: None,
             method,
-            created_at: computed_at,
-            updated_at: computed_at,
+            created_at: input.computed_at,
+            updated_at: input.computed_at,
         });
     };
 
-    if let Some(run) = running {
+    if let Some(run) = input.running {
         push(
             &mut items,
             SportCategory::Running,
@@ -525,9 +531,8 @@ pub fn build_benchmark_snapshots(
             BenchmarkMethod::Vdot,
         );
     }
-    if let Some(ftp) = cycling.estimated_ftp_watts {
-        // ALLOW: cycling FTP is a small positive integer.
-        #[allow(clippy::cast_precision_loss)]
+    if let Some(ftp) = input.cycling.estimated_ftp_watts {
+        #[allow(clippy::cast_precision_loss)] // ALLOW: cycling FTP is a small positive integer.
         let ftp_val = ftp as f64;
         push(
             &mut items,
@@ -539,7 +544,7 @@ pub fn build_benchmark_snapshots(
             BenchmarkMethod::PowerCurve,
         );
     }
-    if let Some(w_kg) = cycling.w_per_kg {
+    if let Some(w_kg) = input.cycling.w_per_kg {
         push(
             &mut items,
             SportCategory::Cycling,
@@ -550,7 +555,7 @@ pub fn build_benchmark_snapshots(
             BenchmarkMethod::PowerCurve,
         );
     }
-    if let Some(css) = swimming.critical_swim_speed_sec_per_100m {
+    if let Some(css) = input.swimming.critical_swim_speed_sec_per_100m {
         push(
             &mut items,
             SportCategory::Swimming,
@@ -566,11 +571,11 @@ pub fn build_benchmark_snapshots(
         SportCategory::Other,
         MetricKey::Zone2WeeklyMin,
         "zone2_weekly_min",
-        health.zone2_weekly_minutes,
+        input.health.zone2_weekly_minutes,
         "min",
         BenchmarkMethod::RollingStats,
     );
-    if let Some(stability) = health.hrv_stability_index {
+    if let Some(stability) = input.health.hrv_stability_index {
         push(
             &mut items,
             SportCategory::Other,
@@ -600,8 +605,7 @@ fn peak_window_average(samples: &[Option<i64>], window_len: usize) -> Option<f64
         .iter()
         .map(|s| match *s {
             Some(w) if w >= 0 => {
-                // ALLOW: sensor wattage is far below 2^52.
-                #[allow(clippy::cast_precision_loss)]
+                #[allow(clippy::cast_precision_loss)] // ALLOW: sensor wattage is far below 2^52.
                 let watts = w as f64;
                 watts
             }
@@ -618,8 +622,7 @@ fn peak_window_average(samples: &[Option<i64>], window_len: usize) -> Option<f64
         }
     }
 
-    // ALLOW: stream window sizes fit cleanly in f64.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: stream window sizes fit cleanly in f64.
     let avg = best_sum / (window_len as f64);
     (avg.is_finite() && avg > 0.0).then_some(avg)
 }
@@ -760,7 +763,14 @@ mod tests {
             zone2_weekly_minutes: 180.0,
             hrv_stability_index: Some(0.84),
         };
-        let snaps = build_benchmark_snapshots(today, Some(&run), &cycle, &swim, &health, now);
+        let snaps = build_benchmark_snapshots(&BenchmarkSnapshotInput {
+            recorded_date: today,
+            running: Some(&run),
+            cycling: &cycle,
+            swimming: &swim,
+            health: &health,
+            computed_at: now,
+        });
         assert_eq!(snaps.len(), 6);
         assert!(snaps.iter().any(|b| b.id == "2026-12-31__vdot"));
         assert!(snaps.iter().any(|b| b.id == "2026-12-31__css_sec_per_100m"));

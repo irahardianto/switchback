@@ -91,16 +91,54 @@ function isMousePointer(event: PointerEvent): boolean {
   return supportsFineHover();
 }
 
-function updatePosition(closeIfOffscreen = false): void {
-  const trigger = triggerEl.value;
-  if (!trigger || typeof window === 'undefined') return;
+function clampValue(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
 
-  const rect = trigger.getBoundingClientRect();
+function getViewportBounds(): { vw: number; usableBottom: number } {
   const vv = window.visualViewport;
   const vw = vv?.width ?? window.innerWidth;
   const vh = vv?.height ?? window.innerHeight;
   const bottomReserve = vw < MOBILE_BREAKPOINT_PX ? MOBILE_BOTTOM_NAV_PX : 0;
   const usableBottom = Math.max(VIEWPORT_MARGIN + 120, vh - bottomReserve - VIEWPORT_MARGIN);
+  return { vw, usableBottom };
+}
+
+function computePopoverCoords(
+  rect: DOMRect,
+  panelRect: DOMRect | undefined,
+  vw: number,
+  usableBottom: number,
+): { placement: 'top' | 'bottom'; top: number; left: number } {
+  const width = Math.min(panelRect?.width || 312, vw - VIEWPORT_MARGIN * 2);
+  const height = panelRect?.height || 240;
+  const spaceBelow = usableBottom - rect.bottom;
+  const spaceAbove = rect.top - VIEWPORT_MARGIN;
+  const shouldPlaceAbove = spaceBelow < height + POPOVER_GAP && spaceAbove > spaceBelow;
+  const rawTop = shouldPlaceAbove ? rect.top - height - POPOVER_GAP : rect.bottom + POPOVER_GAP;
+  const idealLeft = rect.left + rect.width / 2 - width / 2;
+
+  return {
+    placement: shouldPlaceAbove ? 'top' : 'bottom',
+    top: Math.round(
+      clampValue(rawTop, VIEWPORT_MARGIN, Math.max(VIEWPORT_MARGIN, usableBottom - height)),
+    ),
+    left: Math.round(
+      clampValue(
+        idealLeft,
+        VIEWPORT_MARGIN,
+        Math.max(VIEWPORT_MARGIN, vw - width - VIEWPORT_MARGIN),
+      ),
+    ),
+  };
+}
+
+function updatePosition(closeIfOffscreen = false): void {
+  const trigger = triggerEl.value;
+  if (!trigger || typeof window === 'undefined') return;
+
+  const rect = trigger.getBoundingClientRect();
+  const { vw, usableBottom } = getViewportBounds();
 
   // If the trigger scrolled completely out of the visible viewport, dismiss rather than floating detached.
   if (closeIfOffscreen && (rect.bottom < 0 || rect.top > usableBottom)) {
@@ -108,28 +146,14 @@ function updatePosition(closeIfOffscreen = false): void {
     return;
   }
 
-  const panelRect = popoverEl.value?.getBoundingClientRect();
-  const width = Math.min(panelRect?.width || 312, vw - VIEWPORT_MARGIN * 2);
-  const height = panelRect?.height || 240;
-
-  const spaceBelow = usableBottom - rect.bottom;
-  const spaceAbove = rect.top - VIEWPORT_MARGIN;
-
-  const shouldPlaceAbove = spaceBelow < height + POPOVER_GAP && spaceAbove > spaceBelow;
-  placement.value = shouldPlaceAbove ? 'top' : 'bottom';
-
-  const rawTop = shouldPlaceAbove ? rect.top - height - POPOVER_GAP : rect.bottom + POPOVER_GAP;
-  const maxTop = Math.max(VIEWPORT_MARGIN, usableBottom - height);
-  const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(rawTop, maxTop));
-
-  const idealLeft = rect.left + rect.width / 2 - width / 2;
-  const maxLeft = Math.max(VIEWPORT_MARGIN, vw - width - VIEWPORT_MARGIN);
-  const clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(idealLeft, maxLeft));
-
-  popoverStyle.value = {
-    top: `${Math.round(clampedTop)}px`,
-    left: `${Math.round(clampedLeft)}px`,
-  };
+  const coords = computePopoverCoords(
+    rect,
+    popoverEl.value?.getBoundingClientRect(),
+    vw,
+    usableBottom,
+  );
+  placement.value = coords.placement;
+  popoverStyle.value = { top: `${coords.top}px`, left: `${coords.left}px` };
 }
 
 function openPopover(asPinned: boolean): void {
@@ -269,16 +293,15 @@ function detachGlobalListeners(): void {
   window.removeEventListener('scroll', handleViewportChange, true);
 }
 
+function isPlainPrimaryClick(event: MouseEvent): boolean {
+  if (event.button !== 0) return false;
+  if (event.metaKey || event.ctrlKey) return false;
+  return !event.shiftKey && !event.altKey;
+}
+
 function handleGlossaryLinkClick(event: MouseEvent): void {
   closePopover(false);
-  if (
-    !appRouter ||
-    event.metaKey ||
-    event.ctrlKey ||
-    event.shiftKey ||
-    event.altKey ||
-    event.button !== 0
-  ) {
+  if (!appRouter || !isPlainPrimaryClick(event)) {
     return;
   }
   event.preventDefault();

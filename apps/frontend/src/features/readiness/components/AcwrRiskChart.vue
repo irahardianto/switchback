@@ -80,16 +80,21 @@ const chartAriaLabel = computed<string>(() => {
   return `Acute to Chronic Workload Ratio over ${props.points.length} days: latest ACWR ${latest.acwr.toFixed(2)} in ${latestZone.value.label} zone.`;
 });
 
+function acwrPointColor(
+  acwr: number | null,
+  pal: ReturnType<typeof readChartThemePalette>,
+): string {
+  if (acwr === null) return 'transparent';
+  if (acwr < 0.8) return pal.seriesTsb;
+  if (acwr <= 1.3) return pal.signalReady;
+  if (acwr <= 1.5) return pal.signalCaution;
+  return pal.signalRest;
+}
+
 const chartData = computed<ChartData<'line', (number | null)[], string>>(() => {
   const pal = palette.value;
   const labels = props.points.map((p) => formatShortDate(p.date));
-  const pointColors = props.points.map((p) => {
-    if (p.acwr === null) return 'transparent';
-    if (p.acwr < 0.8) return pal.seriesTsb;
-    if (p.acwr <= 1.3) return pal.signalReady;
-    if (p.acwr <= 1.5) return pal.signalCaution;
-    return pal.signalRest;
-  });
+  const pointColors = props.points.map((p) => acwrPointColor(p.acwr, pal));
   const pointRadii = props.points.map((p) => (p.acwr === null ? 0 : 3.5));
 
   return {

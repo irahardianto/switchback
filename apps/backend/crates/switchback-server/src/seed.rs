@@ -138,19 +138,17 @@ pub async fn seed_dev_workspace(
         return Ok(());
     }
 
-    let (mut wellness, mut activities) = fetch_seed_telemetry(today, now).await?;
-    seed_plans_and_workouts(&uid, repos.plans, &mut activities, today, now).await?;
-    let today_eval = persist_seed_telemetry(
-        &uid,
-        repos.telemetry,
-        &mut wellness,
-        &mut activities,
+    let ctx = SeedContext {
+        uid: &uid,
         today,
         now,
-    )
-    .await?;
+    };
+    let (mut wellness, mut activities) = fetch_seed_telemetry(today, now).await?;
+    seed_plans_and_workouts(&uid, repos.plans, &mut activities, today, now).await?;
+    let today_eval =
+        persist_seed_telemetry(&ctx, repos.telemetry, &mut wellness, &mut activities).await?;
     let evt = seed_life_event(&uid, repos.readiness, today, now).await?;
-    seed_proposal(&uid, repos.proposals, &today_eval, &evt, today, now).await?;
+    seed_proposal(&ctx, repos.proposals, &today_eval, &evt).await?;
     seed_sync_job(&uid, repos.sync, today, now).await?;
     seed_coach_conversation(&uid, repos.coach, &today_eval, &evt, now).await?;
 
@@ -160,6 +158,12 @@ pub async fn seed_dev_workspace(
         "seeded complete local dev Switchback workspace"
     );
     Ok(())
+}
+
+struct SeedContext<'a> {
+    uid: &'a UserId,
+    today: NaiveDate,
+    now: chrono::DateTime<Utc>,
 }
 
 async fn fetch_seed_telemetry(
@@ -187,19 +191,17 @@ async fn fetch_seed_telemetry(
 }
 
 async fn persist_seed_telemetry(
-    uid: &UserId,
+    ctx: &SeedContext<'_>,
     repo: &dyn TelemetryRepo,
     wellness: &mut [switchback_domain::DailyWellness],
     activities: &mut [Activity],
-    today: NaiveDate,
-    now: chrono::DateTime<Utc>,
 ) -> Result<ReadinessEvaluation, anyhow::Error> {
     let flagship_id = ActivityId::new(SEED_ACTIVITY_ID)?;
     let flagship_chunk = build_flagship_stream_chunk(flagship_id.clone());
 
     let cycling_id = activities
         .iter()
-        .filter(|a| a.sport_category == SportCategory::Cycling && a.local_date < today)
+        .filter(|a| a.sport_category == SportCategory::Cycling && a.local_date < ctx.today)
         .max_by_key(|a| a.local_date)
         .map(|a| a.id.clone());
 
@@ -211,27 +213,25 @@ async fn persist_seed_telemetry(
     });
 
     for act in activities.iter() {
-        repo.insert_or_replace_activity(uid, act).await?;
+        repo.insert_or_replace_activity(ctx.uid, act).await?;
     }
 
-    repo.replace_activity_streams(uid, &flagship_id, &[flagship_chunk], now)
+    repo.replace_activity_streams(ctx.uid, &flagship_id, &[flagship_chunk], ctx.now)
         .await?;
     if let (Some(id), Some(chunk)) = (cycling_id.as_ref(), cycling_chunk) {
-        repo.replace_activity_streams(uid, id, &[chunk], now)
+        repo.replace_activity_streams(ctx.uid, id, &[chunk], ctx.now)
             .await?;
     }
 
-    let today_eval =
-        seed_wellness_and_readiness(uid, repo, wellness, activities, today, now).await?;
-    seed_zones_and_benchmarks(
-        uid,
+    let today_eval = seed_wellness_and_readiness(ctx, repo, wellness, activities).await?;
+    seed_zones_and_benchmarks(&SeedZonesInput {
+        ctx,
         repo,
         wellness,
         activities,
-        &cycling_streams,
-        &today_eval,
-        now,
-    )
+        cycling_streams: &cycling_streams,
+        today_eval: &today_eval,
+    })
     .await?;
     Ok(today_eval)
 }
@@ -299,12 +299,10 @@ fn build_flagship_activity(
 }
 
 async fn seed_wellness_and_readiness(
-    uid: &UserId,
+    ctx: &SeedContext<'_>,
     repo: &dyn TelemetryRepo,
     wellness: &mut [switchback_domain::DailyWellness],
     activities: &[Activity],
-    today: NaiveDate,
-    now: chrono::DateTime<Utc>,
 ) -> Result<ReadinessEvaluation, anyhow::Error> {
     let mut daily_loads = Vec::new();
     for day in wellness.iter() {
@@ -326,7 +324,7 @@ async fn seed_wellness_and_readiness(
             .filter_map(|a| a.training_load)
             .sum();
         day.total_daily_tss = day_tss;
-        repo.upsert_wellness_partial(uid, day).await?;
+        repo.upsert_wellness_partial(ctx.uid, day).await?;
     }
 
     let mut today_eval = None;
@@ -345,25 +343,42 @@ async fn seed_wellness_and_readiness(
             sensitivity: RecoverySensitivity::Balanced,
             target_sleep_sec: switchback_engine::DEFAULT_TARGET_SLEEP_SEC,
         });
-        let snap = build_readiness_snapshot(&eval, now);
-        repo.update_wellness_readiness(uid, day.date, day.total_daily_tss, &snap, now)
-            .await?;
-        if day.date == today || today_eval.is_none() {
+        let snap = build_readiness_snapshot(&eval, ctx.now);
+        repo.update_wellness_readiness(
+            ctx.uid,
+            &crate::features::telemetry::UpdateWellnessReadinessInput {
+                date: day.date,
+                total_daily_tss: day.total_daily_tss,
+                readiness: &snap,
+                updated_at: ctx.now,
+            },
+        )
+        .await?;
+        if day.date == ctx.today || today_eval.is_none() {
             today_eval = Some(eval);
         }
     }
     today_eval.ok_or_else(|| anyhow::anyhow!("seed wellness history was empty"))
 }
 
-async fn seed_zones_and_benchmarks(
-    uid: &UserId,
-    repo: &dyn TelemetryRepo,
-    wellness: &[switchback_domain::DailyWellness],
-    activities: &[Activity],
-    cycling_streams: &[(Vec<Option<i64>>, i64)],
-    today_eval: &ReadinessEvaluation,
-    now: chrono::DateTime<Utc>,
-) -> Result<(), anyhow::Error> {
+struct SeedZonesInput<'a> {
+    ctx: &'a SeedContext<'a>,
+    repo: &'a dyn TelemetryRepo,
+    wellness: &'a [switchback_domain::DailyWellness],
+    activities: &'a [Activity],
+    cycling_streams: &'a [(Vec<Option<i64>>, i64)],
+    today_eval: &'a ReadinessEvaluation,
+}
+
+async fn seed_zones_and_benchmarks(input: &SeedZonesInput<'_>) -> Result<(), anyhow::Error> {
+    let SeedZonesInput {
+        ctx,
+        repo,
+        wellness,
+        activities,
+        cycling_streams,
+        today_eval,
+    } = *input;
     let today = today_eval.date;
     let cyc_refs: Vec<(&[Option<i64>], i64)> = cycling_streams
         .iter()
@@ -398,9 +413,9 @@ async fn seed_zones_and_benchmarks(
         critical_swim_speed_sec_per_100m: Some(106.0),
         hr_zones: default_hr_zones(192),
         power_zones: default_power_zones(ftp_watts.unwrap_or(268)),
-        updated_at: now,
+        updated_at: ctx.now,
     };
-    repo.upsert_physio_zones(uid, &zones).await?;
+    repo.upsert_physio_zones(ctx.uid, &zones).await?;
 
     let vo2_points: Vec<(NaiveDate, f64)> = wellness
         .iter()
@@ -414,78 +429,86 @@ async fn seed_zones_and_benchmarks(
     let swim_bench = derive_swimming_benchmarks(Some(106.0), activities);
     let general_bench =
         derive_general_health_benchmarks(&vo2_points, &hrv_values, activities, today);
-    let snaps = build_benchmark_snapshots(
-        today,
-        run_bench.as_ref(),
-        &cyc_bench,
-        &swim_bench,
-        &general_bench,
-        now,
-    );
-    repo.upsert_benchmarks(uid, &snaps).await?;
+    let snaps = build_benchmark_snapshots(&switchback_engine::BenchmarkSnapshotInput {
+        recorded_date: today,
+        running: run_bench.as_ref(),
+        cycling: &cyc_bench,
+        swimming: &swim_bench,
+        health: &general_bench,
+        computed_at: ctx.now,
+    });
+    repo.upsert_benchmarks(ctx.uid, &snaps).await?;
     Ok(())
 }
 
-fn build_flagship_stream_chunk(activity_id: ActivityId) -> StreamChunk {
-    let sample_count = 120usize;
-    let mut t_s = Vec::with_capacity(sample_count);
-    let mut hr_bpm = Vec::with_capacity(sample_count);
-    let mut power_w = Vec::with_capacity(sample_count);
-    let mut cadence = Vec::with_capacity(sample_count);
-    let mut speed_mps = Vec::with_capacity(sample_count);
-    let mut altitude_m = Vec::with_capacity(sample_count);
-    let mut lat_deg = Vec::with_capacity(sample_count);
-    let mut lng_deg = Vec::with_capacity(sample_count);
-    let mut temp_c = Vec::with_capacity(sample_count);
-    for idx in 0..sample_count {
-        let i = i64::try_from(idx).unwrap_or(0);
-        #[allow(clippy::cast_precision_loss)] // ALLOW: Deterministic sample index waveform.
-        let f = idx as f64;
-        t_s.push(i * 26);
-        hr_bpm.push(Some(124 + (i * 48 / 120) + ((i % 9) - 4)));
-        power_w.push(Some(245 + (i * 95 / 120) + ((i % 7) * 6)));
-        cadence.push(Some(170.0 + (f / 20.0)));
-        speed_mps.push(Some(2.95 + (f / 180.0)));
-        altitude_m.push(Some(1630.0 + (f * 0.8)));
-        lat_deg.push(Some(39.9812 + (f * 0.0001)));
-        lng_deg.push(Some(-105.2705 - (f * 0.0001)));
-        temp_c.push(Some(6.5 - (f * 0.005)));
-    }
+fn finalize_seed_stream_chunk(
+    activity_id: ActivityId,
+    end_offset_sec: i64,
+    resolution: &str,
+    series: StreamSeries,
+) -> StreamChunk {
+    let sample_count = i64::try_from(series.t_s.len()).unwrap_or(0);
     StreamChunk {
         id: "chunk_0000".to_owned(),
         activity_id,
         chunk_index: 0,
         start_offset_sec: 0,
-        end_offset_sec: 3094,
-        sample_count: i64::try_from(sample_count).unwrap_or(120),
-        resolution: "5s".to_owned(),
-        series: StreamSeries {
-            t_s,
-            hr_bpm,
-            power_w,
-            cadence,
-            speed_mps,
-            altitude_m,
-            lat_deg,
-            lng_deg,
-            temp_c,
-        },
+        end_offset_sec,
+        sample_count,
+        resolution: resolution.to_owned(),
+        series,
     }
+}
+
+fn build_flagship_stream_chunk(activity_id: ActivityId) -> StreamChunk {
+    let sample_count = 120usize;
+    let mut series = StreamSeries {
+        t_s: Vec::with_capacity(sample_count),
+        hr_bpm: Vec::with_capacity(sample_count),
+        power_w: Vec::with_capacity(sample_count),
+        cadence: Vec::with_capacity(sample_count),
+        speed_mps: Vec::with_capacity(sample_count),
+        altitude_m: Vec::with_capacity(sample_count),
+        lat_deg: Vec::with_capacity(sample_count),
+        lng_deg: Vec::with_capacity(sample_count),
+        temp_c: Vec::with_capacity(sample_count),
+    };
+    for idx in 0..sample_count {
+        let i = i64::try_from(idx).unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)] // ALLOW: Deterministic sample index waveform.
+        let f = idx as f64;
+        series.t_s.push(i * 26);
+        series
+            .hr_bpm
+            .push(Some(124 + (i * 48 / 120) + ((i % 9) - 4)));
+        series
+            .power_w
+            .push(Some(245 + (i * 95 / 120) + ((i % 7) * 6)));
+        series.cadence.push(Some(170.0 + (f / 20.0)));
+        series.speed_mps.push(Some(2.95 + (f / 180.0)));
+        series.altitude_m.push(Some(1630.0 + (f * 0.8)));
+        series.lat_deg.push(Some(39.9812 + (f * 0.0001)));
+        series.lng_deg.push(Some(-105.2705 - (f * 0.0001)));
+        series.temp_c.push(Some(6.5 - (f * 0.005)));
+    }
+    finalize_seed_stream_chunk(activity_id, 3094, "5s", series)
 }
 
 fn build_cycling_power_stream_chunk(activity_id: ActivityId) -> StreamChunk {
     // 121 samples at 30s intervals = 3600s (60m), ensuring all 5 power curve buckets
     // (5s: 580W, 1m: 405W, 5m: 325W, 20m: 282W -> FTP 268W / 3.70 W/kg, 60m: 235W).
     let sample_count = 121usize;
-    let mut t_s = Vec::with_capacity(sample_count);
-    let mut hr_bpm = Vec::with_capacity(sample_count);
-    let mut power_w = Vec::with_capacity(sample_count);
-    let mut cadence = Vec::with_capacity(sample_count);
-    let mut speed_mps = Vec::with_capacity(sample_count);
-    let mut altitude_m = Vec::with_capacity(sample_count);
-    let mut lat_deg = Vec::with_capacity(sample_count);
-    let mut lng_deg = Vec::with_capacity(sample_count);
-    let mut temp_c = Vec::with_capacity(sample_count);
+    let mut series = StreamSeries {
+        t_s: Vec::with_capacity(sample_count),
+        hr_bpm: Vec::with_capacity(sample_count),
+        power_w: Vec::with_capacity(sample_count),
+        cadence: Vec::with_capacity(sample_count),
+        speed_mps: Vec::with_capacity(sample_count),
+        altitude_m: Vec::with_capacity(sample_count),
+        lat_deg: Vec::with_capacity(sample_count),
+        lng_deg: Vec::with_capacity(sample_count),
+        temp_c: Vec::with_capacity(sample_count),
+    };
     for idx in 0..sample_count {
         let i = i64::try_from(idx).unwrap_or(0);
         #[allow(clippy::cast_precision_loss)] // ALLOW: Deterministic sample index waveform.
@@ -497,36 +520,19 @@ fn build_cycling_power_stream_chunk(activity_id: ActivityId) -> StreamChunk {
             10..40 => 268,
             _ => 211,
         };
-        t_s.push(i * 30);
-        hr_bpm.push(Some(142 + (i * 22 / 120) - (i / 60 * 6)));
-        power_w.push(Some(watts));
-        cadence.push(Some(88.0 + ((f % 5.0) - 2.0)));
-        speed_mps.push(Some(8.6 + (f / 200.0)));
-        altitude_m.push(Some(1615.0 + (f * 1.1)));
-        lat_deg.push(Some(40.0150 + (f * 0.0005)));
-        lng_deg.push(Some(-105.2705 - (f * 0.0003)));
-        temp_c.push(Some(11.0 + (f * 0.01)));
+        series.t_s.push(i * 30);
+        series
+            .hr_bpm
+            .push(Some(142 + (i * 22 / 120) - (i / 60 * 6)));
+        series.power_w.push(Some(watts));
+        series.cadence.push(Some(88.0 + ((f % 5.0) - 2.0)));
+        series.speed_mps.push(Some(8.6 + (f / 200.0)));
+        series.altitude_m.push(Some(1615.0 + (f * 1.1)));
+        series.lat_deg.push(Some(40.0150 + (f * 0.0005)));
+        series.lng_deg.push(Some(-105.2705 - (f * 0.0003)));
+        series.temp_c.push(Some(11.0 + (f * 0.01)));
     }
-    StreamChunk {
-        id: "chunk_0000".to_owned(),
-        activity_id,
-        chunk_index: 0,
-        start_offset_sec: 0,
-        end_offset_sec: 3600,
-        sample_count: i64::try_from(sample_count).unwrap_or(121),
-        resolution: "30s".to_owned(),
-        series: StreamSeries {
-            t_s,
-            hr_bpm,
-            power_w,
-            cadence,
-            speed_mps,
-            altitude_m,
-            lat_deg,
-            lng_deg,
-            temp_c,
-        },
-    }
+    finalize_seed_stream_chunk(activity_id, 3600, "30s", series)
 }
 
 async fn seed_plans_and_workouts(
@@ -570,15 +576,27 @@ async fn seed_plans_and_workouts(
     seed_supporting_plan(uid, repo, activities, today, now).await
 }
 
-fn match_past_activities_to_workouts(
-    plan_id: &PlanId,
+struct MatchActivitiesParams<'a> {
+    plan_id: &'a PlanId,
     priority: PlanPriority,
     sport: SportCategory,
-    activities: &mut [Activity],
     today: NaiveDate,
     now: chrono::DateTime<Utc>,
-    workout_ids: &[&str],
+    workout_ids: &'a [&'a str],
+}
+
+fn match_past_activities_to_workouts(
+    params: &MatchActivitiesParams<'_>,
+    activities: &mut [Activity],
 ) -> Result<Vec<PlannedWorkout>, anyhow::Error> {
+    let MatchActivitiesParams {
+        plan_id,
+        priority,
+        sport,
+        today,
+        now,
+        workout_ids,
+    } = *params;
     let mut candidate_indices: Vec<usize> = activities
         .iter()
         .enumerate()
@@ -652,13 +670,15 @@ fn build_primary_workouts(
     now: chrono::DateTime<Utc>,
 ) -> Result<Vec<PlannedWorkout>, anyhow::Error> {
     let mut workouts = match_past_activities_to_workouts(
-        primary_id,
-        PlanPriority::Primary,
-        SportCategory::Running,
+        &MatchActivitiesParams {
+            plan_id: primary_id,
+            priority: PlanPriority::Primary,
+            sport: SportCategory::Running,
+            today,
+            now,
+            workout_ids: &["sess-044", "sess-043", "sess-042"],
+        },
         activities,
-        today,
-        now,
-        &["sess-044", "sess-043", "sess-042"],
     )?;
     let primary_id = primary_id.clone();
     workouts.extend(vec![
@@ -744,13 +764,15 @@ async fn seed_supporting_plan(
 ) -> Result<(), anyhow::Error> {
     let supporting_id = PlanId::new(SEED_SUPPORTING_PLAN_ID)?;
     let mut supporting_workouts = match_past_activities_to_workouts(
-        &supporting_id,
-        PlanPriority::Supporting,
-        SportCategory::Strength,
+        &MatchActivitiesParams {
+            plan_id: &supporting_id,
+            priority: PlanPriority::Supporting,
+            sport: SportCategory::Strength,
+            today,
+            now,
+            workout_ids: &["sess-str-042", "sess-str-041"],
+        },
         activities,
-        today,
-        now,
-        &["sess-str-042", "sess-str-041"],
     )?;
     supporting_workouts.push(PlannedWorkout {
         id: WorkoutId::new(SEED_SESSION_SUPPORTING_TODAY)?,
@@ -861,13 +883,12 @@ fn format_seed_readiness_brief(
 }
 
 async fn seed_proposal(
-    uid: &UserId,
+    ctx: &SeedContext<'_>,
     repo: &dyn ProposalsRepo,
     today_eval: &ReadinessEvaluation,
     evt: &LifeEvent,
-    today: NaiveDate,
-    now: chrono::DateTime<Utc>,
 ) -> Result<(), anyhow::Error> {
+    let SeedContext { uid, today, now } = *ctx;
     let primary_plan_id = PlanId::new(SEED_PRIMARY_PLAN_ID)?;
     let supporting_plan_id = PlanId::new(SEED_SUPPORTING_PLAN_ID)?;
     let prop_id = ProposalId::new(SEED_PROPOSAL_ID)?;

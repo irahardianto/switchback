@@ -208,7 +208,7 @@ pub fn estimate_cost_micro_usd(
 
 /// Converts integer micro-USD into USD floating-point for display formatting only.
 #[must_use]
-#[allow(clippy::cast_precision_loss)] // Display-only conversion; persisted math stays integer i64.
+#[allow(clippy::cast_precision_loss)] // ALLOW: display-only; persisted math stays integer i64.
 pub fn micro_usd_to_usd(micro_usd: i64) -> f64 {
     (micro_usd as f64) / (MICRO_USD_PER_USD as f64)
 }
@@ -284,106 +284,53 @@ mod tests {
     }
 
     #[test]
-    fn test_pricing_for_openrouter_and_gemini_variants() {
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-3.8-flash"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-3.6-flash"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-helium"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-4-hydrogen"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-4-neon"),
-            ModelPricing::new(3_000_000, 15_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-4-carbon"),
-            ModelPricing::new(4_000_000, 20_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-4-argon"),
-            ModelPricing::new(4_000_000, 20_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-3.1-flash-lite"),
-            ModelPricing::new(250_000, 1_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-2.5-flash-lite"),
-            ModelPricing::new(100_000, 400_000)
-        );
-        assert_eq!(
-            pricing_for_model("gemini", "gemini-3.5-flash-lite"),
-            ModelPricing::new(300_000, 2_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "deepseek/deepseek-v4.1-flash-1214"),
-            ModelPricing::new(150_000, 600_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "deepseek/deepseek-v4-pro"),
-            ModelPricing::new(1_320_000, 3_960_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "minimax/minimax-m3.1-flash"),
-            ModelPricing::new(150_000, 600_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "minimax/minimax-m4"),
-            ModelPricing::new(800_000, 3_100_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "anthropic/claude-haiku-5"),
-            ModelPricing::new(100_000, 500_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "anthropic/claude-sonnet-4"),
-            ModelPricing::new(3_000_000, 15_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "openai/gpt-5.6-luna"),
-            ModelPricing::new(200_000, 1_200_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "openai/gpt-4o-mini"),
-            ModelPricing::new(150_000, 600_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "qwen/qwen4-35b"),
-            ModelPricing::new(20_000, 150_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-3.5-flash-lite"),
-            ModelPricing::new(300_000, 2_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-helium"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-4-hydrogen"),
-            ModelPricing::new(1_500_000, 7_500_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-4-neon"),
-            ModelPricing::new(3_000_000, 15_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-4-carbon"),
-            ModelPricing::new(4_000_000, 20_000_000)
-        );
-        assert_eq!(
-            pricing_for_model("openrouter", "google/gemini-4-argon"),
-            ModelPricing::new(4_000_000, 20_000_000)
-        );
+    fn test_pricing_for_gemini_variants() {
+        let cases = [
+            ("gemini-3.8-flash", 1_500_000, 7_500_000),
+            ("gemini-3.6-flash", 1_500_000, 7_500_000),
+            ("gemini-helium", 1_500_000, 7_500_000),
+            ("gemini-4-hydrogen", 1_500_000, 7_500_000),
+            ("gemini-4-neon", 3_000_000, 15_000_000),
+            ("gemini-4-carbon", 4_000_000, 20_000_000),
+            ("gemini-4-argon", 4_000_000, 20_000_000),
+            ("gemini-3.1-flash-lite", 250_000, 1_500_000),
+            ("gemini-2.5-flash-lite", 100_000, 400_000),
+            ("gemini-3.5-flash-lite", 300_000, 2_500_000),
+        ];
+        for (model, input_rate, output_rate) in cases {
+            assert_eq!(
+                pricing_for_model("gemini", model),
+                ModelPricing::new(input_rate, output_rate),
+                "unexpected gemini pricing for {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pricing_for_openrouter_variants() {
+        let cases = [
+            ("deepseek/deepseek-v4.1-flash-1214", 150_000, 600_000),
+            ("deepseek/deepseek-v4-pro", 1_320_000, 3_960_000),
+            ("minimax/minimax-m3.1-flash", 150_000, 600_000),
+            ("minimax/minimax-m4", 800_000, 3_100_000),
+            ("anthropic/claude-haiku-5", 100_000, 500_000),
+            ("anthropic/claude-sonnet-4", 3_000_000, 15_000_000),
+            ("openai/gpt-5.6-luna", 200_000, 1_200_000),
+            ("openai/gpt-4o-mini", 150_000, 600_000),
+            ("qwen/qwen4-35b", 20_000, 150_000),
+            ("google/gemini-3.5-flash-lite", 300_000, 2_500_000),
+            ("google/gemini-helium", 1_500_000, 7_500_000),
+            ("google/gemini-4-hydrogen", 1_500_000, 7_500_000),
+            ("google/gemini-4-neon", 3_000_000, 15_000_000),
+            ("google/gemini-4-carbon", 4_000_000, 20_000_000),
+            ("google/gemini-4-argon", 4_000_000, 20_000_000),
+        ];
+        for (model, input_rate, output_rate) in cases {
+            assert_eq!(
+                pricing_for_model("openrouter", model),
+                ModelPricing::new(input_rate, output_rate),
+                "unexpected openrouter pricing for {model}"
+            );
+        }
     }
 }

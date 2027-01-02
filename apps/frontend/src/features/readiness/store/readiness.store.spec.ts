@@ -115,4 +115,75 @@ describe('useReadinessStore', () => {
     expect(store.errorOverview).toBeNull();
     expect(store.errorTrends).toBe('Telemetry store unreachable.');
   });
+
+  it('exposes status tone, labels, computed wellness series, and skips redundant window reload', async () => {
+    const { readinessStatusLabel, readinessStatusToTone } = await import('./readiness.store');
+    expect(readinessStatusToTone('balanced')).toBe('ready');
+    expect(readinessStatusToTone('caution')).toBe('caution');
+    expect(readinessStatusToTone('overreaching')).toBe('rest');
+    expect(readinessStatusToTone('insufficient_data')).toBe('neutral');
+    expect(readinessStatusLabel('balanced')).toBe('Ready');
+    expect(readinessStatusLabel('caution')).toBe('Caution');
+    expect(readinessStatusLabel('overreaching')).toBe('Rest');
+    expect(readinessStatusLabel('insufficient_data')).toBe('Insufficient Data');
+
+    const mockApi = createMockReadinessApi();
+    const trendsSpy = vi.spyOn(mockApi, 'getTrends');
+    const { store } = setupStore(mockApi);
+
+    expect(store.statusTone).toBe('neutral');
+    expect(store.latestWellness).toBeNull();
+    expect(store.isLoading).toBe(false);
+
+    await store.loadAll(30);
+    expect(store.statusTone).toBe('caution');
+    expect(store.latestWellness).not.toBeNull();
+    expect(store.sleepMinutesSeries.length).toBeGreaterThan(0);
+    expect(store.bodyBatterySeries.length).toBeGreaterThan(0);
+    expect(store.stressSeries.length).toBeGreaterThan(0);
+    expect(store.spo2Series.length).toBeGreaterThan(0);
+
+    const callsBefore = trendsSpy.mock.calls.length;
+    await store.setWindowDays(30);
+    expect(trendsSpy).toHaveBeenCalledTimes(callsBefore);
+  });
+
+  it('surfaces errors across overview, wellness, life events, and life-event mutations', async () => {
+    const mockApi = createMockReadinessApi();
+    vi.spyOn(mockApi, 'getOverview').mockRejectedValueOnce(new Error('Overview down'));
+    vi.spyOn(mockApi, 'getWellness').mockRejectedValueOnce('raw string failure');
+    vi.spyOn(mockApi, 'listLifeEvents').mockRejectedValueOnce(new Error('Events down'));
+    vi.spyOn(mockApi, 'createLifeEvent').mockRejectedValueOnce(new Error('Create failed'));
+    vi.spyOn(mockApi, 'updateLifeEvent').mockRejectedValueOnce(new Error('Update failed'));
+    vi.spyOn(mockApi, 'deleteLifeEvent').mockRejectedValueOnce(new Error('Delete failed'));
+
+    const { store } = setupStore(mockApi);
+    await store.loadOverview();
+    expect(store.errorOverview).toBe('Overview down');
+
+    await store.loadWellness(7);
+    expect(store.errorWellness).toBe('Unable to load wellness history.');
+
+    await store.loadLifeEvents();
+    expect(store.errorLifeEvents).toBe('Events down');
+
+    await expect(
+      store.createLifeEvent({
+        kind: 'illness',
+        title: 'Cold',
+        start_date: '2026-12-30',
+        severity: 'low',
+        evaluate_proposals: false,
+      }),
+    ).rejects.toThrow('Create failed');
+    expect(store.errorLifeEvents).toBe('Create failed');
+
+    await expect(store.updateLifeEvent('evt-1', { title: 'Updated' })).rejects.toThrow(
+      'Update failed',
+    );
+    expect(store.errorLifeEvents).toBe('Update failed');
+
+    await expect(store.deleteLifeEvent('evt-1')).rejects.toThrow('Delete failed');
+    expect(store.errorLifeEvents).toBe('Delete failed');
+  });
 });

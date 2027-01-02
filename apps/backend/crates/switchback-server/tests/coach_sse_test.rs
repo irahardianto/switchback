@@ -57,11 +57,13 @@ async fn test_coach_conversations_crud_and_pre_stream_validation() {
     // Pre-stream validation: blank content -> 422 problem+json
     let (blank_status, blank_headers, blank_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        &format!("/api/v1/coach/conversations/{conv_id}/messages"),
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({ "content": "   " }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: &format!("/api/v1/coach/conversations/{conv_id}/messages"),
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "content": "   " }),
+        },
     )
     .await;
     common::assert_problem_json(
@@ -74,11 +76,13 @@ async fn test_coach_conversations_crud_and_pre_stream_validation() {
     // Pre-stream validation: unknown conversation -> 404 problem+json
     let (missing_status, missing_headers, missing_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/coach/conversations/unknown-conv-999/messages",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({ "content": "Hello coach" }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/coach/conversations/unknown-conv-999/messages",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "content": "Hello coach" }),
+        },
     )
     .await;
     common::assert_problem_json(
@@ -227,11 +231,13 @@ async fn test_coach_sse_stream_headers_event_order_and_inline_proposal_accept() 
 
     let (repeat_status, repeat_headers, repeat_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        &format!("/api/v1/coach/conversations/{conv_id}/proposals/{proposal_id}/accept"),
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({}),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: &format!("/api/v1/coach/conversations/{conv_id}/proposals/{proposal_id}/accept"),
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({}),
+        },
     )
     .await;
     common::assert_problem_json(
@@ -261,11 +267,13 @@ async fn test_coach_inline_proposal_dismiss_and_repeat_conflict() {
 
     let (sse_status, _, sse_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        &format!("/api/v1/coach/conversations/{conv_id}/messages"),
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({ "content": "Can you swap today's threshold run?" }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: &format!("/api/v1/coach/conversations/{conv_id}/messages"),
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "content": "Can you swap today's threshold run?" }),
+        },
     )
     .await;
     assert_eq!(sse_status, StatusCode::OK);
@@ -289,11 +297,13 @@ async fn test_coach_inline_proposal_dismiss_and_repeat_conflict() {
 
     let (repeat_status, repeat_headers, repeat_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        &format!("/api/v1/coach/conversations/{conv_id}/proposals/{proposal_id}/dismiss"),
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({}),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: &format!("/api/v1/coach/conversations/{conv_id}/proposals/{proposal_id}/dismiss"),
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({}),
+        },
     )
     .await;
     common::assert_problem_json(

@@ -493,31 +493,34 @@ mod tests {
         }
     }
 
-    fn test_workout(
-        id: &str,
-        plan_id: &str,
+    #[derive(Clone, Copy)]
+    struct TestWorkoutSpec<'a> {
+        id: &'a str,
+        plan_id: &'a str,
         priority: PlanPriority,
         sport: SportCategory,
         date: NaiveDate,
         duration_sec: i64,
         tss: f64,
-    ) -> PlannedWorkout {
+    }
+
+    fn test_workout(spec: TestWorkoutSpec<'_>) -> PlannedWorkout {
         let now = Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap();
         PlannedWorkout {
-            id: WorkoutId::new(id).unwrap(),
-            plan_id: PlanId::new(plan_id).unwrap(),
-            plan_priority: priority,
-            date,
+            id: WorkoutId::new(spec.id).unwrap(),
+            plan_id: PlanId::new(spec.plan_id).unwrap(),
+            plan_priority: spec.priority,
+            date: spec.date,
             sort_order: 0,
             title: "Planned".to_owned(),
             description: String::new(),
-            sport_category: sport,
+            sport_category: spec.sport,
             workout_type: WorkoutType::Threshold,
             intensity: WorkoutIntensity::Threshold,
             status: WorkoutStatus::Scheduled,
-            planned_duration_sec: duration_sec,
+            planned_duration_sec: spec.duration_sec,
             planned_distance_m: None,
-            planned_tss: tss,
+            planned_tss: spec.tss,
             matched_activity_id: None,
             actual_duration_sec: None,
             actual_tss: None,
@@ -538,33 +541,33 @@ mod tests {
             test_activity("a-swim", SportCategory::Swimming, d0, 1800, 30.0),
         ];
         let workouts = vec![
-            test_workout(
-                "w-run-1",
-                "plan-hm",
-                PlanPriority::Primary,
-                SportCategory::Running,
-                d0,
-                3600,
-                60.0,
-            ),
-            test_workout(
-                "w-run-2",
-                "plan-hm",
-                PlanPriority::Primary,
-                SportCategory::Running,
-                d1,
-                3600,
-                60.0,
-            ),
-            test_workout(
-                "w-bike",
-                "plan-bike",
-                PlanPriority::Supporting,
-                SportCategory::Cycling,
-                d0,
-                3600,
-                60.0,
-            ),
+            test_workout(TestWorkoutSpec {
+                id: "w-run-1",
+                plan_id: "plan-hm",
+                priority: PlanPriority::Primary,
+                sport: SportCategory::Running,
+                date: d0,
+                duration_sec: 3600,
+                tss: 60.0,
+            }),
+            test_workout(TestWorkoutSpec {
+                id: "w-run-2",
+                plan_id: "plan-hm",
+                priority: PlanPriority::Primary,
+                sport: SportCategory::Running,
+                date: d1,
+                duration_sec: 3600,
+                tss: 60.0,
+            }),
+            test_workout(TestWorkoutSpec {
+                id: "w-bike",
+                plan_id: "plan-bike",
+                priority: PlanPriority::Supporting,
+                sport: SportCategory::Cycling,
+                date: d0,
+                duration_sec: 3600,
+                tss: 60.0,
+            }),
         ];
 
         let matches = match_activities_to_workouts(&activities, &workouts, MatchConfig::default());
@@ -589,27 +592,27 @@ mod tests {
     fn test_score_activity_match_rejects_rest_and_out_of_window() {
         let d0 = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
         let activity = test_activity("a1", SportCategory::Running, d0, 3600, 60.0);
-        let mut rest = test_workout(
-            "w-rest",
-            "p1",
-            PlanPriority::Primary,
-            SportCategory::Running,
-            d0,
-            0,
-            0.0,
-        );
+        let mut rest = test_workout(TestWorkoutSpec {
+            id: "w-rest",
+            plan_id: "p1",
+            priority: PlanPriority::Primary,
+            sport: SportCategory::Running,
+            date: d0,
+            duration_sec: 0,
+            tss: 0.0,
+        });
         rest.status = WorkoutStatus::Rest;
         assert!(score_activity_match(&activity, &rest, MatchConfig::default()).is_none());
 
-        let far = test_workout(
-            "w-far",
-            "p1",
-            PlanPriority::Primary,
-            SportCategory::Running,
-            d0 + Duration::days(5),
-            3600,
-            60.0,
-        );
+        let far = test_workout(TestWorkoutSpec {
+            id: "w-far",
+            plan_id: "p1",
+            priority: PlanPriority::Primary,
+            sport: SportCategory::Running,
+            date: d0 + Duration::days(5),
+            duration_sec: 3600,
+            tss: 60.0,
+        });
         assert!(score_activity_match(&activity, &far, MatchConfig::default()).is_none());
     }
 
@@ -617,24 +620,24 @@ mod tests {
     fn test_scale_recovery_budget_trims_supporting_before_primary() {
         let d0 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         let workouts = vec![
-            test_workout(
-                "w-primary",
-                "plan-hm",
-                PlanPriority::Primary,
-                SportCategory::Running,
-                d0,
-                3600,
-                60.0,
-            ),
-            test_workout(
-                "w-supporting",
-                "plan-strength",
-                PlanPriority::Supporting,
-                SportCategory::Strength,
-                d0,
-                3600,
-                40.0,
-            ),
+            test_workout(TestWorkoutSpec {
+                id: "w-primary",
+                plan_id: "plan-hm",
+                priority: PlanPriority::Primary,
+                sport: SportCategory::Running,
+                date: d0,
+                duration_sec: 3600,
+                tss: 60.0,
+            }),
+            test_workout(TestWorkoutSpec {
+                id: "w-supporting",
+                plan_id: "plan-strength",
+                priority: PlanPriority::Supporting,
+                sport: SportCategory::Strength,
+                date: d0,
+                duration_sec: 3600,
+                tss: 40.0,
+            }),
         ];
 
         // Caution scales 100 base budget -> 75 effective; excess is 25, absorbed wholly by supporting.
@@ -657,15 +660,15 @@ mod tests {
     #[test]
     fn test_scale_recovery_budget_ready_with_high_acwr_applies_modest_trim() {
         let d0 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
-        let workouts = vec![test_workout(
-            "w-primary",
-            "plan-hm",
-            PlanPriority::Primary,
-            SportCategory::Running,
-            d0,
-            3600,
-            100.0,
-        )];
+        let workouts = vec![test_workout(TestWorkoutSpec {
+            id: "w-primary",
+            plan_id: "plan-hm",
+            priority: PlanPriority::Primary,
+            sport: SportCategory::Running,
+            date: d0,
+            duration_sec: 3600,
+            tss: 100.0,
+        })];
         let plan = scale_recovery_budget(100.0, ReadinessBand::Ready, Some(1.35), &workouts);
         assert!((plan.effective_budget_tss - 90.0).abs() < 1e-6);
         assert!((plan.primary_reduction_tss - 10.0).abs() < 1e-6);

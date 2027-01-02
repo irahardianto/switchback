@@ -120,23 +120,17 @@ const visibleBenchmarks = computed<
     .map((item) => ({ item, termId: resolveBenchmarkTermId(item) }));
 });
 
+const BENCHMARK_VALUE_FORMATTERS: Readonly<Record<string, (value: number) => string>> = {
+  'sec/100m': formatSwimPace,
+  sec: formatDuration,
+  vdot: (value) => value.toFixed(1),
+  idx: (value) => value.toFixed(2),
+  'W/kg': (value) => `${value.toFixed(2)} W/kg`,
+};
+
 function formatBenchmarkValue(value: number, unit: string): string {
-  if (unit === 'sec/100m') {
-    return formatSwimPace(value);
-  }
-  if (unit === 'sec') {
-    return formatDuration(value);
-  }
-  if (unit === 'vdot') {
-    return value.toFixed(1);
-  }
-  if (unit === 'idx') {
-    return value.toFixed(2);
-  }
-  if (unit === 'W/kg') {
-    return `${value.toFixed(2)} ${unit}`;
-  }
-  return `${Math.round(value)} ${unit}`;
+  const formatter = BENCHMARK_VALUE_FORMATTERS[unit];
+  return formatter ? formatter(value) : `${Math.round(value)} ${unit}`;
 }
 
 function formatTrend(trend: number | null, unit: string): string | null {
@@ -153,16 +147,28 @@ function formatTrend(trend: number | null, unit: string): string | null {
   return `${sign}${Math.round(trend)} ${unit}`;
 }
 
+interface BenchmarkTermRule {
+  readonly termId: GlossaryTermId;
+  readonly unit?: string;
+  readonly pattern: RegExp;
+}
+
+const BENCHMARK_TERM_RULES: readonly BenchmarkTermRule[] = [
+  { termId: 'vdot', unit: 'vdot', pattern: /\bvdot\b/ },
+  { termId: 'ftp', pattern: /\bftp\b/ },
+  { termId: 'css', unit: 'sec/100m', pattern: /\bcss\b/ },
+  { termId: 'vo2-max', pattern: /\bvo2\b/ },
+  { termId: 'hrv', pattern: /\bhrv\b/ },
+  { termId: 'hr-zones', pattern: /\bzone\s*2\b/ },
+];
+
 function resolveBenchmarkTermId(item: PlanBenchmarkItem): GlossaryTermId | null {
   const label = item.label.toLowerCase();
   const unit = item.unit.toLowerCase();
-  if (unit === 'vdot' || /\bvdot\b/.test(label)) return 'vdot';
-  if (/\bftp\b/.test(label)) return 'ftp';
-  if (unit === 'sec/100m' || /\bcss\b/.test(label)) return 'css';
-  if (/\bvo2\b/.test(label)) return 'vo2-max';
-  if (/\bhrv\b/.test(label)) return 'hrv';
-  if (/\bzone\s*2\b/.test(label)) return 'hr-zones';
-  return null;
+  const match = BENCHMARK_TERM_RULES.find(
+    (rule) => (rule.unit !== undefined && rule.unit === unit) || rule.pattern.test(label),
+  );
+  return match?.termId ?? null;
 }
 </script>
 

@@ -13,6 +13,8 @@
 
 <p>
   <a href="https://github.com/irahardianto/switchback/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/irahardianto/switchback/ci.yml?branch=main&style=flat-square&label=CI&labelColor=182026" /></a>
+  <a href="https://qlty.sh/gh/irahardianto/projects/switchback"><img alt="Maintainability" src="https://qlty.sh/gh/irahardianto/projects/switchback/maintainability.svg" /></a>
+  <a href="https://qlty.sh/gh/irahardianto/projects/switchback"><img alt="Code Coverage" src="https://qlty.sh/gh/irahardianto/projects/switchback/coverage.svg" /></a>
   <a href="./LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/License-AGPL--3.0-1F5E4B?style=flat-square&labelColor=182026" /></a>
   <a href="./apps/backend/Cargo.toml"><img alt="Rust 2024 + Axum 0.8" src="https://img.shields.io/badge/Rust_2024-Axum_0.8-1F5E4B?style=flat-square&labelColor=182026" /></a>
   <a href="./apps/frontend/package.json"><img alt="Vue 3 + TypeScript" src="https://img.shields.io/badge/Vue_3-TypeScript-1F5E4B?style=flat-square&labelColor=182026" /></a>
@@ -144,7 +146,7 @@ Read the full specification in [`docs/design-spec.md`](./docs/design-spec.md) an
 
 **Prerequisites:** Rust `1.97+` (Edition `2024`, CI uses `1.98.1`), Node `22+` (CI uses `24`), `pnpm 10+` (CI uses `12`), and optional Docker + Docker Compose for local emulators and tracing.
 
-**Environment templates:** Root [`.env.example`](./.env.example) documents all **35 backend variables** (plus commented Option 2 overrides). [`apps/frontend/.env.example`](./apps/frontend/.env.example) seeds the **7 validated frontend variables** parsed by [`apps/frontend/src/lib/env.ts`](./apps/frontend/src/lib/env.ts) (plus a `VITE_DEV_AUTH_BYPASS` placeholder).
+**Environment templates:** Root [`.env.example`](./.env.example) documents all **35 backend variables** (plus commented Option 2 overrides). [`apps/frontend/.env.example`](./apps/frontend/.env.example) seeds the **8 validated frontend variables** parsed by [`apps/frontend/src/lib/env.ts`](./apps/frontend/src/lib/env.ts) (plus a `VITE_DEV_AUTH_BYPASS` placeholder).
 
 <details open>
 <summary><strong>Option 1: Zero-credential local dev (in-memory, $0)</strong></summary>

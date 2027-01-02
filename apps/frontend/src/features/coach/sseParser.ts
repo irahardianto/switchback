@@ -1,3 +1,4 @@
+import type { z } from 'zod';
 import type { SseEvent } from '@/lib/apiClient';
 import {
   SseDeltaPayloadSchema,
@@ -43,105 +44,148 @@ function buildFrame(
   };
 }
 
-/**
- * Creates a stateful incremental SSE frame parser that handles arbitrary chunk splits
- * (including split `\r\n`, multi-line `data:` blocks, comments, and trailing EOF).
- */
-export function createSseFrameParser(): SseFrameParser {
-  let buffer = '';
-  let currentEvent = '';
-  let currentId: string | undefined;
-  let dataLines: string[] = [];
+class IncrementalSseFrameParser implements SseFrameParser {
+  private buffer = '';
+  private currentEvent = '';
+  private currentId: string | undefined;
+  private dataLines: string[] = [];
 
-  function processLine(line: string, out: SseEvent[]): void {
-    if (line === '') {
-      const frame = buildFrame(currentEvent, currentId, dataLines);
-      if (frame) {
-        out.push(frame);
-      }
-      currentEvent = '';
-      currentId = undefined;
-      dataLines = [];
-      return;
+  private flushCurrent(out: SseEvent[]): void {
+    const frame = buildFrame(this.currentEvent, this.currentId, this.dataLines);
+    if (frame) {
+      out.push(frame);
     }
+    this.currentEvent = '';
+    this.currentId = undefined;
+    this.dataLines = [];
+  }
 
-    if (line.startsWith(':')) {
-      return;
-    }
-
+  private processField(line: string): void {
     const colonIndex = line.indexOf(':');
     const field = colonIndex === -1 ? line : line.slice(0, colonIndex);
     const rawValue = colonIndex === -1 ? '' : line.slice(colonIndex + 1);
     const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
 
     if (field === 'event') {
-      currentEvent = value;
+      this.currentEvent = value;
     } else if (field === 'data') {
-      dataLines.push(value);
+      this.dataLines.push(value);
     } else if (field === 'id' && !value.includes('\0')) {
-      currentId = value;
+      this.currentId = value;
     }
   }
 
-  function drainLines(flush: boolean, out: SseEvent[]): void {
+  private processLine(line: string, out: SseEvent[]): void {
+    if (line === '') {
+      this.flushCurrent(out);
+      return;
+    }
+    if (!line.startsWith(':')) {
+      this.processField(line);
+    }
+  }
+
+  private consumeLineBreak(
+    index: number,
+    start: number,
+    flush: boolean,
+    out: SseEvent[],
+  ): number | null {
+    const ch = this.buffer[index];
+    if (ch === '\n') {
+      this.processLine(this.buffer.slice(start, index), out);
+      return index + 1;
+    }
+    if (ch !== '\r') return null;
+
+    const next = this.buffer[index + 1];
+    if (next === '\n') {
+      this.processLine(this.buffer.slice(start, index), out);
+      return index + 2;
+    }
+    if (next !== undefined || flush) {
+      this.processLine(this.buffer.slice(start, index), out);
+      return index + 1;
+    }
+    return -1;
+  }
+
+  private drainLines(flush: boolean, out: SseEvent[]): void {
     let start = 0;
-    for (let i = 0; i < buffer.length; i += 1) {
-      const ch = buffer[i];
-      if (ch === '\n') {
-        const line = buffer.slice(start, i);
-        processLine(line, out);
-        start = i + 1;
-      } else if (ch === '\r') {
-        const next = buffer[i + 1];
-        if (next === '\n') {
-          const line = buffer.slice(start, i);
-          processLine(line, out);
-          i += 1;
-          start = i + 1;
-        } else if (next !== undefined || flush) {
-          const line = buffer.slice(start, i);
-          processLine(line, out);
-          start = i + 1;
-        } else {
-          // Hold trailing '\r' until the next chunk arrives in case it is '\r\n'.
-          break;
-        }
+    let i = 0;
+    while (i < this.buffer.length) {
+      const nextPos = this.consumeLineBreak(i, start, flush, out);
+      if (nextPos === -1) break;
+      if (nextPos !== null) {
+        start = nextPos;
+        i = nextPos;
+      } else {
+        i += 1;
       }
     }
-
-    buffer = buffer.slice(start);
-
-    if (flush && buffer.length > 0) {
-      processLine(buffer, out);
-      buffer = '';
+    this.buffer = this.buffer.slice(start);
+    if (flush && this.buffer.length > 0) {
+      this.processLine(this.buffer, out);
+      this.buffer = '';
     }
   }
 
-  return {
-    feed(chunk: string): SseEvent[] {
-      if (chunk.length === 0) {
-        return [];
-      }
-      buffer += chunk;
-      const frames: SseEvent[] = [];
-      drainLines(false, frames);
-      return frames;
-    },
+  feed(chunk: string): SseEvent[] {
+    if (chunk.length === 0) return [];
+    this.buffer += chunk;
+    const frames: SseEvent[] = [];
+    this.drainLines(false, frames);
+    return frames;
+  }
 
-    finish(): SseEvent[] {
-      const frames: SseEvent[] = [];
-      drainLines(true, frames);
-      const trailing = buildFrame(currentEvent, currentId, dataLines);
-      if (trailing) {
-        frames.push(trailing);
-      }
-      currentEvent = '';
-      currentId = undefined;
-      dataLines = [];
-      return frames;
-    },
+  finish(): SseEvent[] {
+    const frames: SseEvent[] = [];
+    this.drainLines(true, frames);
+    this.flushCurrent(frames);
+    return frames;
+  }
+}
+
+/**
+ * Creates a stateful incremental SSE frame parser that handles arbitrary chunk splits
+ * (including split `\r\n`, multi-line `data:` blocks, comments, and trailing EOF).
+ */
+export function createSseFrameParser(): SseFrameParser {
+  return new IncrementalSseFrameParser();
+}
+
+type SseEventParser = (json: unknown) => CoachSseParseResult;
+
+function makeEventParser<TEvent extends CoachSseEvent>(
+  type: TEvent['type'],
+  schema: z.ZodType<TEvent['data']>,
+): SseEventParser {
+  return (json: unknown): CoachSseParseResult => {
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        reason: 'invalid_payload',
+        rawEvent: type,
+        detail: parsed.error.message,
+      };
+    }
+    return {
+      ok: true,
+      event: { type, data: parsed.data } as CoachSseEvent,
+    };
   };
 }
+
+const SSE_EVENT_PARSERS: ReadonlyMap<string, SseEventParser> = new Map<string, SseEventParser>([
+  ['meta', makeEventParser('meta', SseMetaPayloadSchema)],
+  ['delta', makeEventParser('delta', SseDeltaPayloadSchema)],
+  ['tool_call', makeEventParser('tool_call', SseToolCallPayloadSchema)],
+  ['proposal_card', makeEventParser('proposal_card', SseProposalCardPayloadSchema)],
+  ['form_cue', makeEventParser('form_cue', SseFormCuePayloadSchema)],
+  ['done', makeEventParser('done', SseDonePayloadSchema)],
+  ['error', makeEventParser('error', SseErrorPayloadSchema)],
+]);
 
 /**
  * Safely parses a single raw `SseEvent` frame into a validated `CoachSseEvent` union.
@@ -160,77 +204,35 @@ export function parseCoachSseEvent(frame: SseEvent): CoachSseParseResult {
     };
   }
 
-  switch (frame.event) {
-    case 'meta': {
-      const parsed = SseMetaPayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'meta', data: parsed.data } }
-        : { ok: false, reason: 'invalid_payload', rawEvent: 'meta', detail: parsed.error.message };
-    }
-    case 'delta': {
-      const parsed = SseDeltaPayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'delta', data: parsed.data } }
-        : { ok: false, reason: 'invalid_payload', rawEvent: 'delta', detail: parsed.error.message };
-    }
-    case 'tool_call': {
-      const parsed = SseToolCallPayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'tool_call', data: parsed.data } }
-        : {
-            ok: false,
-            reason: 'invalid_payload',
-            rawEvent: 'tool_call',
-            detail: parsed.error.message,
-          };
-    }
-    case 'proposal_card': {
-      const parsed = SseProposalCardPayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'proposal_card', data: parsed.data } }
-        : {
-            ok: false,
-            reason: 'invalid_payload',
-            rawEvent: 'proposal_card',
-            detail: parsed.error.message,
-          };
-    }
-    case 'form_cue': {
-      const parsed = SseFormCuePayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'form_cue', data: parsed.data } }
-        : {
-            ok: false,
-            reason: 'invalid_payload',
-            rawEvent: 'form_cue',
-            detail: parsed.error.message,
-          };
-    }
-    case 'done': {
-      const parsed = SseDonePayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'done', data: parsed.data } }
-        : { ok: false, reason: 'invalid_payload', rawEvent: 'done', detail: parsed.error.message };
-    }
-    case 'error': {
-      const parsed = SseErrorPayloadSchema.safeParse(json);
-      return parsed.success
-        ? { ok: true, event: { type: 'error', data: parsed.data } }
-        : { ok: false, reason: 'invalid_payload', rawEvent: 'error', detail: parsed.error.message };
-    }
-    default:
-      return {
-        ok: false,
-        reason: 'unknown_event',
-        rawEvent: frame.event,
-        detail: `Unrecognized Coach SSE event type "${frame.event}".`,
-      };
+  const parser = SSE_EVENT_PARSERS.get(frame.event);
+  if (!parser) {
+    return {
+      ok: false,
+      reason: 'unknown_event',
+      rawEvent: frame.event,
+      detail: `Unrecognized Coach SSE event type "${frame.event}".`,
+    };
   }
+  return parser(json);
 }
 
 /** Options for streaming parsed `CoachSseEvent` frames from a `ReadableStream`. */
 export interface StreamCoachSseOptions {
   readonly onParseError?: (error: CoachSseParseError) => void;
+}
+
+function* emitParsedFrames(
+  frames: readonly SseEvent[],
+  onParseError?: (error: CoachSseParseError) => void,
+): Generator<CoachSseEvent> {
+  for (const frame of frames) {
+    const result = parseCoachSseEvent(frame);
+    if (result.ok) {
+      yield result.event;
+    } else {
+      onParseError?.(result);
+    }
+  }
 }
 
 /**
@@ -244,45 +246,20 @@ export async function* streamCoachSseEvents(
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   const parser = createSseFrameParser();
+  const onParseError = options?.onParseError;
 
   try {
     for (;;) {
       const chunk = await reader.read();
-      if (chunk.done) {
-        break;
-      }
+      if (chunk.done) break;
       const text = decoder.decode(chunk.value, { stream: true });
-      const frames = parser.feed(text);
-      for (const frame of frames) {
-        const result = parseCoachSseEvent(frame);
-        if (result.ok) {
-          yield result.event;
-        } else {
-          options?.onParseError?.(result);
-        }
-      }
+      yield* emitParsedFrames(parser.feed(text), onParseError);
     }
-
     const tail = decoder.decode();
     if (tail.length > 0) {
-      for (const frame of parser.feed(tail)) {
-        const result = parseCoachSseEvent(frame);
-        if (result.ok) {
-          yield result.event;
-        } else {
-          options?.onParseError?.(result);
-        }
-      }
+      yield* emitParsedFrames(parser.feed(tail), onParseError);
     }
-
-    for (const frame of parser.finish()) {
-      const result = parseCoachSseEvent(frame);
-      if (result.ok) {
-        yield result.event;
-      } else {
-        options?.onParseError?.(result);
-      }
-    }
+    yield* emitParsedFrames(parser.finish(), onParseError);
   } finally {
     reader.releaseLock();
   }

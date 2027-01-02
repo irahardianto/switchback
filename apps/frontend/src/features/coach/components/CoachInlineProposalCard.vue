@@ -33,23 +33,18 @@ const cardAccent = computed<CardAccent>(() => {
   return 'caution';
 });
 
-const statusBadge = computed<{ tone: BadgeTone; label: string; pulse: boolean }>(() => {
-  switch (props.proposal.status) {
-    case 'accepted':
-      return { tone: 'ready', label: 'Applied', pulse: false };
-    case 'dismissed':
-      return { tone: 'neutral', label: 'Dismissed', pulse: false };
-    case 'expired':
-      return { tone: 'neutral', label: 'Expired', pulse: false };
-    case 'superseded':
-      return { tone: 'neutral', label: 'Superseded', pulse: false };
-    case 'escalated':
-      return { tone: 'caution', label: 'In Discussion', pulse: true };
-    case 'pending':
-    default:
-      return { tone: 'caution', label: 'Pending Review', pulse: true };
-  }
-});
+const STATUS_BADGE_MAP: Readonly<
+  Record<ProposalResponse['status'], { tone: BadgeTone; label: string; pulse: boolean }>
+> = {
+  accepted: { tone: 'ready', label: 'Applied', pulse: false },
+  dismissed: { tone: 'neutral', label: 'Dismissed', pulse: false },
+  expired: { tone: 'neutral', label: 'Expired', pulse: false },
+  superseded: { tone: 'neutral', label: 'Superseded', pulse: false },
+  escalated: { tone: 'caution', label: 'In Discussion', pulse: true },
+  pending: { tone: 'caution', label: 'Pending Review', pulse: true },
+};
+
+const statusBadge = computed(() => STATUS_BADGE_MAP[props.proposal.status]);
 
 const layerLabel = computed(() => {
   switch (props.proposal.decision_layer) {
@@ -82,6 +77,16 @@ const INTENSITY_LABELS: Readonly<Record<string, string>> = {
   strength: 'Strength session',
 };
 
+const AFTER_FALLBACK_LABELS: Readonly<
+  Record<ProposalDiffItem['operation'], (tier: string) => string>
+> = {
+  move_session: (tier) => `${tier} rescheduled session`,
+  scale_load: (tier) => `${tier} trimmed session`,
+  add_session: (tier) => `${tier} added session`,
+  skip_session: () => 'Skipped for recovery',
+  modify_session: (tier) => `${tier} adapted session`,
+};
+
 function formatSnapshotLabel(diff: ProposalDiffItem, side: 'before' | 'after'): string {
   const snapshot = side === 'before' ? diff.before : diff.after;
   if (snapshot?.title) {
@@ -94,19 +99,7 @@ function formatSnapshotLabel(diff: ProposalDiffItem, side: 'before' | 'after'): 
   if (side === 'before') {
     return `${tier} scheduled session`;
   }
-  switch (diff.operation) {
-    case 'move_session':
-      return `${tier} rescheduled session`;
-    case 'scale_load':
-      return `${tier} trimmed session`;
-    case 'add_session':
-      return `${tier} added session`;
-    case 'skip_session':
-      return 'Skipped for recovery';
-    case 'modify_session':
-    default:
-      return `${tier} adapted session`;
-  }
+  return AFTER_FALLBACK_LABELS[diff.operation](tier);
 }
 
 function formatNullSnapshotLabel(diff: ProposalDiffItem, side: 'before' | 'after'): string {

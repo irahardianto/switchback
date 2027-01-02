@@ -394,7 +394,13 @@ impl PlansRepo for FirestorePlansRepo {
                     });
                     if let Some(sid) = &diff.session_id {
                         let write = self
-                            .stage_workout_diff(uid, sid, diff, proposal_id, now)
+                            .stage_workout_diff(&StageWorkoutDiffInput {
+                                uid,
+                                sid,
+                                diff,
+                                proposal_id,
+                                now,
+                            })
                             .await?;
                         touched_sessions.insert(sid.clone());
                         writes.push(write);
@@ -412,7 +418,13 @@ impl PlansRepo for FirestorePlansRepo {
                             message: "session_id is required for session diff".to_owned(),
                         })?;
                     let write = self
-                        .stage_workout_diff(uid, sid, diff, proposal_id, now)
+                        .stage_workout_diff(&StageWorkoutDiffInput {
+                            uid,
+                            sid,
+                            diff,
+                            proposal_id,
+                            now,
+                        })
                         .await?;
                     touched_plans.insert(diff.plan_id.clone());
                     touched_sessions.insert(sid.clone());
@@ -428,15 +440,26 @@ impl PlansRepo for FirestorePlansRepo {
     }
 }
 
+struct StageWorkoutDiffInput<'a> {
+    uid: &'a UserId,
+    sid: &'a WorkoutId,
+    diff: &'a ProposalDiff,
+    proposal_id: &'a ProposalId,
+    now: DateTime<Utc>,
+}
+
 impl FirestorePlansRepo {
     async fn stage_workout_diff(
         &self,
-        uid: &UserId,
-        sid: &WorkoutId,
-        diff: &ProposalDiff,
-        proposal_id: &ProposalId,
-        now: DateTime<Utc>,
+        input: &StageWorkoutDiffInput<'_>,
     ) -> Result<CommitWrite, PlansError> {
+        let StageWorkoutDiffInput {
+            uid,
+            sid,
+            diff,
+            proposal_id,
+            now,
+        } = *input;
         let mut workout = self
             .get_workout(uid, sid)
             .await?
@@ -865,3 +888,7 @@ mod tests {
         assert_eq!(decode_workout(&workout_doc).unwrap(), workout);
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo_test.rs"]
+mod extra_tests;

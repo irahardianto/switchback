@@ -335,6 +335,85 @@ fn default_mock_hr_zones() -> Vec<HrZone> {
     ]
 }
 
+struct WellnessDayProfile {
+    sleep_min: i64,
+    sleep_score: i64,
+    hrv_ms: f64,
+    hrv_status: HrvStatus,
+    rhr_bpm: i64,
+    bb_morning: i64,
+    stress_avg: i64,
+    spo2_avg: f64,
+    fatigued: bool,
+}
+
+fn build_wellness_profile(days_ago: i64, phase: i32) -> WellnessDayProfile {
+    match days_ago {
+        0 => WellnessDayProfile {
+            sleep_min: 318,
+            sleep_score: 61,
+            hrv_ms: 46.5,
+            hrv_status: HrvStatus::Low,
+            rhr_bpm: 56,
+            bb_morning: 55,
+            stress_avg: 46,
+            spo2_avg: 96.2,
+            fatigued: true,
+        },
+        1 => WellnessDayProfile {
+            sleep_min: 340,
+            sleep_score: 63,
+            hrv_ms: 49.1,
+            hrv_status: HrvStatus::Low,
+            rhr_bpm: 54,
+            bb_morning: 61,
+            stress_avg: 42,
+            spo2_avg: 96.5,
+            fatigued: true,
+        },
+        2 => WellnessDayProfile {
+            sleep_min: 375,
+            sleep_score: 68,
+            hrv_ms: 51.8,
+            hrv_status: HrvStatus::Unbalanced,
+            rhr_bpm: 53,
+            bb_morning: 66,
+            stress_avg: 39,
+            spo2_avg: 96.8,
+            fatigued: true,
+        },
+        _ => WellnessDayProfile {
+            sleep_min: 438 + i64::from(phase) * 6,
+            sleep_score: 80 + i64::from(phase) * 2,
+            hrv_ms: 58.0 + f64::from(phase) * 1.1,
+            hrv_status: HrvStatus::Balanced,
+            rhr_bpm: 49 + i64::from(phase.rem_euclid(3)),
+            bb_morning: 80 + i64::from(phase) * 3,
+            stress_avg: 25 + i64::from(phase) * 2,
+            spo2_avg: 97.0 + f64::from(phase.rem_euclid(4)) * 0.2,
+            fatigued: false,
+        },
+    }
+}
+
+fn build_sleep_summary(profile: &WellnessDayProfile) -> SleepSummary {
+    let sleep_sec = profile.sleep_min * 60;
+    let deep_sec = sleep_sec * 17 / 100;
+    let rem_sec = sleep_sec * 21 / 100;
+    let awake_sec = if profile.fatigued { 2100 } else { 960 };
+    SleepSummary {
+        duration_sec: Some(sleep_sec),
+        deep_sec: Some(deep_sec),
+        light_sec: Some((sleep_sec - deep_sec - rem_sec).max(0)),
+        rem_sec: Some(rem_sec),
+        awake_sec: Some(awake_sec),
+        score: Some(profile.sleep_score),
+        efficiency_pct: Some(if profile.fatigued { 86.0 } else { 93.5 }),
+        start_at: None,
+        end_at: None,
+    }
+}
+
 fn build_wellness_day(
     date: NaiveDate,
     days_ago: i64,
@@ -342,83 +421,53 @@ fn build_wellness_day(
     now: chrono::DateTime<Utc>,
 ) -> DailyWellness {
     let phase = date.num_days_from_ce().rem_euclid(5);
-    let (sleep_min, sleep_score, hrv_ms, hrv_status, rhr_bpm, bb_morning, stress_avg, spo2_avg) =
-        match days_ago {
-            0 => (
-                318_i64,
-                61_i64,
-                46.5_f64,
-                HrvStatus::Low,
-                56_i64,
-                55_i64,
-                46_i64,
-                96.2_f64,
-            ),
-            1 => (340, 63, 49.1, HrvStatus::Low, 54, 61, 42, 96.5),
-            2 => (375, 68, 51.8, HrvStatus::Unbalanced, 53, 66, 39, 96.8),
-            _ => (
-                438 + i64::from(phase) * 6,
-                80 + i64::from(phase) * 2,
-                58.0 + f64::from(phase) * 1.1,
-                HrvStatus::Balanced,
-                49 + i64::from(phase.rem_euclid(3)),
-                80 + i64::from(phase) * 3,
-                25 + i64::from(phase) * 2,
-                97.0 + f64::from(phase.rem_euclid(4)) * 0.2,
-            ),
-        };
-    let sleep_sec = sleep_min * 60;
-    let deep_sec = sleep_sec * 17 / 100;
-    let rem_sec = sleep_sec * 21 / 100;
-    let awake_sec = if days_ago <= 2 { 2100 } else { 960 };
-    let light_sec = (sleep_sec - deep_sec - rem_sec).max(0);
-    let weight_kg = 72.4 + f64::from(phase) * 0.12;
+    let profile = build_wellness_profile(days_ago, phase);
     let vo2_run = if days_ago > 20 { 53.0 } else { 53.4 };
     let vo2_bike = if days_ago > 20 { 54.8 } else { 55.1 };
+    let (charged, drained, evening_low) = if profile.fatigued {
+        (52, 64, 14)
+    } else {
+        (68, 60, 26)
+    };
+    let (medium_sec, high_sec) = if profile.fatigued {
+        (14_400, 5_400)
+    } else {
+        (7_200, 1_800)
+    };
 
     DailyWellness {
         date,
-        sleep: Some(SleepSummary {
-            duration_sec: Some(sleep_sec),
-            deep_sec: Some(deep_sec),
-            light_sec: Some(light_sec),
-            rem_sec: Some(rem_sec),
-            awake_sec: Some(awake_sec),
-            score: Some(sleep_score),
-            efficiency_pct: Some(if days_ago <= 2 { 86.0 } else { 93.5 }),
-            start_at: None,
-            end_at: None,
-        }),
+        sleep: Some(build_sleep_summary(&profile)),
         hrv: Some(HrvSummary {
-            weekly_avg_ms: Some(if days_ago <= 2 { 53.4 } else { 59.6 }),
-            last_night_avg_ms: Some(hrv_ms),
-            last_night_5min_high_ms: Some(hrv_ms + 11.5),
+            weekly_avg_ms: Some(if profile.fatigued { 53.4 } else { 59.6 }),
+            last_night_avg_ms: Some(profile.hrv_ms),
+            last_night_5min_high_ms: Some(profile.hrv_ms + 11.5),
             baseline_low_ms: Some(54.0),
             baseline_high_ms: Some(66.0),
-            status: hrv_status,
+            status: profile.hrv_status,
         }),
-        rhr_bpm: Some(rhr_bpm),
+        rhr_bpm: Some(profile.rhr_bpm),
         body_battery: Some(BodyBatterySummary {
-            charged: Some(if days_ago <= 2 { 52 } else { 68 }),
-            drained: Some(if days_ago <= 2 { 64 } else { 60 }),
-            morning_high: Some(bb_morning),
-            evening_low: Some(if days_ago <= 2 { 14 } else { 26 }),
-            current: Some(bb_morning - 10),
+            charged: Some(charged),
+            drained: Some(drained),
+            morning_high: Some(profile.bb_morning),
+            evening_low: Some(evening_low),
+            current: Some(profile.bb_morning - 10),
         }),
         stress: Some(StressSummary {
-            avg_level: Some(stress_avg),
-            max_level: Some(stress_avg + 38),
+            avg_level: Some(profile.stress_avg),
+            max_level: Some(profile.stress_avg + 38),
             rest_sec: Some(25_200),
             low_sec: Some(18_000),
-            medium_sec: Some(if days_ago <= 2 { 14_400 } else { 7_200 }),
-            high_sec: Some(if days_ago <= 2 { 5_400 } else { 1_800 }),
+            medium_sec: Some(medium_sec),
+            high_sec: Some(high_sec),
         }),
         spo2: Some(Spo2Summary {
-            avg_pct: Some(spo2_avg),
-            lowest_pct: Some(spo2_avg - 2.4),
-            latest_pct: Some(spo2_avg),
+            avg_pct: Some(profile.spo2_avg),
+            lowest_pct: Some(profile.spo2_avg - 2.4),
+            latest_pct: Some(profile.spo2_avg),
         }),
-        weight_kg: Some(weight_kg),
+        weight_kg: Some(72.4 + f64::from(phase) * 0.12),
         steps: Some(8_400 + i64::from(phase) * 950),
         hydration_ml: Some(2_400 + i64::from(phase) * 180),
         active_kcal: Some(if days_ago <= 6 { 980 } else { 620 }),
@@ -547,26 +596,101 @@ fn tuesday_brick(heavy_week: bool, scale: f64) -> Vec<ActivitySpec> {
     ]
 }
 
-fn wednesday_ride(heavy_week: bool, scale: f64) -> ActivitySpec {
+#[derive(Clone, Copy)]
+struct RideTemplate {
+    raw_type: &'static str,
+    name: &'static str,
+    duration_sec: i64,
+    distance_m: f64,
+    elevation_m: f64,
+    avg_hr: i64,
+    max_hr: i64,
+    avg_power: i64,
+    norm_power: i64,
+    cadence: f64,
+    calories: i64,
+    base_tss: f64,
+}
+
+const WEDNESDAY_RIDE_LIGHT: RideTemplate = RideTemplate {
+    raw_type: "gravel_cycling",
+    name: "Boulder Creek Aerobic Ride",
+    duration_sec: 4_500,
+    distance_m: 36_000.0,
+    elevation_m: 420.0,
+    avg_hr: 144,
+    max_hr: 171,
+    avg_power: 204,
+    norm_power: 218,
+    cadence: 88.0,
+    calories: 890,
+    base_tss: 68.0,
+};
+
+const WEDNESDAY_RIDE_HEAVY: RideTemplate = RideTemplate {
+    duration_sec: 6_600,
+    distance_m: 54_000.0,
+    elevation_m: 760.0,
+    avg_power: 228,
+    norm_power: 246,
+    calories: 1_360,
+    ..WEDNESDAY_RIDE_LIGHT
+};
+
+const SATURDAY_RIDE_LIGHT: RideTemplate = RideTemplate {
+    raw_type: "road_biking",
+    name: "Peak-to-Peak Long Ride",
+    duration_sec: 6_600,
+    distance_m: 56_000.0,
+    elevation_m: 880.0,
+    avg_hr: 149,
+    max_hr: 176,
+    avg_power: 212,
+    norm_power: 226,
+    cadence: 86.0,
+    calories: 1_310,
+    base_tss: 86.0,
+};
+
+const SATURDAY_RIDE_HEAVY: RideTemplate = RideTemplate {
+    duration_sec: 9_600,
+    distance_m: 82_000.0,
+    elevation_m: 1_420.0,
+    avg_power: 234,
+    norm_power: 252,
+    calories: 2_050,
+    ..SATURDAY_RIDE_LIGHT
+};
+
+fn build_ride_spec(template: RideTemplate, scale: f64) -> ActivitySpec {
     ActivitySpec {
         suffix: 1,
         sport: SportCategory::Cycling,
-        raw_type: "gravel_cycling",
-        name: "Boulder Creek Aerobic Ride",
+        raw_type: template.raw_type,
+        name: template.name,
         hour_utc: 14,
-        duration_sec: if heavy_week { 6_600 } else { 4_500 },
-        distance_m: Some(if heavy_week { 54_000.0 } else { 36_000.0 }),
-        elevation_m: Some(if heavy_week { 760.0 } else { 420.0 }),
-        avg_hr: 144,
-        max_hr: 171,
-        avg_power: Some(if heavy_week { 228 } else { 204 }),
-        norm_power: Some(if heavy_week { 246 } else { 218 }),
-        cadence: Some(88.0),
-        calories: if heavy_week { 1_360 } else { 890 },
-        tss: 68.0 * scale,
+        duration_sec: template.duration_sec,
+        distance_m: Some(template.distance_m),
+        elevation_m: Some(template.elevation_m),
+        avg_hr: template.avg_hr,
+        max_hr: template.max_hr,
+        avg_power: Some(template.avg_power),
+        norm_power: Some(template.norm_power),
+        cadence: Some(template.cadence),
+        calories: template.calories,
+        tss: template.base_tss * scale,
         strength_volume_kg: None,
         strength_sets: None,
     }
+}
+
+fn wednesday_ride(heavy_week: bool, scale: f64) -> ActivitySpec {
+    let template = if heavy_week {
+        WEDNESDAY_RIDE_HEAVY
+    } else {
+        WEDNESDAY_RIDE_LIGHT
+    };
+    build_ride_spec(template, scale)
 }
 
 fn thursday_run(heavy_week: bool, scale: f64) -> ActivitySpec {
@@ -614,68 +738,43 @@ fn friday_swim(heavy_week: bool, scale: f64) -> ActivitySpec {
 }
 
 fn saturday_ride(heavy_week: bool, scale: f64) -> ActivitySpec {
-    ActivitySpec {
-        suffix: 1,
-        sport: SportCategory::Cycling,
-        raw_type: "road_biking",
-        name: "Peak-to-Peak Long Ride",
-        hour_utc: 14,
-        duration_sec: if heavy_week { 9_600 } else { 6_600 },
-        distance_m: Some(if heavy_week { 82_000.0 } else { 56_000.0 }),
-        elevation_m: Some(if heavy_week { 1_420.0 } else { 880.0 }),
-        avg_hr: 149,
-        max_hr: 176,
-        avg_power: Some(if heavy_week { 234 } else { 212 }),
-        norm_power: Some(if heavy_week { 252 } else { 226 }),
-        cadence: Some(86.0),
-        calories: if heavy_week { 2_050 } else { 1_310 },
-        tss: 86.0 * scale,
-        strength_volume_kg: None,
-        strength_sets: None,
-    }
+    let template = if heavy_week {
+        SATURDAY_RIDE_HEAVY
+    } else {
+        SATURDAY_RIDE_LIGHT
+    };
+    build_ride_spec(template, scale)
 }
 
 fn sunday_run(heavy_week: bool) -> ActivitySpec {
-    if heavy_week {
-        ActivitySpec {
-            suffix: 1,
-            sport: SportCategory::Running,
-            raw_type: "running",
-            name: "Long Progression Run",
-            hour_utc: 14,
-            duration_sec: 6_300,
-            distance_m: Some(21_100.0),
-            elevation_m: Some(210.0),
-            avg_hr: 156,
-            max_hr: 178,
-            avg_power: Some(302),
-            norm_power: Some(316),
-            cadence: Some(176.0),
-            calories: 1_380,
-            tss: 108.0,
-            strength_volume_kg: None,
-            strength_sets: None,
-        }
+    let (name, duration_sec, distance_m, elevation_m) = if heavy_week {
+        ("Long Progression Run", 6_300, 21_100.0, 210.0)
     } else {
-        ActivitySpec {
-            suffix: 1,
-            sport: SportCategory::Running,
-            raw_type: "running",
-            name: "Easy Zone 2 Long Run",
-            hour_utc: 14,
-            duration_sec: 4_800,
-            distance_m: Some(15_200.0),
-            elevation_m: Some(140.0),
-            avg_hr: 141,
-            max_hr: 154,
-            avg_power: Some(268),
-            norm_power: Some(274),
-            cadence: Some(172.0),
-            calories: 980,
-            tss: 68.0,
-            strength_volume_kg: None,
-            strength_sets: None,
-        }
+        ("Easy Zone 2 Long Run", 4_800, 15_200.0, 140.0)
+    };
+    let (avg_hr, max_hr, avg_power, norm_power) = if heavy_week {
+        (156, 178, 302, 316)
+    } else {
+        (141, 154, 268, 274)
+    };
+    ActivitySpec {
+        suffix: 1,
+        sport: SportCategory::Running,
+        raw_type: "running",
+        name,
+        hour_utc: 14,
+        duration_sec,
+        distance_m: Some(distance_m),
+        elevation_m: Some(elevation_m),
+        avg_hr,
+        max_hr,
+        avg_power: Some(avg_power),
+        norm_power: Some(norm_power),
+        cadence: Some(if heavy_week { 176.0 } else { 172.0 }),
+        calories: if heavy_week { 1_380 } else { 980 },
+        tss: if heavy_week { 108.0 } else { 68.0 },
+        strength_volume_kg: None,
+        strength_sets: None,
     }
 }
 
@@ -853,23 +952,7 @@ const MOCK_FIT_RECORD_COUNT: u32 = 10;
 /// Unix timestamp of the ANT FIT epoch (`1989-12-31T00:00:00Z`).
 const FIT_EPOCH_UNIX_SECS: i64 = 631_065_600;
 
-/// ANT FIT SDK CRC-16 (nibble lookup table).
-fn fit_crc16(bytes: &[u8]) -> u16 {
-    const TABLE: [u16; 16] = [
-        0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800,
-        0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
-    ];
-    let mut crc: u16 = 0;
-    for &byte in bytes {
-        let tmp = TABLE[usize::from(crc & 0x0F)];
-        crc = (crc >> 4) & 0x0FFF;
-        crc ^= tmp ^ TABLE[usize::from(byte & 0x0F)];
-        let tmp = TABLE[usize::from(crc & 0x0F)];
-        crc = (crc >> 4) & 0x0FFF;
-        crc ^= tmp ^ TABLE[usize::from((byte >> 4) & 0x0F)];
-    }
-    crc
-}
+use switchback_engine::fit_crc16;
 
 const fn fit_sport_enum(sport: SportCategory) -> u8 {
     match sport {
@@ -880,6 +963,14 @@ const fn fit_sport_enum(sport: SportCategory) -> u8 {
         SportCategory::Strength => 10,
         SportCategory::Other => 0,
     }
+}
+
+struct FitSessionSpec {
+    fit_start: u32,
+    sport: SportCategory,
+    record_count: u32,
+    avg_hr: u8,
+    avg_power: Option<u16>,
 }
 
 fn append_fit_file_id(data: &mut Vec<u8>, fit_start: u32) {
@@ -902,14 +993,7 @@ fn append_fit_file_id(data: &mut Vec<u8>, fit_start: u32) {
     data.extend_from_slice(&fit_start.to_le_bytes());
 }
 
-fn append_fit_session(
-    data: &mut Vec<u8>,
-    fit_start: u32,
-    sport: SportCategory,
-    record_count: u32,
-    avg_hr: u8,
-    avg_power: Option<u16>,
-) {
+fn append_fit_session(data: &mut Vec<u8>, spec: &FitSessionSpec) {
     // Definition local 1: Session (mesg_num 18)
     data.extend_from_slice(&[0x41, 0x00, 0x00]);
     data.extend_from_slice(&18_u16.to_le_bytes());
@@ -923,12 +1007,12 @@ fn append_fit_session(
 
     // Data local 1: Session
     data.push(0x01);
-    data.push(fit_sport_enum(sport));
-    data.extend_from_slice(&fit_start.to_le_bytes());
-    data.extend_from_slice(&record_count.saturating_mul(1_000).to_le_bytes());
-    data.extend_from_slice(&record_count.saturating_mul(350).to_le_bytes());
-    data.push(avg_hr);
-    data.extend_from_slice(&avg_power.unwrap_or(u16::MAX).to_le_bytes());
+    data.push(fit_sport_enum(spec.sport));
+    data.extend_from_slice(&spec.fit_start.to_le_bytes());
+    data.extend_from_slice(&spec.record_count.saturating_mul(1_000).to_le_bytes());
+    data.extend_from_slice(&spec.record_count.saturating_mul(350).to_le_bytes());
+    data.push(spec.avg_hr);
+    data.extend_from_slice(&spec.avg_power.unwrap_or(u16::MAX).to_le_bytes());
 }
 
 fn append_fit_lap(data: &mut Vec<u8>, fit_start: u32, record_count: u32, avg_hr: u8) {
@@ -995,16 +1079,16 @@ fn build_minimal_mock_fit(
 ) -> Vec<u8> {
     let fit_start =
         u32::try_from((start_time.timestamp() - FIT_EPOCH_UNIX_SECS).max(0)).unwrap_or(u32::MAX);
-    let mut data = Vec::with_capacity(256);
-    append_fit_file_id(&mut data, fit_start);
-    append_fit_session(
-        &mut data,
+    let session = FitSessionSpec {
         fit_start,
         sport,
-        MOCK_FIT_RECORD_COUNT,
+        record_count: MOCK_FIT_RECORD_COUNT,
         avg_hr,
         avg_power,
-    );
+    };
+    let mut data = Vec::with_capacity(256);
+    append_fit_file_id(&mut data, fit_start);
+    append_fit_session(&mut data, &session);
     append_fit_lap(&mut data, fit_start, MOCK_FIT_RECORD_COUNT, avg_hr);
     append_fit_records(
         &mut data,

@@ -37,12 +37,13 @@ use crate::crypto::{AesGcmEnvelopeCrypto, EnvelopeCrypto, InMemoryKeySource};
 use crate::error::AppError;
 use crate::features::auth::firestore_repo::FirestoreAuthRepo;
 use crate::features::auth::mock_repo::MockAuthRepo;
-use crate::features::auth::{AuthError, AuthRepo, AuthService, LiveKeyProbe, LiveKeyProbeRequest};
+use crate::features::auth::{
+    AuthError, AuthRepo, AuthService, AuthServiceDeps, LiveKeyProbe, LiveKeyProbeRequest,
+};
 use crate::features::coach::{
     AcceptProposalOutcome, CoachAiResolver, CoachError, CoachRepo, CoachService, CoachToolsPort,
     CoachUserContext, CreateProposalToolInput, FirestoreCoachRepo, MockCoachAiResolver,
-    MockCoachRepo, ProposalCardDto, ProposalDiffDto, ProposalRiskScoresDto, ResolvedCoachAi,
-    UsageDelta,
+    MockCoachRepo, ProposalCardDto, ResolvedCoachAi, UsageDelta, proposal_card_from_domain,
 };
 use crate::features::plans::models::{ListPlansQuery, ScheduleQuery};
 use crate::features::plans::{
@@ -182,25 +183,17 @@ impl LiveProviderKeyProbe {
         api_key: &str,
         allow_loopback: bool,
     ) -> Result<String, AuthError> {
-        let mut cfg = GeminiClientConfig::new(api_key).map_err(|err| {
-            tracing::warn!(provider = "gemini", error = %err, "Gemini probe key invalid");
-            AuthError::BadGateway("Gemini API key format is invalid.".to_owned())
-        })?;
-        cfg.base_url = self.config.gemini_base_url.clone();
-        cfg.allow_loopback_http = allow_loopback;
-        cfg.timeout = Duration::from_secs(12);
-        let client = GeminiClient::new(cfg).map_err(|err| {
-            tracing::warn!(provider = "gemini", error = %err, "Gemini probe init failed");
-            AuthError::BadGateway("Gemini probe configuration is invalid.".to_owned())
-        })?;
-        client
-            .generate(&probe_ping_request(DEFAULT_GEMINI_TRIAGE_MODEL))
-            .await
-            .map_err(|err| {
-                tracing::warn!(provider = "gemini", error = %err, "Gemini key probe failed");
-                map_ai_probe_error("Gemini", &err)
-            })?;
-        Ok("Gemini API key verified.".to_owned())
+        probe_llm_key!(
+            self,
+            api_key,
+            allow_loopback,
+            GeminiClientConfig,
+            GeminiClient,
+            gemini_base_url,
+            "gemini",
+            "Gemini",
+            DEFAULT_GEMINI_TRIAGE_MODEL
+        )
     }
 
     async fn verify_openrouter(
@@ -208,26 +201,69 @@ impl LiveProviderKeyProbe {
         api_key: &str,
         allow_loopback: bool,
     ) -> Result<String, AuthError> {
-        let mut cfg = OpenRouterClientConfig::new(api_key).map_err(|err| {
-            tracing::warn!(provider = "openrouter", error = %err, "OpenRouter probe key invalid");
-            AuthError::BadGateway("OpenRouter API key format is invalid.".to_owned())
-        })?;
-        cfg.base_url = self.config.openrouter_base_url.clone();
-        cfg.allow_loopback_http = allow_loopback;
-        cfg.timeout = Duration::from_secs(12);
-        let client = OpenRouterClient::new(cfg).map_err(|err| {
-            tracing::warn!(provider = "openrouter", error = %err, "OpenRouter probe init failed");
-            AuthError::BadGateway("OpenRouter probe configuration is invalid.".to_owned())
-        })?;
-        client
-            .generate(&probe_ping_request(DEFAULT_OPENROUTER_MODEL))
-            .await
-            .map_err(|err| {
-                tracing::warn!(provider = "openrouter", error = %err, "OpenRouter key probe failed");
-                map_ai_probe_error("OpenRouter", &err)
-            })?;
-        Ok("OpenRouter API key verified.".to_owned())
+        probe_llm_key!(
+            self,
+            api_key,
+            allow_loopback,
+            OpenRouterClientConfig,
+            OpenRouterClient,
+            openrouter_base_url,
+            "openrouter",
+            "OpenRouter",
+            DEFAULT_OPENROUTER_MODEL
+        )
     }
+}
+
+macro_rules! probe_llm_key {
+    (
+        $self:expr,
+        $api_key:expr,
+        $allow_loopback:expr,
+        $cfg_ty:ty,
+        $client_ty:ty,
+        $url_field:ident,
+        $slug:literal,
+        $label:literal,
+        $model:expr
+    ) => {{
+        let mut cfg = <$cfg_ty>::new($api_key)
+            .map_err(|err| probe_key_error($slug, $label, "API key format is invalid.", &err))?;
+        cfg.base_url = $self.config.$url_field.clone();
+        cfg.allow_loopback_http = $allow_loopback;
+        cfg.timeout = Duration::from_secs(12);
+        let client = <$client_ty>::new(cfg).map_err(|err| {
+            probe_key_error($slug, $label, "probe configuration is invalid.", &err)
+        })?;
+        ping_llm_probe($slug, $label, &client, $model).await
+    }};
+}
+use probe_llm_key;
+
+fn probe_key_error(
+    provider_slug: &str,
+    label: &str,
+    detail: &str,
+    err: &impl std::fmt::Display,
+) -> AuthError {
+    tracing::warn!(provider = provider_slug, error = %err, "{label} probe setup failed");
+    AuthError::BadGateway(format!("{label} {detail}"))
+}
+
+async fn ping_llm_probe(
+    provider_slug: &str,
+    label: &str,
+    client: &dyn LlmProvider,
+    model: &str,
+) -> Result<String, AuthError> {
+    client
+        .generate(&probe_ping_request(model))
+        .await
+        .map_err(|err| {
+            tracing::warn!(provider = provider_slug, error = %err, "{label} key probe failed");
+            map_ai_probe_error(label, &err)
+        })?;
+    Ok(format!("{label} API key verified."))
 }
 
 fn probe_ping_request(model: &str) -> LlmRequest {
@@ -747,10 +783,12 @@ impl ProposalEscalationPort for ProposalEscalationAdapter {
         coach
             .create_escalated_conversation(
                 uid,
-                &proposal.id,
-                proposal.title.clone(),
-                &proposal.situational_brief,
-                initial_message.map(str::to_owned),
+                crate::features::coach::EscalatedConversationInput {
+                    proposal_id: &proposal.id,
+                    title: proposal.title.clone(),
+                    situational_brief: &proposal.situational_brief,
+                    initial_message: initial_message.map(str::to_owned),
+                },
             )
             .await
             .map_err(|err| ProposalsError::Internal(err.into()))
@@ -978,7 +1016,7 @@ impl CoachToolsPort for CoachToolsAdapter {
             .create_proposal(uid, proposal)
             .await
             .map_err(|err| CoachError::Internal(err.into()))?;
-        Ok(ProposalCardDto::from(&saved))
+        Ok(proposal_card_from_domain(&saved))
     }
 
     async fn accept_proposal(
@@ -1018,14 +1056,10 @@ fn map_proposals_err(err: ProposalsError) -> CoachError {
     match err {
         ProposalsError::NotFound(msg) => CoachError::NotFound(msg),
         ProposalsError::Conflict(msg) => CoachError::Conflict(msg),
-        ProposalsError::Validation {
-            field,
-            code,
-            message,
-        } => CoachError::Validation {
-            field,
-            code,
-            message,
+        ProposalsError::Validation(fe) => CoachError::Validation {
+            field: fe.field,
+            code: fe.code,
+            message: fe.message,
         },
         ProposalsError::Storage(inner) => CoachError::Storage(inner),
         ProposalsError::Internal(inner) => CoachError::Internal(inner),
@@ -1033,43 +1067,7 @@ fn map_proposals_err(err: ProposalsError) -> CoachError {
 }
 
 fn proposal_response_to_card(p: ProposalResponse) -> ProposalCardDto {
-    ProposalCardDto {
-        proposal_id: p.proposal_id,
-        status: p.status,
-        trigger: p.trigger,
-        severity: p.severity,
-        title: p.title,
-        situational_brief: p.situational_brief,
-        rationale: p.rationale,
-        recommended_action: p.recommended_action,
-        decision_layer: p.decision_layer,
-        risk_scores: ProposalRiskScoresDto {
-            overtraining_risk: p.risk_scores.overtraining_risk,
-            missed_key_session: p.risk_scores.missed_key_session,
-            schedule_conflict: p.risk_scores.schedule_conflict,
-            confidence: p.risk_scores.confidence,
-        },
-        affected_plan_ids: p.affected_plan_ids,
-        diffs: p
-            .diffs
-            .into_iter()
-            .map(|d| ProposalDiffDto {
-                diff_id: d.diff_id,
-                operation: d.operation,
-                plan_id: d.plan_id,
-                plan_priority: d.plan_priority,
-                session_id: d.session_id,
-                before: d.before,
-                after: d.after,
-            })
-            .collect(),
-        escalated_conversation_id: p.escalated_conversation_id,
-        decision_note: p.decision_note,
-        decided_at: p.decided_at,
-        expires_at: p.expires_at,
-        created_at: p.created_at,
-        updated_at: p.updated_at,
-    }
+    p
 }
 
 /// Logical routing lane for Layer 2/3 LLM selection.
@@ -1087,6 +1085,15 @@ enum AiRoutingRole {
 struct SelectedRoute {
     provider: ProviderId,
     model: String,
+}
+
+struct LlmRouteRequest<'a> {
+    role: AiRoutingRole,
+    has_gemini: bool,
+    has_openrouter: bool,
+    config: &'a AppConfig,
+    user_pref: LlmProviderPreference,
+    user_model_override: Option<&'a str>,
 }
 
 fn select_route_for_explicit_model(
@@ -1120,89 +1127,81 @@ fn select_route_for_explicit_model(
     Err("No Gemini or OpenRouter API key configured for live AI Coach.")
 }
 
-fn select_llm_route(
+fn default_provider_order(
     role: AiRoutingRole,
-    has_gemini: bool,
-    has_openrouter: bool,
-    config: &AppConfig,
     user_pref: LlmProviderPreference,
-    user_model_override: Option<&str>,
-) -> Result<SelectedRoute, &'static str> {
-    if !has_gemini && !has_openrouter {
+) -> [ProviderId; 2] {
+    match (role, user_pref) {
+        (_, LlmProviderPreference::Gemini)
+        | (AiRoutingRole::Planning, LlmProviderPreference::Auto) => {
+            [ProviderId::Gemini, ProviderId::Openrouter]
+        }
+        (_, LlmProviderPreference::Openrouter)
+        | (AiRoutingRole::Chat | AiRoutingRole::FallbackTriage, LlmProviderPreference::Auto) => {
+            [ProviderId::Openrouter, ProviderId::Gemini]
+        }
+    }
+}
+
+fn default_model_for_provider(role: AiRoutingRole, provider: ProviderId) -> &'static str {
+    match (provider, role) {
+        (ProviderId::Gemini, AiRoutingRole::FallbackTriage) => DEFAULT_GEMINI_TRIAGE_MODEL,
+        (ProviderId::Gemini, _) => DEFAULT_GEMINI_MODEL,
+        (ProviderId::Openrouter, AiRoutingRole::Planning) => DEFAULT_OPENROUTER_PLANNING_MODEL,
+        (ProviderId::Openrouter, AiRoutingRole::Chat) => DEFAULT_OPENROUTER_CHAT_MODEL,
+        (_, AiRoutingRole::FallbackTriage) => DEFAULT_OPENROUTER_TRIAGE_MODEL,
+        _ => DEFAULT_OPENROUTER_MODEL,
+    }
+}
+
+fn clean_model_override(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|m| !m.is_empty())
+}
+
+fn select_llm_route(req: &LlmRouteRequest<'_>) -> Result<SelectedRoute, &'static str> {
+    if !req.has_gemini && !req.has_openrouter {
         return Err("No Gemini or OpenRouter API key configured for live AI Coach.");
     }
 
-    let clean_user_override = user_model_override.map(str::trim).filter(|m| !m.is_empty());
-
     // Explicit per-user model override applies to Planning and Chat (never inflates triage cost).
-    if matches!(role, AiRoutingRole::Planning | AiRoutingRole::Chat)
-        && let Some(model) = clean_user_override
+    if matches!(req.role, AiRoutingRole::Planning | AiRoutingRole::Chat)
+        && let Some(model) = clean_model_override(req.user_model_override)
     {
-        let order = match user_pref {
+        let order = match req.user_pref {
             LlmProviderPreference::Openrouter => [ProviderId::Openrouter, ProviderId::Gemini],
             LlmProviderPreference::Auto | LlmProviderPreference::Gemini => {
                 [ProviderId::Gemini, ProviderId::Openrouter]
             }
         };
-        return select_route_for_explicit_model(model, has_gemini, has_openrouter, order);
+        return select_route_for_explicit_model(model, req.has_gemini, req.has_openrouter, order);
     }
 
-    let env_override = match role {
-        AiRoutingRole::Planning => config.ai_planning_model.as_deref(),
-        AiRoutingRole::Chat => config.ai_chat_model.as_deref(),
-        AiRoutingRole::FallbackTriage => config.ai_fallback_triage_model.as_deref(),
-    }
-    .map(str::trim)
-    .filter(|m| !m.is_empty());
-
-    if let Some(model) = env_override {
+    let env_override = match req.role {
+        AiRoutingRole::Planning => req.config.ai_planning_model.as_deref(),
+        AiRoutingRole::Chat => req.config.ai_chat_model.as_deref(),
+        AiRoutingRole::FallbackTriage => req.config.ai_fallback_triage_model.as_deref(),
+    };
+    if let Some(model) = clean_model_override(env_override) {
         return select_route_for_explicit_model(
             model,
-            has_gemini,
-            has_openrouter,
+            req.has_gemini,
+            req.has_openrouter,
             [ProviderId::Gemini, ProviderId::Openrouter],
         );
     }
 
-    let order = match (role, user_pref) {
-        (_, LlmProviderPreference::Gemini) => [ProviderId::Gemini, ProviderId::Openrouter],
-        (_, LlmProviderPreference::Openrouter) => [ProviderId::Openrouter, ProviderId::Gemini],
-        (AiRoutingRole::Planning, LlmProviderPreference::Auto) => {
-            [ProviderId::Gemini, ProviderId::Openrouter]
-        }
-        (AiRoutingRole::Chat | AiRoutingRole::FallbackTriage, LlmProviderPreference::Auto) => {
-            [ProviderId::Openrouter, ProviderId::Gemini]
-        }
-    };
-
-    for candidate in order {
-        match candidate {
-            ProviderId::Gemini if has_gemini => {
-                let model = match role {
-                    AiRoutingRole::Planning | AiRoutingRole::Chat => DEFAULT_GEMINI_MODEL,
-                    AiRoutingRole::FallbackTriage => DEFAULT_GEMINI_TRIAGE_MODEL,
-                };
-                return Ok(SelectedRoute {
-                    provider: ProviderId::Gemini,
-                    model: model.to_owned(),
-                });
-            }
-            ProviderId::Openrouter if has_openrouter => {
-                let model = match role {
-                    AiRoutingRole::Planning => DEFAULT_OPENROUTER_PLANNING_MODEL,
-                    AiRoutingRole::Chat => DEFAULT_OPENROUTER_CHAT_MODEL,
-                    AiRoutingRole::FallbackTriage => DEFAULT_OPENROUTER_TRIAGE_MODEL,
-                };
-                return Ok(SelectedRoute {
-                    provider: ProviderId::Openrouter,
-                    model: model.to_owned(),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    Err("No Gemini or OpenRouter API key configured for live AI Coach.")
+    let order = default_provider_order(req.role, req.user_pref);
+    order
+        .into_iter()
+        .find(|&p| {
+            (p == ProviderId::Gemini && req.has_gemini)
+                || (p == ProviderId::Openrouter && req.has_openrouter)
+        })
+        .map(|provider| SelectedRoute {
+            provider,
+            model: default_model_for_provider(req.role, provider).to_owned(),
+        })
+        .ok_or("No Gemini or OpenRouter API key configured for live AI Coach.")
 }
 
 fn build_llm_provider(
@@ -1280,14 +1279,14 @@ impl LiveCoachAiResolver {
             ));
         }
 
-        let triage_route = select_llm_route(
-            AiRoutingRole::FallbackTriage,
-            triage.gemini_key.is_some(),
-            triage.openrouter_key.is_some(),
-            &self.config,
-            triage.ctx.llm_provider_preference,
-            None,
-        )
+        let triage_route = select_llm_route(&LlmRouteRequest {
+            role: AiRoutingRole::FallbackTriage,
+            has_gemini: triage.gemini_key.is_some(),
+            has_openrouter: triage.openrouter_key.is_some(),
+            config: &self.config,
+            user_pref: triage.ctx.llm_provider_preference,
+            user_model_override: None,
+        })
         .map_err(|msg| CoachError::Upstream(msg.to_owned()))?;
         let triage_llm = if triage_route.provider == triage.chat_provider {
             Arc::clone(triage.chat_llm)
@@ -1344,23 +1343,23 @@ impl CoachAiResolver for LiveCoachAiResolver {
             )
             .await;
 
-        let planning_route = select_llm_route(
-            AiRoutingRole::Planning,
-            gemini_key.is_some(),
-            openrouter_key.is_some(),
-            &self.config,
-            ctx.llm_provider_preference,
-            ctx.llm_model_override.as_deref(),
-        )
+        let planning_route = select_llm_route(&LlmRouteRequest {
+            role: AiRoutingRole::Planning,
+            has_gemini: gemini_key.is_some(),
+            has_openrouter: openrouter_key.is_some(),
+            config: &self.config,
+            user_pref: ctx.llm_provider_preference,
+            user_model_override: ctx.llm_model_override.as_deref(),
+        })
         .map_err(|msg| CoachError::Upstream(msg.to_owned()))?;
-        let chat_route = select_llm_route(
-            AiRoutingRole::Chat,
-            gemini_key.is_some(),
-            openrouter_key.is_some(),
-            &self.config,
-            ctx.llm_provider_preference,
-            ctx.llm_model_override.as_deref(),
-        )
+        let chat_route = select_llm_route(&LlmRouteRequest {
+            role: AiRoutingRole::Chat,
+            has_gemini: gemini_key.is_some(),
+            has_openrouter: openrouter_key.is_some(),
+            config: &self.config,
+            user_pref: ctx.llm_provider_preference,
+            user_model_override: ctx.llm_model_override.as_deref(),
+        })
         .map_err(|msg| CoachError::Upstream(msg.to_owned()))?;
 
         let planning_llm = build_llm_provider(
@@ -1424,15 +1423,15 @@ fn build_core_services(
     clock: &Arc<dyn Clock>,
 ) -> CoreServices {
     let auth = Arc::new(
-        AuthService::new(
-            Arc::clone(&repos.auth),
-            Arc::clone(crypto),
-            Arc::clone(clock),
-            config.dev_auth_bypass,
-            config.firebase_project_id.clone(),
-            config.provider_mode,
-            config.ai_mode,
-        )
+        AuthService::new(AuthServiceDeps {
+            repo: Arc::clone(&repos.auth),
+            crypto: Arc::clone(crypto),
+            clock: Arc::clone(clock),
+            dev_bypass_enabled: config.dev_auth_bypass,
+            firebase_project_id: config.firebase_project_id.clone(),
+            provider_mode: config.provider_mode,
+            ai_mode: config.ai_mode,
+        })
         .with_live_probe(Arc::new(LiveProviderKeyProbe::new(
             Arc::clone(config),
             Arc::clone(clock),
@@ -1506,9 +1505,14 @@ fn build_core_services(
     ));
     let _ = escalation_slot.set(Arc::clone(&coach));
 
-    let sync = Arc::new(build_sync_service(
-        config, repos, &auth, &proposals, &coach, clock,
-    ));
+    let sync = Arc::new(build_sync_service(&SyncBuildParams {
+        config,
+        repos,
+        auth_service: &auth,
+        proposals_service: &proposals,
+        coach_service: &coach,
+        clock,
+    }));
     CoreServices {
         auth,
         sync,
@@ -1635,14 +1639,24 @@ type SyncAiWiring = (
     Option<Arc<dyn SyncAiResolver>>,
 );
 
-fn build_sync_service(
-    config: &AppConfig,
-    repos: &Repositories,
-    auth_service: &Arc<AuthService>,
-    proposals_service: &Arc<ProposalsService>,
-    coach_service: &Arc<CoachService>,
-    clock: &Arc<dyn Clock>,
-) -> SyncService {
+struct SyncBuildParams<'a> {
+    config: &'a AppConfig,
+    repos: &'a Repositories,
+    auth_service: &'a Arc<AuthService>,
+    proposals_service: &'a Arc<ProposalsService>,
+    coach_service: &'a Arc<CoachService>,
+    clock: &'a Arc<dyn Clock>,
+}
+
+fn build_sync_service(params: &SyncBuildParams<'_>) -> SyncService {
+    let SyncBuildParams {
+        config,
+        repos,
+        auth_service,
+        proposals_service,
+        coach_service,
+        clock,
+    } = *params;
     let provider_factory: Arc<dyn ProviderFactory> = match config.provider_mode {
         ProviderMode::Mock => Arc::new(MockProviderFactory::new(Arc::new(
             MockHealthDataProvider::new(Arc::clone(clock)),
@@ -1772,14 +1786,14 @@ impl SyncAiResolver for LiveSyncAiResolver {
             )
             .await;
 
-        let Ok(triage_route) = select_llm_route(
-            AiRoutingRole::FallbackTriage,
-            gemini_key.is_some(),
-            openrouter_key.is_some(),
-            &self.config,
-            pref,
-            None,
-        ) else {
+        let Ok(triage_route) = select_llm_route(&LlmRouteRequest {
+            role: AiRoutingRole::FallbackTriage,
+            has_gemini: gemini_key.is_some(),
+            has_openrouter: openrouter_key.is_some(),
+            config: &self.config,
+            user_pref: pref,
+            user_model_override: None,
+        }) else {
             return Ok(None);
         };
         let Ok(llm) = build_llm_provider(
@@ -1914,15 +1928,15 @@ mod tests {
             InMemoryKeySource::single(config.master_kek_id.clone(), config.master_kek.clone());
         let crypto: Arc<dyn EnvelopeCrypto> =
             Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(key_source)));
-        Arc::new(AuthService::new(
-            Arc::new(MockAuthRepo::new()),
+        Arc::new(AuthService::new(AuthServiceDeps {
+            repo: Arc::new(MockAuthRepo::new()),
             crypto,
             clock,
-            config.dev_auth_bypass,
-            config.firebase_project_id.clone(),
-            config.provider_mode,
-            config.ai_mode,
-        ))
+            dev_bypass_enabled: config.dev_auth_bypass,
+            firebase_project_id: config.firebase_project_id.clone(),
+            provider_mode: config.provider_mode,
+            ai_mode: config.ai_mode,
+        }))
     }
 
     #[tokio::test]
@@ -2100,3 +2114,7 @@ mod tests {
         assert!(matches!(err, CoachError::Upstream(_)));
     }
 }
+
+#[cfg(test)]
+#[path = "integration_test.rs"]
+mod extra_tests;

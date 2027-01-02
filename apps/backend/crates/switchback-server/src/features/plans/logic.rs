@@ -20,8 +20,7 @@ use switchback_engine::{
 use crate::features::plans::error::PlansError;
 use crate::features::plans::models::{
     GoalMetricDto, PlanBenchmarkItemDto, PlanBenchmarksResponse, PlansScheduleResponse,
-    ScheduleCompletedActivityDto, ScheduleDayDto, ScheduleSessionDto, enum_to_wire,
-    normalize_workout_status_wire, round_1dp,
+    ScheduleCompletedActivityDto, ScheduleDayDto, ScheduleSessionDto, enum_to_wire, round_1dp,
 };
 
 /// Maximum inclusive span allowed on `GET /api/v1/plans/schedule`.
@@ -80,17 +79,20 @@ pub fn parse_plan_priority(raw: &str) -> Result<PlanPriority, PlansError> {
 /// # Errors
 /// Returns [`PlansError::Validation`] on field `status`.
 pub fn parse_plan_status(raw: &str) -> Result<PlanStatus, PlansError> {
-    match raw.trim() {
-        "active" => Ok(PlanStatus::Active),
-        "paused" => Ok(PlanStatus::Paused),
-        "completed" => Ok(PlanStatus::Completed),
-        "archived" => Ok(PlanStatus::Archived),
-        _ => Err(PlansError::Validation {
+    const MAP: &[(&str, PlanStatus)] = &[
+        ("active", PlanStatus::Active),
+        ("paused", PlanStatus::Paused),
+        ("completed", PlanStatus::Completed),
+        ("archived", PlanStatus::Archived),
+    ];
+    let trimmed = raw.trim();
+    MAP.iter()
+        .find_map(|(k, v)| (*k == trimmed).then_some(*v))
+        .ok_or_else(|| PlansError::Validation {
             field: "status".to_owned(),
             code: "invalid_status".to_owned(),
             message: "status must be one of: active, paused, completed, archived".to_owned(),
-        }),
-    }
+        })
 }
 
 /// Validates and parses a sport category string.
@@ -98,20 +100,23 @@ pub fn parse_plan_status(raw: &str) -> Result<PlanStatus, PlansError> {
 /// # Errors
 /// Returns [`PlansError::Validation`] on field `sports`.
 pub fn parse_sport_category(raw: &str) -> Result<SportCategory, PlansError> {
-    match raw.trim() {
-        "running" => Ok(SportCategory::Running),
-        "cycling" => Ok(SportCategory::Cycling),
-        "swimming" => Ok(SportCategory::Swimming),
-        "triathlon" => Ok(SportCategory::Triathlon),
-        "strength" => Ok(SportCategory::Strength),
-        "other" => Ok(SportCategory::Other),
-        _ => Err(PlansError::Validation {
+    const MAP: &[(&str, SportCategory)] = &[
+        ("running", SportCategory::Running),
+        ("cycling", SportCategory::Cycling),
+        ("swimming", SportCategory::Swimming),
+        ("triathlon", SportCategory::Triathlon),
+        ("strength", SportCategory::Strength),
+        ("other", SportCategory::Other),
+    ];
+    let trimmed = raw.trim();
+    MAP.iter()
+        .find_map(|(k, v)| (*k == trimmed).then_some(*v))
+        .ok_or_else(|| PlansError::Validation {
             field: "sports".to_owned(),
             code: "invalid_sport".to_owned(),
             message: "sport must be one of: running, cycling, swimming, triathlon, strength, other"
                 .to_owned(),
-        }),
-    }
+        })
 }
 
 /// Validates and parses a workout intensity string.
@@ -119,20 +124,24 @@ pub fn parse_sport_category(raw: &str) -> Result<SportCategory, PlansError> {
 /// # Errors
 /// Returns [`PlansError::Validation`] on field `intensity`.
 pub fn parse_workout_intensity(raw: &str) -> Result<WorkoutIntensity, PlansError> {
-    match raw.trim() {
-        "recovery" => Ok(WorkoutIntensity::Recovery),
-        "easy" => Ok(WorkoutIntensity::Easy),
-        "moderate" => Ok(WorkoutIntensity::Moderate),
-        "tempo" => Ok(WorkoutIntensity::Tempo),
-        "threshold" => Ok(WorkoutIntensity::Threshold),
-        "vo2_max" | "vo2max" => Ok(WorkoutIntensity::Vo2Max),
-        "strength" => Ok(WorkoutIntensity::Strength),
-        _ => Err(PlansError::Validation {
+    const MAP: &[(&str, WorkoutIntensity)] = &[
+        ("recovery", WorkoutIntensity::Recovery),
+        ("easy", WorkoutIntensity::Easy),
+        ("moderate", WorkoutIntensity::Moderate),
+        ("tempo", WorkoutIntensity::Tempo),
+        ("threshold", WorkoutIntensity::Threshold),
+        ("vo2_max", WorkoutIntensity::Vo2Max),
+        ("vo2max", WorkoutIntensity::Vo2Max),
+        ("strength", WorkoutIntensity::Strength),
+    ];
+    let trimmed = raw.trim();
+    MAP.iter()
+        .find_map(|(k, v)| (*k == trimmed).then_some(*v))
+        .ok_or_else(|| PlansError::Validation {
             field: "intensity".to_owned(),
             code: "invalid_intensity".to_owned(),
             message: "intensity must be one of: recovery, easy, moderate, tempo, threshold, vo2_max, strength".to_owned(),
-        }),
-    }
+        })
 }
 
 /// Validates and parses a workout status string (accepting both `"scheduled"` and `"planned"`).
@@ -505,14 +514,14 @@ fn build_schedule_day(
         .filter_map(|a| a.training_load.filter(|v| v.is_finite() && *v > 0.0))
         .sum();
 
-    let (has_conflict, conflict_reason) = detect_schedule_conflict(
-        &day_workouts,
-        eval.band,
-        eval.status,
+    let (has_conflict, conflict_reason) = detect_schedule_conflict(&ScheduleConflictInput {
+        day_workouts: &day_workouts,
+        band: eval.band,
+        status: eval.status,
         readiness_score,
         planned_load,
-        &budget_plan,
-    );
+        budget_plan: &budget_plan,
+    });
 
     let sessions = map_schedule_sessions(&day_workouts, plan_by_id);
     let completed_activities = map_completed_activities(&day_activities);
@@ -541,21 +550,8 @@ fn map_schedule_sessions(
                 .get(w.plan_id.as_str())
                 .map_or_else(String::new, |p| p.title.clone());
             ScheduleSessionDto {
-                session_id: w.id.as_str().to_owned(),
-                plan_id: w.plan_id.as_str().to_owned(),
                 plan_title,
-                plan_priority: enum_to_wire(&w.plan_priority),
-                sport: enum_to_wire(&w.sport_category),
-                title: w.title.clone(),
-                intensity: enum_to_wire(&w.intensity),
-                planned_duration_min: (w.planned_duration_sec.max(0) + 30) / 60,
-                planned_load: round_1dp(w.planned_tss),
-                status: normalize_workout_status_wire(w.status),
-                description: w.description.clone(),
-                matched_activity_id: w
-                    .matched_activity_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_owned()),
+                core: crate::features::plans::models::SessionCoreDto::from(w),
             }
         })
         .collect()
@@ -579,14 +575,43 @@ fn map_completed_activities(day_activities: &[&Activity]) -> Vec<ScheduleComplet
         .collect()
 }
 
-fn detect_schedule_conflict(
-    day_workouts: &[PlannedWorkout],
+struct ScheduleConflictInput<'a> {
+    day_workouts: &'a [PlannedWorkout],
     band: ReadinessBand,
     status: ReadinessStatus,
     readiness_score: i64,
     planned_load: f64,
+    budget_plan: &'a switchback_engine::RecoveryBudgetPlan,
+}
+
+fn is_over_budget_multi_plan(
+    planned_load: f64,
     budget_plan: &switchback_engine::RecoveryBudgetPlan,
-) -> (bool, Option<String>) {
+    active_sessions: &[&PlannedWorkout],
+) -> bool {
+    let has_reduction =
+        budget_plan.supporting_reduction_tss > 0.0 || budget_plan.primary_reduction_tss > 0.0;
+    let has_primary = active_sessions
+        .iter()
+        .any(|w| w.plan_priority == PlanPriority::Primary);
+    let has_supporting = active_sessions
+        .iter()
+        .any(|w| w.plan_priority == PlanPriority::Supporting);
+    planned_load > budget_plan.effective_budget_tss * 1.15
+        && has_reduction
+        && has_primary
+        && has_supporting
+}
+
+fn detect_schedule_conflict(input: &ScheduleConflictInput<'_>) -> (bool, Option<String>) {
+    let ScheduleConflictInput {
+        day_workouts,
+        band,
+        status,
+        readiness_score,
+        planned_load,
+        budget_plan,
+    } = *input;
     let strained = matches!(band, ReadinessBand::Caution | ReadinessBand::Rest)
         || matches!(
             status,
@@ -600,31 +625,14 @@ fn detect_schedule_conflict(
         .iter()
         .filter(|w| !matches!(w.status, WorkoutStatus::Rest | WorkoutStatus::Skipped))
         .collect();
-    let active_has_primary = active_sessions
-        .iter()
-        .any(|w| w.plan_priority == PlanPriority::Primary);
-    let active_has_supporting = active_sessions
-        .iter()
-        .any(|w| w.plan_priority == PlanPriority::Supporting);
-
     let hard_sessions: Vec<&PlannedWorkout> = active_sessions
         .iter()
         .copied()
         .filter(|w| is_hard_session(w))
         .collect();
-
-    let has_hard_primary = hard_sessions
-        .iter()
-        .any(|w| w.plan_priority == PlanPriority::Primary);
-    let has_hard_supporting = hard_sessions
-        .iter()
-        .any(|w| w.plan_priority == PlanPriority::Supporting);
-    let multi_plan_hard = hard_sessions.len() >= 2 && has_hard_primary && has_hard_supporting;
-
-    let over_budget_multi_plan = planned_load > budget_plan.effective_budget_tss * 1.15
-        && (budget_plan.supporting_reduction_tss > 0.0 || budget_plan.primary_reduction_tss > 0.0)
-        && active_has_primary
-        && active_has_supporting;
+    let multi_plan_hard = has_multi_plan_hard_stack(&hard_sessions);
+    let over_budget_multi_plan =
+        is_over_budget_multi_plan(planned_load, budget_plan, &active_sessions);
 
     if multi_plan_hard || over_budget_multi_plan {
         let trim_note = if budget_plan.supporting_reduction_tss > 0.0 {
@@ -645,6 +653,16 @@ fn detect_schedule_conflict(
     (false, None)
 }
 
+fn has_multi_plan_hard_stack(hard_sessions: &[&PlannedWorkout]) -> bool {
+    hard_sessions.len() >= 2
+        && hard_sessions
+            .iter()
+            .any(|w| w.plan_priority == PlanPriority::Primary)
+        && hard_sessions
+            .iter()
+            .any(|w| w.plan_priority == PlanPriority::Supporting)
+}
+
 fn is_hard_session(w: &PlannedWorkout) -> bool {
     matches!(
         w.intensity,
@@ -653,16 +671,33 @@ fn is_hard_session(w: &PlannedWorkout) -> bool {
         || matches!(w.workout_type, WorkoutType::Race)
 }
 
+/// Borrowed inputs for [`compute_plan_benchmarks`].
+pub struct PlanBenchmarksInput<'a> {
+    /// Target training plan.
+    pub plan: &'a TrainingPlan,
+    /// Recent completed activities.
+    pub activities: &'a [Activity],
+    /// Recent daily wellness snapshots.
+    pub wellness: &'a [DailyWellness],
+    /// Latest persisted benchmark snapshots.
+    pub latest_benchmarks: &'a [Benchmark],
+    /// Current local calendar date.
+    pub today: NaiveDate,
+    /// UTC timestamp stamped onto the response.
+    pub computed_at: DateTime<Utc>,
+}
+
 /// Computes deterministic plan benchmarks and goal projection via `switchback-engine`.
 #[must_use]
-pub fn compute_plan_benchmarks(
-    plan: &TrainingPlan,
-    activities: &[Activity],
-    wellness: &[DailyWellness],
-    latest_benchmarks: &[Benchmark],
-    today: NaiveDate,
-    computed_at: DateTime<Utc>,
-) -> PlanBenchmarksResponse {
+pub fn compute_plan_benchmarks(input: &PlanBenchmarksInput<'_>) -> PlanBenchmarksResponse {
+    let PlanBenchmarksInput {
+        plan,
+        activities,
+        wellness,
+        latest_benchmarks,
+        today,
+        computed_at,
+    } = *input;
     let load_points = build_daily_load_points(wellness, activities);
     let load_series = compute_load_series(&load_points);
     let ctl_delta_28d = load_series
@@ -1279,8 +1314,8 @@ mod tests {
         let reason = day.conflict_reason.as_deref().unwrap();
         assert!(reason.contains("Primary and Supporting"));
         assert!(reason.contains("Supporting plan"));
-        assert_eq!(day.sessions[0].plan_priority, "primary");
-        assert_eq!(day.sessions[1].plan_priority, "supporting");
+        assert_eq!(day.sessions[0].core.plan_priority, "primary");
+        assert_eq!(day.sessions[1].core.plan_priority, "supporting");
 
         let zero_from_neg = round_1dp(-0.01);
         assert_eq!(zero_from_neg.to_bits(), 0.0_f64.to_bits());
@@ -1288,3 +1323,7 @@ mod tests {
         assert!(!round_1dp(-0.0).is_sign_negative());
     }
 }
+
+#[cfg(test)]
+#[path = "logic_test.rs"]
+mod extra_tests;

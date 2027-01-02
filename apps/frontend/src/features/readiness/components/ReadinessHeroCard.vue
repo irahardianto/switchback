@@ -96,77 +96,93 @@ const layerLabel = computed<string>(() => {
   return 'Deterministic';
 });
 
-const guardrailChecks = computed<readonly GuardrailCheck[]>(() => {
-  const { signals, training_load: load } = props.overview;
+function stateBelow(
+  value: number | null,
+  restMax: number,
+  cautionMax: number,
+): GuardrailCheck['state'] {
+  if (value === null) return 'ok';
+  if (value <= restMax) return 'rest';
+  return value <= cautionMax ? 'caution' : 'ok';
+}
 
-  const hrvDelta = signals.hrv_delta_pct;
-  const hrvState: GuardrailCheck['state'] =
-    hrvDelta === null ? 'ok' : hrvDelta <= -15 ? 'rest' : hrvDelta <= -8 ? 'caution' : 'ok';
+function stateAbove(
+  value: number | null,
+  restMin: number,
+  cautionMin: number,
+): GuardrailCheck['state'] {
+  if (value === null) return 'ok';
+  if (value >= restMin) return 'rest';
+  return value >= cautionMin ? 'caution' : 'ok';
+}
 
-  const rhrDelta = signals.resting_hr_delta_bpm;
-  const rhrState: GuardrailCheck['state'] =
-    rhrDelta === null ? 'ok' : rhrDelta >= 5 ? 'rest' : rhrDelta >= 3 ? 'caution' : 'ok';
+function buildHrvGuardrail(signals: ReadinessOverview['signals']): GuardrailCheck {
+  const delta = signals.hrv_delta_pct;
+  return {
+    id: 'hrv',
+    label: 'HRV Balance',
+    detail:
+      signals.hrv_ms !== null
+        ? `${formatHrv(signals.hrv_ms)} (${formatDelta(delta, 1, '%')} vs 30d)`
+        : 'No overnight HRV',
+    state: stateBelow(delta, -15, -8),
+    glossaryTermId: 'hrv',
+  };
+}
 
+function buildRhrGuardrail(signals: ReadinessOverview['signals']): GuardrailCheck {
+  const delta = signals.resting_hr_delta_bpm;
+  return {
+    id: 'rhr',
+    label: 'Resting HR',
+    detail:
+      signals.resting_hr_bpm !== null
+        ? `${Math.round(signals.resting_hr_bpm)} bpm (${formatDelta(delta, 1, ' bpm')})`
+        : 'No RHR reading',
+    state: stateAbove(delta, 5, 3),
+    glossaryTermId: 'rhr',
+  };
+}
+
+function buildSleepGuardrail(signals: ReadinessOverview['signals']): GuardrailCheck {
   const debt = signals.sleep_debt_hours_7d;
-  const sleepState: GuardrailCheck['state'] =
-    debt === null ? 'ok' : debt >= 5 ? 'rest' : debt >= 2.5 ? 'caution' : 'ok';
+  const debtNote = debt !== null ? `${debt.toFixed(1)}h debt` : 'on target';
+  return {
+    id: 'sleep',
+    label: 'Sleep Debt (7d)',
+    detail:
+      signals.sleep_duration_min !== null
+        ? `${formatMinutesCompact(signals.sleep_duration_min)} last night · ${debtNote}`
+        : 'No sleep logged',
+    state: stateAbove(debt, 5, 2.5),
+    glossaryTermId: 'sleep-debt',
+  };
+}
 
-  const acwrState: GuardrailCheck['state'] =
-    load.acwr === null
-      ? 'ok'
-      : load.acwr > 1.5
-        ? 'rest'
-        : load.acwr > 1.3 || load.acwr < 0.8
-          ? 'caution'
-          : 'ok';
+function classifyAcwrGuardrail(acwr: number | null): GuardrailCheck['state'] {
+  if (acwr === null) return 'ok';
+  if (acwr > 1.5) return 'rest';
+  return acwr > 1.3 || acwr < 0.8 ? 'caution' : 'ok';
+}
 
-  const acwrDetail =
-    load.acwr !== null
-      ? load.acwr_zone !== null
-        ? `${load.acwr.toFixed(2)} (${load.acwr_zone.replace('_', ' ')})`
-        : load.acwr.toFixed(2)
-      : '— (building 28d baseline)';
+function buildAcwrGuardrail(load: ReadinessOverview['training_load']): GuardrailCheck {
+  const zoneSuffix = load.acwr_zone !== null ? ` (${load.acwr_zone.replace('_', ' ')})` : '';
+  return {
+    id: 'acwr',
+    label: 'ACWR Load Ratio',
+    detail:
+      load.acwr !== null ? `${load.acwr.toFixed(2)}${zoneSuffix}` : '— (building 28d baseline)',
+    state: classifyAcwrGuardrail(load.acwr),
+    glossaryTermId: 'acwr',
+  };
+}
 
-  return [
-    {
-      id: 'hrv',
-      label: 'HRV Balance',
-      detail:
-        signals.hrv_ms !== null
-          ? `${formatHrv(signals.hrv_ms)} (${formatDelta(hrvDelta, 1, '%')} vs 30d)`
-          : 'No overnight HRV',
-      state: hrvState,
-      glossaryTermId: 'hrv',
-    },
-    {
-      id: 'rhr',
-      label: 'Resting HR',
-      detail:
-        signals.resting_hr_bpm !== null
-          ? `${Math.round(signals.resting_hr_bpm)} bpm (${formatDelta(rhrDelta, 1, ' bpm')})`
-          : 'No RHR reading',
-      state: rhrState,
-      glossaryTermId: 'rhr',
-    },
-    {
-      id: 'sleep',
-      label: 'Sleep Debt (7d)',
-      detail:
-        signals.sleep_duration_min !== null
-          ? `${formatMinutesCompact(signals.sleep_duration_min)} last night · ${debt !== null ? `${debt.toFixed(1)}h debt` : 'on target'}`
-          : 'No sleep logged',
-      state: sleepState,
-      glossaryTermId: 'sleep-debt',
-    },
-    {
-      id: 'acwr',
-      label: 'ACWR Load Ratio',
-      detail: acwrDetail,
-      state: acwrState,
-      glossaryTermId: 'acwr',
-    },
-  ];
-});
+const guardrailChecks = computed<readonly GuardrailCheck[]>(() => [
+  buildHrvGuardrail(props.overview.signals),
+  buildRhrGuardrail(props.overview.signals),
+  buildSleepGuardrail(props.overview.signals),
+  buildAcwrGuardrail(props.overview.training_load),
+]);
 
 const scoreDeltaNote = computed<string>(() => {
   const confidencePct = Math.round(props.overview.triage.confidence * 100);

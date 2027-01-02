@@ -21,7 +21,7 @@ use crate::middleware::public_rate_limit_middleware;
 pub use error::AuthError;
 pub use handler::AuthApiDoc;
 pub use repo::{AuthRepo, LiveKeyProbe, LiveKeyProbeRequest};
-pub use service::AuthService;
+pub use service::{AuthService, AuthServiceDeps};
 
 /// Registers `/auth/**` routes (mounted under `/api/v1` in `router.rs`).
 ///

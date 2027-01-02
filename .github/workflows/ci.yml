@@ -62,11 +62,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Run structural lint guard
+        run: bash scripts/structural-guard.sh --ci
+
       - name: Install Qlty CLI
         uses: qltysh/qlty-action/install@fce2563ad8717eb493d3e387eefe4e262f9cef40 # v2
 
       - name: Run Qlty quality checks
         run: qlty check --all --no-fix --no-upgrade-check
+
+      - name: Enforce zero Qlty smells and duplication
+        run: |
+          set -euo pipefail
+          output="$(qlty smells --all --quiet --no-snippets --no-upgrade-check)"
+          if [ -n "$output" ]; then
+            printf '%s\n' "$output" >&2
+            echo "::error::Qlty detected code smells or duplication. Refactor the flagged locations instead of suppressing checks."
+            exit 1
+          fi
 
   backend:
     name: Backend (Rust + Deny + Audit + SBOM)
@@ -75,6 +88,7 @@ jobs:
     permissions:
       contents: read
       checks: write
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -83,7 +97,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.98.1"
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Cache Cargo workspace
         uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
@@ -101,8 +115,23 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --manifest-path apps/backend/Cargo.toml --workspace --all-targets -- -D warnings
 
-      - name: Run tests
-        run: cargo test --manifest-path apps/backend/Cargo.toml --workspace --locked
+      - name: Install cargo-llvm-cov
+        run: cargo install --locked --version 0.8.5 cargo-llvm-cov
+
+      - name: Run tests with coverage
+        run: cargo llvm-cov --manifest-path apps/backend/Cargo.toml --workspace --locked --ignore-filename-regex '(_test\.rs|/tests/)' --fail-under-lines 88 --lcov --output-path lcov-backend.info
+
+      - name: Upload backend coverage to Qlty
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
+        with:
+          oidc: true
+          files: lcov-backend.info
+          format: lcov
+          strip-prefix: ${{ github.workspace }}
+          tag: backend
+          total-parts-count: 2
+          skip-errors: true
 
       - name: Check licenses, bans & sources (cargo-deny)
         run: |
@@ -135,6 +164,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -164,13 +194,45 @@ jobs:
         run: pnpm --dir apps/frontend type-check
 
       - name: Unit & component tests
-        run: pnpm --dir apps/frontend test
+        run: pnpm --dir apps/frontend test:coverage
+
+      - name: Upload frontend coverage to Qlty
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
+        with:
+          oidc: true
+          files: apps/frontend/coverage/lcov.info
+          format: lcov
+          add-prefix: apps/frontend
+          tag: frontend
+          total-parts-count: 2
+          skip-errors: true
 
       - name: Production build
         run: pnpm --dir apps/frontend build
 
       - name: Dependency vulnerability audit
         run: pnpm --dir apps/frontend audit --audit-level=high
+
+  coverage-complete:
+    name: Coverage Complete (Qlty)
+    needs: [backend, frontend]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Mark Qlty coverage upload complete
+        uses: qltysh/qlty-action/coverage@56bee2d751c94b7bd8de22f64c9b5f398048e13f # v2.8.1
+        with:
+          command: complete
+          oidc: true
+          total-parts-count: 2
+          skip-errors: true
 
   terraform:
     name: Terraform & IaC Security

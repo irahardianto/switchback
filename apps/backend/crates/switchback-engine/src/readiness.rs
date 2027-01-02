@@ -26,8 +26,7 @@ pub fn life_event_score_penalty(active_events: &[LifeEvent]) -> f64 {
     for event in active_events {
         penalty = penalty.saturating_add(life_event_severity_penalty(event.severity));
     }
-    // ALLOW: capped to <= 25 points.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: capped to <= 25 points.
     let capped = penalty.min(25) as f64;
     capped
 }
@@ -388,66 +387,19 @@ pub struct OvertrainingInput {
 pub fn evaluate_overtraining_risk(input: &OvertrainingInput) -> OvertrainingRiskEvaluation {
     let mut risk = 0.0_f64;
     let mut triggers = Vec::new();
+    let signals = [
+        score_hrv_risk(input.hrv_delta_pct),
+        score_rhr_risk(input.rhr_delta_bpm),
+        score_acwr_risk(input.acwr),
+        score_tsb_risk(input.tsb),
+        score_sleep_risk(input.sleep_debt_sec_7d, input.sleep_duration_sec),
+        score_body_battery_risk(input.body_battery_morning),
+        score_stress_risk(input.stress_avg),
+    ];
 
-    if let Some(delta) = input.hrv_delta_pct.filter(|v| v.is_finite()) {
-        if delta <= -18.0 {
-            risk += 0.40;
-            triggers.push("hrv_severely_suppressed".to_owned());
-        } else if delta <= -12.0 {
-            risk += 0.30;
-            triggers.push("hrv_suppressed".to_owned());
-        }
-    }
-
-    if let Some(delta) = input.rhr_delta_bpm.filter(|v| v.is_finite()) {
-        if delta >= 6.0 {
-            risk += 0.35;
-            triggers.push("rhr_strongly_elevated".to_owned());
-        } else if delta >= 4.0 {
-            risk += 0.25;
-            triggers.push("rhr_elevated".to_owned());
-        }
-    }
-
-    if let Some(acwr) = input.acwr.filter(|v| v.is_finite() && *v >= 0.0) {
-        if acwr > 1.5 {
-            risk += 0.35;
-            triggers.push("acwr_high_risk".to_owned());
-        } else if acwr > 1.3 {
-            risk += 0.20;
-            triggers.push("acwr_elevated".to_owned());
-        }
-    }
-
-    if let Some(tsb) = input.tsb.filter(|v| v.is_finite()) {
-        if tsb <= -35.0 {
-            risk += 0.25;
-            triggers.push("deep_fatigue_tsb".to_owned());
-        } else if tsb <= -25.0 {
-            risk += 0.15;
-            triggers.push("elevated_fatigue_tsb".to_owned());
-        }
-    }
-
-    let high_debt = input.sleep_debt_sec_7d.is_some_and(|s| s >= 14_400);
-    let short_night = input
-        .sleep_duration_sec
-        .is_some_and(|s| s > 0 && s < 19_800);
-    if high_debt {
-        risk += 0.20;
-        triggers.push("sleep_debt_high".to_owned());
-    } else if short_night {
-        risk += 0.15;
-        triggers.push("acute_sleep_loss".to_owned());
-    }
-
-    if input.body_battery_morning.is_some_and(|bb| bb < 40) {
-        risk += 0.15;
-        triggers.push("low_body_battery".to_owned());
-    }
-    if input.stress_avg.is_some_and(|stress| stress >= 55) {
-        risk += 0.15;
-        triggers.push("high_stress".to_owned());
+    for (weight, trigger) in signals.into_iter().flatten() {
+        risk += weight;
+        triggers.push(trigger.to_owned());
     }
 
     let clamped_risk = risk.clamp(0.0, 1.0);
@@ -462,6 +414,84 @@ pub fn evaluate_overtraining_risk(input: &OvertrainingInput) -> OvertrainingRisk
         should_escalate: !triggers.is_empty() && clamped_risk >= escalate_threshold,
         triggers,
     }
+}
+
+fn score_low_threshold(
+    value: Option<f64>,
+    severe: (f64, f64, &'static str),
+    moderate: (f64, f64, &'static str),
+) -> Option<(f64, &'static str)> {
+    let v = value.filter(|x| x.is_finite())?;
+    if v <= severe.0 {
+        Some((severe.1, severe.2))
+    } else if v <= moderate.0 {
+        Some((moderate.1, moderate.2))
+    } else {
+        None
+    }
+}
+
+fn score_hrv_risk(hrv_delta_pct: Option<f64>) -> Option<(f64, &'static str)> {
+    score_low_threshold(
+        hrv_delta_pct,
+        (-18.0, 0.40, "hrv_severely_suppressed"),
+        (-12.0, 0.30, "hrv_suppressed"),
+    )
+}
+
+fn score_tsb_risk(tsb: Option<f64>) -> Option<(f64, &'static str)> {
+    score_low_threshold(
+        tsb,
+        (-35.0, 0.25, "deep_fatigue_tsb"),
+        (-25.0, 0.15, "elevated_fatigue_tsb"),
+    )
+}
+
+fn score_rhr_risk(rhr_delta_bpm: Option<f64>) -> Option<(f64, &'static str)> {
+    let delta = rhr_delta_bpm.filter(|v| v.is_finite())?;
+    if delta >= 6.0 {
+        Some((0.35, "rhr_strongly_elevated"))
+    } else if delta >= 4.0 {
+        Some((0.25, "rhr_elevated"))
+    } else {
+        None
+    }
+}
+
+fn score_acwr_risk(acwr: Option<f64>) -> Option<(f64, &'static str)> {
+    let ratio = acwr.filter(|v| v.is_finite() && *v >= 0.0)?;
+    if ratio > 1.5 {
+        Some((0.35, "acwr_high_risk"))
+    } else if ratio > 1.3 {
+        Some((0.20, "acwr_elevated"))
+    } else {
+        None
+    }
+}
+
+fn score_sleep_risk(
+    sleep_debt_sec_7d: Option<i64>,
+    sleep_duration_sec: Option<i64>,
+) -> Option<(f64, &'static str)> {
+    if sleep_debt_sec_7d.is_some_and(|s| s >= 14_400) {
+        Some((0.20, "sleep_debt_high"))
+    } else if sleep_duration_sec.is_some_and(|s| s > 0 && s < 19_800) {
+        Some((0.15, "acute_sleep_loss"))
+    } else {
+        None
+    }
+}
+
+fn score_body_battery_risk(body_battery_morning: Option<i64>) -> Option<(f64, &'static str)> {
+    body_battery_morning
+        .is_some_and(|bb| bb < 40)
+        .then_some((0.15, "low_body_battery"))
+}
+
+fn score_stress_risk(stress_avg: Option<i64>) -> Option<(f64, &'static str)> {
+    stress_avg
+        .is_some_and(|stress| stress >= 55)
+        .then_some((0.15, "high_stress"))
 }
 
 struct ScoreComponents<'a> {
@@ -548,8 +578,7 @@ fn score_sleep(
         let ratio = (sec as f64) / (components.target_sleep_sec as f64);
         ((ratio - 0.5) / 0.5 * 60.0 + 35.0).clamp(10.0, 100.0)
     });
-    // ALLOW: sleep scores are bounded 0..=100.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: sleep scores are bounded 0..=100.
     let score_sub = components.sleep_score.map(|s| s as f64);
 
     let mut base = match (duration_sub, score_sub) {
@@ -559,8 +588,7 @@ fn score_sleep(
         (None, None) => return None,
     };
 
-    // ALLOW: sleep debt seconds are bounded by 7 * 86_400.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: sleep debt seconds are bounded by 7 * 86_400.
     let debt_hours = components.sleep_debt_sec_7d.unwrap_or(0).max(0) as f64 / 3600.0;
     let debt_penalty = (debt_hours * 3.0).min(30.0);
     base = (base - debt_penalty).clamp(5.0, 100.0);
@@ -601,13 +629,11 @@ fn score_battery_and_stress(
     components: &ScoreComponents<'_>,
     factors: &mut Vec<ReadinessFactor>,
 ) -> Option<f64> {
-    // ALLOW: battery and stress are bounded 0..=100.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: battery and stress are bounded 0..=100.
     let battery_sub = components
         .body_battery_morning
         .map(|bb| (bb as f64 * 0.9 + 10.0).clamp(10.0, 100.0));
-    // ALLOW: stress level is bounded 0..=100.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: stress level is bounded 0..=100.
     let stress_sub = components
         .stress_avg
         .map(|stress| (110.0 - stress as f64 * 1.2).clamp(10.0, 100.0));
@@ -773,8 +799,7 @@ fn mean_in_range(
     if count == 0 {
         return None;
     }
-    // ALLOW: wellness window sample count is small (<= 30).
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss)] // ALLOW: wellness window sample count is small (<= 30).
     let mean = sum / (count as f64);
     mean.is_finite().then_some(mean)
 }
@@ -812,7 +837,8 @@ mod tests {
         AcwrZone, BodyBatterySummary, HrvStatus, HrvSummary, SleepSummary, StressSummary,
     };
 
-    fn make_wellness(
+    #[derive(Clone, Copy)]
+    struct WellnessFixture {
         date: NaiveDate,
         hrv: Option<f64>,
         rhr: Option<i64>,
@@ -820,26 +846,28 @@ mod tests {
         sleep_score: Option<i64>,
         battery_morning: Option<i64>,
         stress_avg: Option<i64>,
-    ) -> DailyWellness {
+    }
+
+    fn make_wellness(fixture: WellnessFixture) -> DailyWellness {
         let now = Utc.with_ymd_and_hms(2026, 12, 31, 6, 0, 0).unwrap();
         DailyWellness {
-            date,
-            sleep: sleep_sec.map(|d| SleepSummary {
+            date: fixture.date,
+            sleep: fixture.sleep_sec.map(|d| SleepSummary {
                 duration_sec: Some(d),
-                score: sleep_score,
+                score: fixture.sleep_score,
                 ..SleepSummary::default()
             }),
-            hrv: hrv.map(|v| HrvSummary {
+            hrv: fixture.hrv.map(|v| HrvSummary {
                 last_night_avg_ms: Some(v),
                 status: HrvStatus::Balanced,
                 ..HrvSummary::default()
             }),
-            rhr_bpm: rhr,
-            body_battery: battery_morning.map(|m| BodyBatterySummary {
+            rhr_bpm: fixture.rhr,
+            body_battery: fixture.battery_morning.map(|m| BodyBatterySummary {
                 morning_high: Some(m),
                 ..BodyBatterySummary::default()
             }),
-            stress: stress_avg.map(|s| StressSummary {
+            stress: fixture.stress_avg.map(|s| StressSummary {
                 avg_level: Some(s),
                 ..StressSummary::default()
             }),
@@ -881,25 +909,25 @@ mod tests {
         let mut history = Vec::new();
         for offset in 1..=30 {
             let sleep = if offset <= 6 { 25_200 } else { 28_800 };
-            history.push(make_wellness(
-                today - Duration::days(offset),
-                Some(60.0),
-                Some(50),
-                Some(sleep),
-                Some(82),
-                Some(85),
-                Some(24),
-            ));
+            history.push(make_wellness(WellnessFixture {
+                date: today - Duration::days(offset),
+                hrv: Some(60.0),
+                rhr: Some(50),
+                sleep_sec: Some(sleep),
+                sleep_score: Some(82),
+                battery_morning: Some(85),
+                stress_avg: Some(24),
+            }));
         }
-        history.push(make_wellness(
-            today,
-            Some(48.0), // -20% vs 60.0 baseline
-            Some(56),   // +6 bpm vs 50.0 baseline
-            Some(19_080),
-            Some(58),
-            Some(36),
-            Some(58),
-        ));
+        history.push(make_wellness(WellnessFixture {
+            date: today,
+            hrv: Some(48.0), // -20% vs 60.0 baseline
+            rhr: Some(56),   // +6 bpm vs 50.0 baseline
+            sleep_sec: Some(19_080),
+            sleep_score: Some(58),
+            battery_morning: Some(36),
+            stress_avg: Some(58),
+        }));
 
         let load = LoadMetrics {
             date: today,
@@ -943,15 +971,15 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         let mut history = Vec::new();
         for offset in 0..=30 {
-            history.push(make_wellness(
-                today - Duration::days(offset),
-                Some(62.0),
-                Some(49),
-                Some(29_400),
-                Some(88),
-                Some(90),
-                Some(20),
-            ));
+            history.push(make_wellness(WellnessFixture {
+                date: today - Duration::days(offset),
+                hrv: Some(62.0),
+                rhr: Some(49),
+                sleep_sec: Some(29_400),
+                sleep_score: Some(88),
+                battery_morning: Some(90),
+                stress_avg: Some(20),
+            }));
         }
         let load = LoadMetrics {
             date: today,

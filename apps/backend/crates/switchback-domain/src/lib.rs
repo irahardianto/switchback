@@ -8,6 +8,7 @@ pub mod enums;
 pub mod error;
 pub mod ids;
 pub mod planning;
+pub mod sanitize;
 pub mod telemetry;
 pub mod user;
 
@@ -30,6 +31,7 @@ pub use planning::{
     CoachConversation, CoachMessage, GoalMetric, LifeEvent, PlannedWorkout, Proposal, ProposalDiff,
     SyncCounts, SyncJob, TrainingPlan, UsageMonthly,
 };
+pub use sanitize::scrub_secret_patterns;
 pub use telemetry::{
     Activity, Benchmark, BodyBatterySummary, DailyWellness, HrZone, HrvSummary, LapSummary,
     PhysioZones, PowerZone, ReadinessSnapshot, SleepSummary, Spo2Summary, StreamChunk,

@@ -50,11 +50,11 @@ pub fn parse_proposal_status(raw: &str) -> Result<ProposalStatus, ProposalsError
         "escalated" => Ok(ProposalStatus::Escalated),
         "superseded" => Ok(ProposalStatus::Superseded),
         "expired" => Ok(ProposalStatus::Expired),
-        _ => Err(ProposalsError::Validation {
-            field: "status".to_owned(),
-            code: "invalid_status".to_owned(),
-            message: "status must be one of: pending, accepted, dismissed, escalated, superseded, expired".to_owned(),
-        }),
+        _ => Err(ProposalsError::validation(
+            "status",
+            "invalid_status",
+            "status must be one of: pending, accepted, dismissed, escalated, superseded, expired",
+        )),
     }
 }
 
@@ -65,11 +65,11 @@ pub fn parse_proposal_status(raw: &str) -> Result<ProposalStatus, ProposalsError
 pub fn validate_page_limit(raw: Option<u32>) -> Result<u32, ProposalsError> {
     let limit = raw.unwrap_or(DEFAULT_PAGE_LIMIT);
     if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return Err(ProposalsError::Validation {
-            field: "limit".to_owned(),
-            code: "range".to_owned(),
-            message: format!("limit must be between 1 and {MAX_PAGE_LIMIT}"),
-        });
+        return Err(ProposalsError::validation(
+            "limit",
+            "range",
+            format!("limit must be between 1 and {MAX_PAGE_LIMIT}"),
+        ));
     }
     Ok(limit)
 }
@@ -91,26 +91,18 @@ pub fn encode_cursor(sort: DateTime<Utc>, id: &ProposalId) -> String {
 /// # Errors
 /// Returns [`ProposalsError::Validation`] on field `cursor`.
 pub fn decode_cursor(raw: &str) -> Result<ProposalCursor, ProposalsError> {
-    let bytes =
-        URL_SAFE_NO_PAD
-            .decode(raw.trim().as_bytes())
-            .map_err(|_| ProposalsError::Validation {
-                field: "cursor".to_owned(),
-                code: "invalid_cursor".to_owned(),
-                message: "cursor is malformed".to_owned(),
-            })?;
-    let parsed: ProposalCursor =
-        serde_json::from_slice(&bytes).map_err(|_| ProposalsError::Validation {
-            field: "cursor".to_owned(),
-            code: "invalid_cursor".to_owned(),
-            message: "cursor payload is invalid".to_owned(),
-        })?;
+    let bytes = URL_SAFE_NO_PAD.decode(raw.trim().as_bytes()).map_err(|_| {
+        ProposalsError::validation("cursor", "invalid_cursor", "cursor is malformed")
+    })?;
+    let parsed: ProposalCursor = serde_json::from_slice(&bytes).map_err(|_| {
+        ProposalsError::validation("cursor", "invalid_cursor", "cursor payload is invalid")
+    })?;
     if parsed.v != 1 || parsed.id.is_empty() {
-        return Err(ProposalsError::Validation {
-            field: "cursor".to_owned(),
-            code: "invalid_cursor".to_owned(),
-            message: "unsupported cursor version or identifier".to_owned(),
-        });
+        return Err(ProposalsError::validation(
+            "cursor",
+            "invalid_cursor",
+            "unsupported cursor version or identifier",
+        ));
     }
     Ok(parsed)
 }
@@ -134,11 +126,11 @@ pub fn validate_idempotency_key(raw: Option<&str>) -> Result<Option<String>, Pro
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
     {
-        return Err(ProposalsError::Validation {
-            field: "Idempotency-Key".to_owned(),
-            code: "invalid_header".to_owned(),
-            message: "Idempotency-Key must be 1..=128 safe ASCII characters".to_owned(),
-        });
+        return Err(ProposalsError::validation(
+            "Idempotency-Key",
+            "invalid_header",
+            "Idempotency-Key must be 1..=128 safe ASCII characters",
+        ));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -159,11 +151,11 @@ pub fn validate_optional_note(
         return Ok(None);
     }
     if trimmed.chars().count() > MAX_NOTE_LEN {
-        return Err(ProposalsError::Validation {
-            field: field.to_owned(),
-            code: "length".to_owned(),
-            message: format!("{field} must not exceed {MAX_NOTE_LEN} characters"),
-        });
+        return Err(ProposalsError::validation(
+            field,
+            "length",
+            format!("{field} must not exceed {MAX_NOTE_LEN} characters"),
+        ));
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -205,11 +197,11 @@ pub fn decide_accept(
     }
 
     if proposal.diffs.len() > MAX_PROPOSAL_DIFFS {
-        return Err(ProposalsError::Validation {
-            field: "diffs".to_owned(),
-            code: "too_many_diffs".to_owned(),
-            message: format!("proposal cannot exceed {MAX_PROPOSAL_DIFFS} diff operations"),
-        });
+        return Err(ProposalsError::validation(
+            "diffs",
+            "too_many_diffs",
+            format!("proposal cannot exceed {MAX_PROPOSAL_DIFFS} diff operations"),
+        ));
     }
 
     Ok(AcceptDecision::Apply)

@@ -101,6 +101,14 @@ const INTENSITY_LABELS: Readonly<Record<string, string>> = {
   strength: 'Strength session',
 };
 
+const AFTER_FALLBACK_LABELS: Readonly<Record<ProposalDiffOp, (tier: string) => string>> = {
+  move_session: (tier) => `${tier} rescheduled session`,
+  scale_load: (tier) => `${tier} trimmed session`,
+  add_session: (tier) => `${tier} added session`,
+  skip_session: () => 'Skipped for recovery',
+  modify_session: (tier) => `${tier} adapted session`,
+};
+
 function formatSnapshotFallback(diff: ProposalDiff, side: 'before' | 'after'): string {
   const snapshot = side === 'before' ? diff.before : diff.after;
   if (snapshot?.title) {
@@ -113,19 +121,7 @@ function formatSnapshotFallback(diff: ProposalDiff, side: 'before' | 'after'): s
   if (side === 'before') {
     return `${tier} scheduled session`;
   }
-  switch (diff.operation) {
-    case 'move_session':
-      return `${tier} rescheduled session`;
-    case 'scale_load':
-      return `${tier} trimmed session`;
-    case 'add_session':
-      return `${tier} added session`;
-    case 'skip_session':
-      return 'Skipped for recovery';
-    case 'modify_session':
-    default:
-      return `${tier} adapted session`;
-  }
+  return AFTER_FALLBACK_LABELS[diff.operation](tier);
 }
 
 function formatNullSnapshotLabel(diff: ProposalDiff, side: 'before' | 'after'): string {

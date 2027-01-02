@@ -111,195 +111,165 @@ function createInitialApiKeys(): Map<ProviderId, ApiKeyStatus> {
   return slots;
 }
 
-/**
- * Creates a deterministic seeded `AuthApi` double for `VITE_API_MODE=mock` and unit tests.
- * Never retains or echoes plaintext API keys; only stores the last 4 masked characters.
- */
-export function createMockAuthApi(): AuthApi {
-  let user = createInitialUser();
-  let settings = createInitialSettings();
-  let toggles = createInitialToggles();
-  const apiKeySlots = createInitialApiKeys();
+function mergeDefined<T extends object>(base: T, patch: Readonly<Partial<T>>): T {
+  const next = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      (next as Record<string, unknown>)[key] = value;
+    }
+  }
+  return next;
+}
 
-  const authConfig: AuthConfig = {
+function emptyApiKeySlot(provider: ProviderId): ApiKeyStatus {
+  return {
+    provider,
+    configured: false,
+    masked_suffix: null,
+    label: null,
+    region: null,
+    updated_at: null,
+  };
+}
+
+function cloneToggles(toggles: UserToggles): UserToggles {
+  return {
+    sports: { ...toggles.sports },
+    metrics: { ...toggles.metrics },
+    updated_at: toggles.updated_at,
+  };
+}
+
+class MockAuthApi implements AuthApi {
+  private user = createInitialUser();
+  private settings = createInitialSettings();
+  private toggles = createInitialToggles();
+  private readonly apiKeySlots = createInitialApiKeys();
+  private readonly authConfig: AuthConfig = {
     auth_mode: 'dev_bypass',
     dev_login_enabled: true,
     firebase_project_id: null,
   };
 
-  return {
-    getAuthConfig(): Promise<AuthConfig> {
-      return Promise.resolve({ ...authConfig });
-    },
+  getAuthConfig(): Promise<AuthConfig> {
+    return Promise.resolve({ ...this.authConfig });
+  }
 
-    devLogin(): Promise<DevLoginResponse> {
-      return Promise.resolve({
-        access_token: 'dev-local-token',
-        token_type: 'Bearer',
-        expires_in: 86_400,
-        user: { ...user, primary_sports: [...user.primary_sports] },
-      });
-    },
+  devLogin(): Promise<DevLoginResponse> {
+    return Promise.resolve({
+      access_token: 'dev-local-token',
+      token_type: 'Bearer',
+      expires_in: 86_400,
+      user: { ...this.user, primary_sports: [...this.user.primary_sports] },
+    });
+  }
 
-    signInWithGoogle(): Promise<string> {
-      return Promise.resolve('mock-firebase-token');
-    },
+  signInWithGoogle(): Promise<string> {
+    return Promise.resolve('mock-firebase-token');
+  }
 
-    signOutExternal(): Promise<void> {
-      return Promise.resolve();
-    },
+  signOutExternal(): Promise<void> {
+    return Promise.resolve();
+  }
 
-    getMe(): Promise<AuthMeResponse> {
-      return Promise.resolve({ ...user, primary_sports: [...user.primary_sports] });
-    },
+  getMe(): Promise<AuthMeResponse> {
+    return Promise.resolve({ ...this.user, primary_sports: [...this.user.primary_sports] });
+  }
 
-    updateProfile(payload: UpdateProfileRequest): Promise<AuthMeResponse> {
-      const validated = UpdateProfileRequestSchema.parse(payload);
-      user = {
-        ...user,
-        ...(validated.display_name !== undefined ? { display_name: validated.display_name } : {}),
-        ...(validated.timezone !== undefined ? { timezone: validated.timezone } : {}),
-        ...(validated.units !== undefined ? { units: validated.units } : {}),
-        ...(validated.date_of_birth !== undefined
-          ? { date_of_birth: validated.date_of_birth }
-          : {}),
-        ...(validated.height_cm !== undefined ? { height_cm: validated.height_cm } : {}),
-        ...(validated.sex !== undefined ? { sex: validated.sex } : {}),
-        ...(validated.primary_sports !== undefined
-          ? { primary_sports: [...validated.primary_sports] }
-          : {}),
-        updated_at: new Date().toISOString(),
-      };
-      return Promise.resolve({ ...user, primary_sports: [...user.primary_sports] });
-    },
+  updateProfile(payload: UpdateProfileRequest): Promise<AuthMeResponse> {
+    const validated = UpdateProfileRequestSchema.parse(payload);
+    const merged = mergeDefined(this.user, validated as Partial<AuthMeResponse>);
+    this.user = {
+      ...merged,
+      primary_sports: [...merged.primary_sports],
+      updated_at: new Date().toISOString(),
+    };
+    return Promise.resolve({ ...this.user, primary_sports: [...this.user.primary_sports] });
+  }
 
-    getSettings(): Promise<UserSettings> {
-      return Promise.resolve({ ...settings });
-    },
+  getSettings(): Promise<UserSettings> {
+    return Promise.resolve({ ...this.settings });
+  }
 
-    updateSettings(payload: UpdateSettingsRequest): Promise<UserSettings> {
-      const validated = UpdateSettingsRequestSchema.parse(payload);
-      settings = {
-        ...settings,
-        ...(validated.morning_sync_time !== undefined
-          ? { morning_sync_time: validated.morning_sync_time }
-          : {}),
-        ...(validated.evening_sync_time !== undefined
-          ? { evening_sync_time: validated.evening_sync_time }
-          : {}),
-        ...(validated.auto_sync_enabled !== undefined
-          ? { auto_sync_enabled: validated.auto_sync_enabled }
-          : {}),
-        ...(validated.garmin_region !== undefined
-          ? { garmin_region: validated.garmin_region }
-          : {}),
-        ...(validated.llm_provider_preference !== undefined
-          ? { llm_provider_preference: validated.llm_provider_preference }
-          : {}),
-        ...(validated.llm_model !== undefined ? { llm_model: validated.llm_model } : {}),
-        ...(validated.theme_preference !== undefined
-          ? { theme_preference: validated.theme_preference }
-          : {}),
-        ...(validated.coach_persona !== undefined
-          ? { coach_persona: validated.coach_persona }
-          : {}),
-        ...(validated.recovery_sensitivity !== undefined
-          ? { recovery_sensitivity: validated.recovery_sensitivity }
-          : {}),
-        updated_at: new Date().toISOString(),
-      };
-      return Promise.resolve({ ...settings });
-    },
+  updateSettings(payload: UpdateSettingsRequest): Promise<UserSettings> {
+    const validated = UpdateSettingsRequestSchema.parse(payload);
+    this.settings = {
+      ...mergeDefined(this.settings, validated as Partial<UserSettings>),
+      updated_at: new Date().toISOString(),
+    };
+    return Promise.resolve({ ...this.settings });
+  }
 
-    getToggles(): Promise<UserToggles> {
-      return Promise.resolve({
-        sports: { ...toggles.sports },
-        metrics: { ...toggles.metrics },
-        updated_at: toggles.updated_at,
-      });
-    },
+  getToggles(): Promise<UserToggles> {
+    return Promise.resolve(cloneToggles(this.toggles));
+  }
 
-    updateToggles(payload: UpdateTogglesRequest): Promise<UserToggles> {
-      const validated = UpdateTogglesRequestSchema.parse(payload);
-      toggles = {
-        sports: { ...validated.sports },
-        metrics: { ...validated.metrics },
-        updated_at: new Date().toISOString(),
-      };
-      return Promise.resolve({
-        sports: { ...toggles.sports },
-        metrics: { ...toggles.metrics },
-        updated_at: toggles.updated_at,
-      });
-    },
+  updateToggles(payload: UpdateTogglesRequest): Promise<UserToggles> {
+    const validated = UpdateTogglesRequestSchema.parse(payload);
+    this.toggles = {
+      sports: { ...validated.sports },
+      metrics: { ...validated.metrics },
+      updated_at: new Date().toISOString(),
+    };
+    return Promise.resolve(cloneToggles(this.toggles));
+  }
 
-    listApiKeys(): Promise<ApiKeysResponse> {
-      const keys = PROVIDER_SLOT_ORDER.map((provider) => {
-        const entry = apiKeySlots.get(provider);
-        if (entry) {
-          return { ...entry };
-        }
-        return {
-          provider,
-          configured: false,
-          masked_suffix: null,
-          label: null,
-          region: null,
-          updated_at: null,
-        };
-      });
-      return Promise.resolve({ keys });
-    },
+  listApiKeys(): Promise<ApiKeysResponse> {
+    const keys = PROVIDER_SLOT_ORDER.map((provider) => {
+      const entry = this.apiKeySlots.get(provider);
+      return entry ? { ...entry } : emptyApiKeySlot(provider);
+    });
+    return Promise.resolve({ keys });
+  }
 
-    upsertApiKey(provider: ProviderId, payload: UpsertApiKeyRequest): Promise<ApiKeyStatus> {
-      const validated = UpsertApiKeyRequestSchema.parse(payload);
-      // Retain only the last 4 characters — never store or echo plaintext secrets.
-      const maskedSuffix = validated.api_key.slice(-4);
-      const next: ApiKeyStatus = {
-        provider,
-        configured: true,
-        masked_suffix: maskedSuffix,
-        label: validated.label ?? null,
-        region: provider === 'garmin_personal_api' ? (validated.region ?? 'global') : null,
-        updated_at: new Date().toISOString(),
-      };
-      apiKeySlots.set(provider, next);
-      return Promise.resolve({ ...next });
-    },
+  upsertApiKey(provider: ProviderId, payload: UpsertApiKeyRequest): Promise<ApiKeyStatus> {
+    const validated = UpsertApiKeyRequestSchema.parse(payload);
+    // Retain only the last 4 characters — never store or echo plaintext secrets.
+    const next: ApiKeyStatus = {
+      provider,
+      configured: true,
+      masked_suffix: validated.api_key.slice(-4),
+      label: validated.label ?? null,
+      region: provider === 'garmin_personal_api' ? (validated.region ?? 'global') : null,
+      updated_at: new Date().toISOString(),
+    };
+    this.apiKeySlots.set(provider, next);
+    return Promise.resolve({ ...next });
+  }
 
-    deleteApiKey(provider: ProviderId): Promise<void> {
-      apiKeySlots.set(provider, {
-        provider,
-        configured: false,
-        masked_suffix: null,
-        label: null,
-        region: null,
-        updated_at: null,
-      });
-      return Promise.resolve();
-    },
+  deleteApiKey(provider: ProviderId): Promise<void> {
+    this.apiKeySlots.set(provider, emptyApiKeySlot(provider));
+    return Promise.resolve();
+  }
 
-    verifyApiKey(provider: ProviderId): Promise<VerifyApiKeyResponse> {
-      const entry = apiKeySlots.get(provider);
-      if (!entry?.configured) {
-        return Promise.reject(
-          new ApiProblemError({
-            status: 404,
-            problemType: 'urn:switchback:problem:not-found',
-            title: 'Not Found',
-            detail: `No API key configured for ${provider}.`,
-            instance: `/api/v1/auth/api-keys/${provider}/verify`,
-            correlationId: 'mock-verify-not-found',
-          }),
-        );
-      }
-      return Promise.resolve({
-        provider,
-        valid: true,
-        checked_at: new Date().toISOString(),
-        mode: 'mock',
-        message: 'Connection verified (mock mode).',
-      });
-    },
-  };
+  verifyApiKey(provider: ProviderId): Promise<VerifyApiKeyResponse> {
+    const entry = this.apiKeySlots.get(provider);
+    if (!entry?.configured) {
+      return Promise.reject(
+        new ApiProblemError({
+          status: 404,
+          problemType: 'urn:switchback:problem:not-found',
+          title: 'Not Found',
+          detail: `No API key configured for ${provider}.`,
+          instance: `/api/v1/auth/api-keys/${provider}/verify`,
+          correlationId: 'mock-verify-not-found',
+        }),
+      );
+    }
+    return Promise.resolve({
+      provider,
+      valid: true,
+      checked_at: new Date().toISOString(),
+      mode: 'mock',
+      message: 'Connection verified (mock mode).',
+    });
+  }
+}
+
+/**
+ * Creates a deterministic seeded `AuthApi` double for `VITE_API_MODE=mock` and unit tests.
+ * Never retains or echoes plaintext API keys; only stores the last 4 masked characters.
+ */
+export function createMockAuthApi(): AuthApi {
+  return new MockAuthApi();
 }

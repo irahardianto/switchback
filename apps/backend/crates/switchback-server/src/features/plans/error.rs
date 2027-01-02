@@ -56,3 +56,7 @@ impl From<PlansError> for AppError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_test.rs"]
+mod tests;

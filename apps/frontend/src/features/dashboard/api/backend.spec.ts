@@ -203,4 +203,62 @@ describe('createBackendDashboardApi', () => {
     expect(syncJob.status).toBe('completed');
     expect(post).toHaveBeenCalledWith('/api/v1/sync', { backfill_days: 7 });
   });
+
+  it('covers overview, trends, wellness, plans, benchmarks, proposal actions, and recent activities', async () => {
+    const { createMockDashboardApi } = await import('./mock');
+    const mockApi = createMockDashboardApi();
+    const overview = await mockApi.getReadinessOverview();
+    const trends = await mockApi.getReadinessTrends(14);
+    const wellness = await mockApi.getWellness();
+    const plans = await mockApi.listActivePlans();
+    const firstPlan = plans.items[0];
+    if (!firstPlan) throw new Error('Expected active plan');
+    const benchmarks = await mockApi.getPlanBenchmarks(firstPlan.plan_id);
+    const activities = await mockApi.listRecentActivities(3);
+    const proposals = await mockApi.listPendingProposals();
+    const firstProposal = proposals.items[0];
+    if (!firstProposal) throw new Error('Expected pending proposal');
+    const escalated = await mockApi.escalateProposal(firstProposal.proposal_id, 'why?');
+    const accepted = await mockApi.acceptProposal(firstProposal.proposal_id, 'ok');
+    const dismissedApi = createMockDashboardApi();
+    const dismissed = await dismissedApi.dismissProposal(firstProposal.proposal_id, 'skip');
+
+    const { client, get, post } = createStubClient();
+    get
+      .mockResolvedValueOnce(overview)
+      .mockResolvedValueOnce(trends)
+      .mockResolvedValueOnce(wellness)
+      .mockResolvedValueOnce(plans)
+      .mockResolvedValueOnce(benchmarks)
+      .mockResolvedValueOnce(activities);
+    post
+      .mockResolvedValueOnce(accepted)
+      .mockResolvedValueOnce(dismissed)
+      .mockResolvedValueOnce(escalated);
+
+    const api = createBackendDashboardApi(client);
+    await expect(api.getReadinessOverview('2026-12-31')).resolves.toMatchObject({
+      score: overview.score,
+    });
+    await expect(api.getReadinessTrends(14)).resolves.toMatchObject({ days: trends.days });
+    await expect(
+      api.getWellness({ start_date: '2026-12-01', end_date: '2026-12-31' }),
+    ).resolves.toMatchObject({ items: wellness.items });
+    await expect(api.listActivePlans()).resolves.toMatchObject({ items: plans.items });
+    await expect(api.getPlanBenchmarks(firstPlan.plan_id)).resolves.toMatchObject({
+      plan_id: firstPlan.plan_id,
+    });
+    await expect(api.listRecentActivities(3)).resolves.toMatchObject({
+      total_count: activities.total_count,
+    });
+    await expect(api.acceptProposal(firstProposal.proposal_id, 'ok')).resolves.toMatchObject({
+      updated_plan_ids: accepted.updated_plan_ids,
+    });
+    await expect(api.dismissProposal(firstProposal.proposal_id, 'skip')).resolves.toMatchObject({
+      status: 'dismissed',
+    });
+    await expect(api.escalateProposal(firstProposal.proposal_id, 'why?')).resolves.toMatchObject({
+      conversation_id: escalated.conversation_id,
+    });
+  });
 });

@@ -32,10 +32,12 @@ pub const BASELINE_WARMUP_DAYS: i64 = 69;
 /// # Errors
 /// Returns [`ReadinessError::Validation`] if `raw` does not strictly match `YYYY-MM-DD`.
 pub fn parse_date_field(field: &str, raw: &str) -> Result<NaiveDate, ReadinessError> {
-    validate_date_str(raw.trim()).map_err(|_| ReadinessError::Validation {
-        field: field.to_owned(),
-        code: "invalid_date".to_owned(),
-        message: format!("{field} must be formatted as YYYY-MM-DD"),
+    validate_date_str(raw.trim()).map_err(|_| {
+        ReadinessError::validation(
+            field,
+            "invalid_date",
+            format!("{field} must be formatted as YYYY-MM-DD"),
+        )
     })
 }
 
@@ -46,11 +48,11 @@ pub fn parse_date_field(field: &str, raw: &str) -> Result<NaiveDate, ReadinessEr
 pub fn validate_trend_days(days: Option<i64>) -> Result<i64, ReadinessError> {
     let resolved = days.unwrap_or(DEFAULT_TREND_DAYS);
     if !(MIN_TREND_DAYS..=MAX_TREND_DAYS).contains(&resolved) {
-        return Err(ReadinessError::Validation {
-            field: "days".to_owned(),
-            code: "range".to_owned(),
-            message: format!("days must be between {MIN_TREND_DAYS} and {MAX_TREND_DAYS}"),
-        });
+        return Err(ReadinessError::validation(
+            "days",
+            "range",
+            format!("days must be between {MIN_TREND_DAYS} and {MAX_TREND_DAYS}"),
+        ));
     }
     Ok(resolved)
 }
@@ -64,11 +66,11 @@ pub fn validate_date_order(
     end_date: NaiveDate,
 ) -> Result<(), ReadinessError> {
     if end_date < start_date {
-        return Err(ReadinessError::Validation {
-            field: "end_date".to_owned(),
-            code: "end_before_start".to_owned(),
-            message: "end_date must be greater than or equal to start_date".to_owned(),
-        });
+        return Err(ReadinessError::validation(
+            "end_date",
+            "end_before_start",
+            "end_date must be greater than or equal to start_date",
+        ));
     }
     Ok(())
 }
@@ -88,11 +90,11 @@ pub fn parse_life_event_kind(raw: &str) -> Result<LifeEventKind, ReadinessError>
         "altitude" => Ok(LifeEventKind::Altitude),
         "note" => Ok(LifeEventKind::Note),
         "other" => Ok(LifeEventKind::Other),
-        _ => Err(ReadinessError::Validation {
-            field: "kind".to_owned(),
-            code: "invalid_kind".to_owned(),
-            message: "kind must be one of: travel, illness, injury, late_night, high_work_stress, poor_sleep, altitude, note, other".to_owned(),
-        }),
+        _ => Err(ReadinessError::validation(
+            "kind",
+            "invalid_kind",
+            "kind must be one of: travel, illness, injury, late_night, high_work_stress, poor_sleep, altitude, note, other",
+        )),
     }
 }
 
@@ -105,11 +107,11 @@ pub fn parse_life_event_severity(raw: &str) -> Result<LifeEventSeverity, Readine
         "low" => Ok(LifeEventSeverity::Low),
         "moderate" => Ok(LifeEventSeverity::Moderate),
         "high" => Ok(LifeEventSeverity::High),
-        _ => Err(ReadinessError::Validation {
-            field: "severity".to_owned(),
-            code: "invalid_severity".to_owned(),
-            message: "severity must be one of: low, moderate, high".to_owned(),
-        }),
+        _ => Err(ReadinessError::validation(
+            "severity",
+            "invalid_severity",
+            "severity must be one of: low, moderate, high",
+        )),
     }
 }
 
@@ -120,18 +122,18 @@ pub fn parse_life_event_severity(raw: &str) -> Result<LifeEventSeverity, Readine
 pub fn validate_title(raw: &str) -> Result<String, ReadinessError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 120 {
-        return Err(ReadinessError::Validation {
-            field: "title".to_owned(),
-            code: "length".to_owned(),
-            message: "title must be between 1 and 120 characters".to_owned(),
-        });
+        return Err(ReadinessError::validation(
+            "title",
+            "length",
+            "title must be between 1 and 120 characters",
+        ));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(ReadinessError::Validation {
-            field: "title".to_owned(),
-            code: "control_char".to_owned(),
-            message: "title must not contain control characters".to_owned(),
-        });
+        return Err(ReadinessError::validation(
+            "title",
+            "control_char",
+            "title must not contain control characters",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -143,11 +145,11 @@ pub fn validate_title(raw: &str) -> Result<String, ReadinessError> {
 pub fn validate_notes(raw: &str) -> Result<String, ReadinessError> {
     let trimmed = raw.trim();
     if trimmed.chars().count() > 2_000 {
-        return Err(ReadinessError::Validation {
-            field: "notes".to_owned(),
-            code: "length".to_owned(),
-            message: "notes must not exceed 2000 characters".to_owned(),
-        });
+        return Err(ReadinessError::validation(
+            "notes",
+            "length",
+            "notes must not exceed 2000 characters",
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -202,11 +204,11 @@ pub use switchback_engine::{
 /// Returns `true` when `day` contains at least one core physiological wellness signal.
 #[must_use]
 pub const fn has_physiological_reading(day: &DailyWellness) -> bool {
-    day.hrv.is_some()
-        || day.sleep.is_some()
-        || day.rhr_bpm.is_some()
-        || day.body_battery.is_some()
-        || day.stress.is_some()
+    has_primary_vital_reading(day) || day.body_battery.is_some() || day.stress.is_some()
+}
+
+const fn has_primary_vital_reading(day: &DailyWellness) -> bool {
+    day.hrv.is_some() || day.sleep.is_some() || day.rhr_bpm.is_some()
 }
 
 /// Returns `today` if it already has a physiological wellness reading; otherwise falls back to

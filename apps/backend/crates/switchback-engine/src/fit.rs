@@ -113,12 +113,39 @@ pub fn parse_fit_or_zip(
     ))
 }
 
+/// Computes the standard ANT FIT SDK CRC-16 checksum over `bytes`.
+#[must_use]
+pub fn fit_crc16(bytes: &[u8]) -> u16 {
+    const TABLE: [u16; 16] = [
+        0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800,
+        0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
+    ];
+    let mut crc: u16 = 0;
+    for &byte in bytes {
+        let tmp = TABLE[usize::from(crc & 0x0F)];
+        crc = (crc >> 4) & 0x0FFF;
+        crc ^= tmp ^ TABLE[usize::from(byte & 0x0F)];
+        let tmp = TABLE[usize::from(crc & 0x0F)];
+        crc = (crc >> 4) & 0x0FFF;
+        crc ^= tmp ^ TABLE[usize::from((byte >> 4) & 0x0F)];
+    }
+    crc
+}
+
 /// Safely extracts the single `.fit` file from a deflate-only ZIP archive in memory.
 ///
 /// # Errors
 /// Returns [`EngineError`] on zip-bomb limits, path traversal, symlinks, unsupported compression,
 /// missing `.fit` entry, or multiple `.fit` entries.
 pub fn extract_single_fit_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, EngineError> {
+    validate_zip_envelope(zip_bytes)?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|err| EngineError::InvalidArchive(err.to_string()))?;
+    let fit_index = select_single_fit_index(&mut archive)?;
+    read_validated_fit_entry(&mut archive, fit_index, zip_bytes.len())
+}
+
+fn validate_zip_envelope(zip_bytes: &[u8]) -> Result<(), EngineError> {
     if zip_bytes.is_empty() {
         return Err(EngineError::EmptyPayload);
     }
@@ -132,17 +159,16 @@ pub fn extract_single_fit_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, EngineEr
             "missing ZIP local file header magic".to_owned(),
         ));
     }
+    Ok(())
+}
 
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|err| EngineError::InvalidArchive(err.to_string()))?;
-
+fn select_single_fit_index(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<usize, EngineError> {
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(EngineError::TooManyZipEntries {
             max_entries: MAX_ZIP_ENTRIES,
         });
     }
-
-    let fit_indices = scan_and_validate_zip_entries(&mut archive)?;
+    let fit_indices = scan_and_validate_zip_entries(archive)?;
     if fit_indices.is_empty() {
         return Err(EngineError::MissingFitEntry);
     }
@@ -151,18 +177,22 @@ pub fn extract_single_fit_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, EngineEr
             count: fit_indices.len(),
         });
     }
+    Ok(fit_indices[0])
+}
 
+fn read_validated_fit_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    fit_index: usize,
+    compressed_len_bytes: usize,
+) -> Result<Vec<u8>, EngineError> {
     let mut entry = archive
-        .by_index(fit_indices[0])
+        .by_index(fit_index)
         .map_err(|err| EngineError::InvalidArchive(err.to_string()))?;
-
-    let declared_size = entry.size();
-    if declared_size > MAX_UNCOMPRESSED_BYTES {
+    if entry.size() > MAX_UNCOMPRESSED_BYTES {
         return Err(EngineError::ZipBombExceeded {
             max_bytes: MAX_UNCOMPRESSED_BYTES,
         });
     }
-
     let mut fit_bytes = Vec::new();
     let max_read = MAX_UNCOMPRESSED_BYTES.saturating_add(1);
     entry
@@ -177,20 +207,18 @@ pub fn extract_single_fit_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, EngineEr
             max_bytes: MAX_UNCOMPRESSED_BYTES,
         });
     }
-    let compressed_len = (zip_bytes.len() as u64).max(1);
+    let compressed_len = (compressed_len_bytes as u64).max(1);
     if actual_size > 64 * 1024 && actual_size > compressed_len.saturating_mul(MAX_COMPRESSION_RATIO)
     {
         return Err(EngineError::ZipSafetyViolation(
             "compression ratio exceeds safety threshold".to_owned(),
         ));
     }
-
     if !is_fit_magic(&fit_bytes) {
         return Err(EngineError::FitParseFailed(
             "extracted entry does not have a valid .FIT header".to_owned(),
         ));
     }
-
     Ok(fit_bytes)
 }
 
@@ -306,25 +334,21 @@ struct ComputedLoadAndZones {
 
 fn compute_load_and_zones(input: &ActivityBuildInput<'_>) -> ComputedLoadAndZones {
     let normalized_power_w = input.session.normalized_power_w.or_else(|| {
-        // ALLOW: rounded wattage fits safely in i64.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation)] // ALLOW: rounded wattage fits safely in i64.
         compute_normalized_power(&input.series.power_w).map(|v| v.round() as i64)
     });
 
     let load_estimate = estimate_session_tss(&SessionLoadInput {
         sport: input.session.sport,
         duration_sec: input.duration_sec,
-        // ALLOW: wattage fits cleanly in f64.
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(clippy::cast_precision_loss)] // ALLOW: wattage fits cleanly in f64.
         normalized_power_w: normalized_power_w.map(|v| v as f64),
-        // ALLOW: wattage fits cleanly in f64.
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(clippy::cast_precision_loss)] // ALLOW: wattage fits cleanly in f64.
         avg_power_w: input.session.avg_power_w.map(|v| v as f64),
         ftp_w: input.ctx.ftp_watts,
         avg_pace_sec_per_km: input.session.avg_pace_sec_per_km,
         threshold_pace_sec_per_km: input.ctx.threshold_pace_sec_per_km,
-        // ALLOW: bpm fits cleanly in f64.
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(clippy::cast_precision_loss)] // ALLOW: bpm fits cleanly in f64.
         avg_hr_bpm: input.session.avg_hr_bpm.map(|v| v as f64),
         resting_hr_bpm: input.ctx.resting_hr_bpm,
         max_hr_bpm: input.ctx.max_hr_bpm,
@@ -343,8 +367,7 @@ fn compute_load_and_zones(input: &ActivityBuildInput<'_>) -> ComputedLoadAndZone
     .map(|z| z.seconds)
     .collect();
     let power_zones_sec = input.ctx.ftp_watts.filter(|v| *v > 0.0).map(|ftp| {
-        // ALLOW: rounded FTP fits safely in i64.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation)] // ALLOW: rounded FTP fits safely in i64.
         let ftp_i64 = ftp.round() as i64;
         compute_power_zone_distribution(&input.series.power_w, input.sample_interval_sec, ftp_i64)
             .into_iter()
@@ -858,7 +881,9 @@ fn build_lap_summaries(
         .collect()
 }
 
-fn infer_sample_interval_sec(t_s: &[i64]) -> i64 {
+/// Infers the median positive sample interval in seconds for a monotonic timestamp series.
+#[must_use]
+pub fn infer_sample_interval_sec(t_s: &[i64]) -> i64 {
     if t_s.len() < 2 {
         return 1;
     }
@@ -956,23 +981,6 @@ mod tests {
     use std::io::Write;
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
-
-    fn fit_crc16(bytes: &[u8]) -> u16 {
-        const TABLE: [u16; 16] = [
-            0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401, 0xA001, 0x6C00, 0x7800,
-            0xB401, 0x5000, 0x9C01, 0x8801, 0x4400,
-        ];
-        let mut crc: u16 = 0;
-        for &byte in bytes {
-            let tmp = TABLE[usize::from(crc & 0x0F)];
-            crc = (crc >> 4) & 0x0FFF;
-            crc ^= tmp ^ TABLE[usize::from(byte & 0x0F)];
-            let tmp = TABLE[usize::from(crc & 0x0F)];
-            crc = (crc >> 4) & 0x0FFF;
-            crc ^= tmp ^ TABLE[usize::from((byte >> 4) & 0x0F)];
-        }
-        crc
-    }
 
     fn build_synthetic_fit(record_count: u32) -> Vec<u8> {
         let mut data = Vec::new();
@@ -1076,31 +1084,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_fit_or_zip_decodes_synthetic_zip_and_chunks_streams() {
-        let fit = build_synthetic_fit(650);
-        let zip = make_zip(&[("activity.fit", &fit)]);
-
-        let parsed = parse_fit_or_zip(&zip, &test_ctx()).unwrap();
+    fn assert_parsed_summary_and_chunks(parsed: &ParsedFitActivity) {
         assert_eq!(parsed.activity.sport_category, SportCategory::Running);
         assert_eq!(parsed.activity.name, "Synthetic Test Run");
         assert_eq!(parsed.activity.duration_sec, 650);
         assert_eq!(parsed.activity.avg_hr_bpm, Some(152));
         assert_eq!(parsed.activity.avg_power_w, Some(285));
         assert_eq!(parsed.activity.laps.len(), 1);
+        assert!(parsed.activity.fit_parsed);
         assert_eq!(parsed.chunks.len(), 2);
         assert_eq!(parsed.chunks[0].id, "chunk_0000");
         assert_eq!(parsed.chunks[0].sample_count, 600);
         assert_eq!(parsed.chunks[1].id, "chunk_0001");
         assert_eq!(parsed.chunks[1].sample_count, 50);
         assert_eq!(parsed.chunks[0].series.cadence[0], Some(176.0));
-        assert!(parsed.activity.fit_parsed);
+    }
 
-        for chunk in &parsed.chunks {
+    fn assert_chunk_size_limits(chunks: &[StreamChunk]) {
+        for chunk in chunks {
             let encoded = serde_json::to_vec(chunk).unwrap();
             assert!(encoded.len() <= MAX_STREAM_CHUNK_BYTES);
             assert!(encoded.len() < 1_048_576);
         }
+    }
+
+    #[test]
+    fn test_parse_fit_or_zip_decodes_synthetic_zip_and_chunks_streams() {
+        let fit = build_synthetic_fit(650);
+        let zip = make_zip(&[("activity.fit", &fit)]);
+
+        let parsed = parse_fit_or_zip(&zip, &test_ctx()).unwrap();
+        assert_parsed_summary_and_chunks(&parsed);
+        assert_chunk_size_limits(&parsed.chunks);
     }
 
     #[test]

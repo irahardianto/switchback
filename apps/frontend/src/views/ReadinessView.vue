@@ -46,14 +46,17 @@ const visiblePhysiology = computed(() => {
   };
 });
 
+const isInitialLoading = computed<boolean>(
+  () => readinessStore.loadingOverview || readinessStore.loadingTrends,
+);
+const hasAnyError = computed<boolean>(
+  () => Boolean(readinessStore.errorOverview) || Boolean(readinessStore.errorTrends),
+);
+const hasNoReadinessData = computed<boolean>(
+  () => !readinessStore.overview && readinessStore.trendPoints.length === 0,
+);
 const showEmptyState = computed<boolean>(
-  () =>
-    !readinessStore.loadingOverview &&
-    !readinessStore.loadingTrends &&
-    !readinessStore.overview &&
-    readinessStore.trendPoints.length === 0 &&
-    !readinessStore.errorOverview &&
-    !readinessStore.errorTrends,
+  () => !isInitialLoading.value && !hasAnyError.value && hasNoReadinessData.value,
 );
 
 function openCreateModal(): void {

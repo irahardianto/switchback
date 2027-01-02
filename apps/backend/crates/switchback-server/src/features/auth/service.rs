@@ -16,6 +16,32 @@ use crate::features::auth::models::{
 use crate::features::auth::repo::{AuthRepo, LiveKeyProbe, LiveKeyProbeRequest, StoredSecret};
 use crate::middleware::{DEV_LOCAL_TOKEN, VerifiedClaims};
 
+/// Constructor dependencies for [`AuthService`].
+pub struct AuthServiceDeps {
+    /// Auth repository implementation.
+    pub repo: Arc<dyn AuthRepo>,
+    /// Envelope encryption helper for BYOK secrets.
+    pub crypto: Arc<dyn EnvelopeCrypto>,
+    /// Clock abstraction for timestamps.
+    pub clock: Arc<dyn Clock>,
+    /// Whether local dev bypass auth mode is active.
+    pub dev_bypass_enabled: bool,
+    /// Optional Firebase project ID returned by `/auth/config`.
+    pub firebase_project_id: Option<String>,
+    /// Active provider integration mode.
+    pub provider_mode: ProviderMode,
+    /// Active AI integration mode.
+    pub ai_mode: AiMode,
+}
+
+struct EnsureUserInput<'a> {
+    uid: &'a UserId,
+    email: &'a str,
+    display_name: Option<&'a str>,
+    photo_url: Option<&'a str>,
+    auth_mode: switchback_domain::AuthMode,
+}
+
 /// Constructor-injected service handling profile, settings, toggles, and BYOK secrets.
 pub struct AuthService {
     repo: Arc<dyn AuthRepo>,
@@ -31,23 +57,15 @@ pub struct AuthService {
 impl AuthService {
     /// Constructs a new [`AuthService`] from injected dependencies.
     #[must_use]
-    pub fn new(
-        repo: Arc<dyn AuthRepo>,
-        crypto: Arc<dyn EnvelopeCrypto>,
-        clock: Arc<dyn Clock>,
-        dev_bypass_enabled: bool,
-        firebase_project_id: Option<String>,
-        provider_mode: ProviderMode,
-        ai_mode: AiMode,
-    ) -> Self {
+    pub fn new(deps: AuthServiceDeps) -> Self {
         Self {
-            repo,
-            crypto,
-            clock,
-            dev_bypass_enabled,
-            firebase_project_id,
-            provider_mode,
-            ai_mode,
+            repo: deps.repo,
+            crypto: deps.crypto,
+            clock: deps.clock,
+            dev_bypass_enabled: deps.dev_bypass_enabled,
+            firebase_project_id: deps.firebase_project_id,
+            provider_mode: deps.provider_mode,
+            ai_mode: deps.ai_mode,
             live_probe: None,
         }
     }
@@ -91,13 +109,13 @@ impl AuthService {
             return Err(AuthError::NotFound("Endpoint not available.".to_owned()));
         }
         let user = self
-            .ensure_user(
-                dev_uid,
+            .ensure_user(&EnsureUserInput {
+                uid: dev_uid,
                 email,
-                Some(name),
-                None,
-                switchback_domain::AuthMode::DevBypass,
-            )
+                display_name: Some(name),
+                photo_url: None,
+                auth_mode: switchback_domain::AuthMode::DevBypass,
+            })
             .await?;
         Ok(DevLoginResponse {
             access_token: DEV_LOCAL_TOKEN.to_owned(),
@@ -107,20 +125,23 @@ impl AuthService {
         })
     }
 
+    async fn ensure_claims_user(&self, claims: &VerifiedClaims) -> Result<User, AuthError> {
+        self.ensure_user(&EnsureUserInput {
+            uid: &claims.uid,
+            email: &claims.email,
+            display_name: claims.display_name.as_deref(),
+            photo_url: claims.photo_url.as_deref(),
+            auth_mode: claims.auth_mode,
+        })
+        .await
+    }
+
     /// Returns the authenticated user's profile, auto-provisioning defaults on first sign-in.
     ///
     /// # Errors
     /// Returns [`AuthError::Storage`] on persistence failure.
     pub async fn get_me(&self, claims: &VerifiedClaims) -> Result<AuthMeResponse, AuthError> {
-        let user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let user = self.ensure_claims_user(claims).await?;
         Ok(AuthMeResponse::from(&user))
     }
 
@@ -133,15 +154,7 @@ impl AuthService {
         claims: &VerifiedClaims,
         req: UpdateProfileRequest,
     ) -> Result<AuthMeResponse, AuthError> {
-        let mut user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let mut user = self.ensure_claims_user(claims).await?;
 
         if let Some(name) = req.display_name {
             user.profile.display_name = logic::validate_display_name(&name)?;
@@ -182,15 +195,7 @@ impl AuthService {
         &self,
         claims: &VerifiedClaims,
     ) -> Result<UserSettingsResponse, AuthError> {
-        let user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let user = self.ensure_claims_user(claims).await?;
         Ok(UserSettingsResponse::from(&user.settings))
     }
 
@@ -203,15 +208,7 @@ impl AuthService {
         claims: &VerifiedClaims,
         req: UpdateSettingsRequest,
     ) -> Result<UserSettingsResponse, AuthError> {
-        let mut user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let mut user = self.ensure_claims_user(claims).await?;
 
         if let Some(morning) = req.morning_sync_time {
             user.settings.morning_sync_time =
@@ -261,15 +258,7 @@ impl AuthService {
         &self,
         claims: &VerifiedClaims,
     ) -> Result<UserTogglesResponse, AuthError> {
-        let user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let user = self.ensure_claims_user(claims).await?;
         Ok(UserTogglesResponse::from(&user.toggles))
     }
 
@@ -282,15 +271,7 @@ impl AuthService {
         claims: &VerifiedClaims,
         req: UpdateTogglesRequest,
     ) -> Result<UserTogglesResponse, AuthError> {
-        let mut user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let mut user = self.ensure_claims_user(claims).await?;
         let now = self.clock.now_utc();
         let (sports, metrics) = req.into_domain();
         user.toggles.sports = sports;
@@ -309,15 +290,7 @@ impl AuthService {
         &self,
         claims: &VerifiedClaims,
     ) -> Result<ApiKeysListResponse, AuthError> {
-        let user = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let user = self.ensure_claims_user(claims).await?;
         Ok(ApiKeysListResponse {
             keys: logic::build_api_key_slots(&user.providers),
         })
@@ -351,15 +324,7 @@ impl AuthService {
                 message: "api_key is too short to mask safely".to_owned(),
             })?;
 
-        let _ = self
-            .ensure_user(
-                &claims.uid,
-                &claims.email,
-                claims.display_name.as_deref(),
-                claims.photo_url.as_deref(),
-                claims.auth_mode,
-            )
-            .await?;
+        let _ = self.ensure_claims_user(claims).await?;
 
         let payload_json = zeroize::Zeroizing::new(
             serde_json::json!({ "api_key": cleaned_key.as_str() }).to_string(),
@@ -529,14 +494,14 @@ impl AuthService {
         self.repo.list_cron_enabled_users().await
     }
 
-    async fn ensure_user(
-        &self,
-        uid: &UserId,
-        email: &str,
-        display_name: Option<&str>,
-        photo_url: Option<&str>,
-        auth_mode: switchback_domain::AuthMode,
-    ) -> Result<User, AuthError> {
+    async fn ensure_user(&self, input: &EnsureUserInput<'_>) -> Result<User, AuthError> {
+        let EnsureUserInput {
+            uid,
+            email,
+            display_name,
+            photo_url,
+            auth_mode,
+        } = *input;
         if let Some(existing) = self.repo.get_user(uid).await? {
             return Ok(existing);
         }
@@ -590,7 +555,15 @@ mod tests {
         let clock = Arc::new(FixedClock::new(
             Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap(),
         ));
-        AuthService::new(repo, crypto, clock, true, None, provider_mode, ai_mode)
+        AuthService::new(AuthServiceDeps {
+            repo,
+            crypto,
+            clock,
+            dev_bypass_enabled: true,
+            firebase_project_id: None,
+            provider_mode,
+            ai_mode,
+        })
     }
 
     fn claims() -> VerifiedClaims {

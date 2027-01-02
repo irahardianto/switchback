@@ -17,32 +17,36 @@ const emit = defineEmits<{
   save: [payload: UpdateTogglesRequest];
 }>();
 
+const DEFAULT_SPORTS: SportToggles = {
+  running: true,
+  cycling: true,
+  swimming: true,
+  triathlon: true,
+  strength: true,
+  other: true,
+};
+
+const DEFAULT_METRICS: MetricToggles = {
+  sleep: true,
+  hrv: true,
+  resting_hr: true,
+  body_battery: true,
+  stress: true,
+  spo2: true,
+  vo2_max: true,
+  hr_zones: true,
+  weight: true,
+  strength_load: true,
+  steps: false,
+  hydration: false,
+};
+
 function cloneSports(sports?: SportToggles): SportToggles {
-  return {
-    running: sports?.running ?? true,
-    cycling: sports?.cycling ?? true,
-    swimming: sports?.swimming ?? true,
-    triathlon: sports?.triathlon ?? true,
-    strength: sports?.strength ?? true,
-    other: sports?.other ?? true,
-  };
+  return { ...DEFAULT_SPORTS, ...sports };
 }
 
 function cloneMetrics(metrics?: MetricToggles): MetricToggles {
-  return {
-    sleep: metrics?.sleep ?? true,
-    hrv: metrics?.hrv ?? true,
-    resting_hr: metrics?.resting_hr ?? true,
-    body_battery: metrics?.body_battery ?? true,
-    stress: metrics?.stress ?? true,
-    spo2: metrics?.spo2 ?? true,
-    vo2_max: metrics?.vo2_max ?? true,
-    hr_zones: metrics?.hr_zones ?? true,
-    weight: metrics?.weight ?? true,
-    strength_load: metrics?.strength_load ?? true,
-    steps: metrics?.steps ?? false,
-    hydration: metrics?.hydration ?? false,
-  };
+  return { ...DEFAULT_METRICS, ...metrics };
 }
 
 const sportsDraft = ref<SportToggles>(cloneSports(props.toggles?.sports));

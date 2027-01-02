@@ -10,16 +10,15 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, Header
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AiError;
 use crate::http::{
-    SseParser, build_http_client, join_url_path, map_reqwest_error, parse_retry_after_secs,
-    read_bounded_bytes, sanitize_error_snippet, validate_api_key, validate_base_url,
-    validate_body_model_id,
+    build_http_client, join_url_path, map_reqwest_error, parse_retry_after_secs,
+    read_bounded_bytes, validate_api_key, validate_base_url, validate_body_model_id,
 };
 use crate::llm::provider::LlmProvider;
 use crate::llm::types::{
@@ -199,11 +198,13 @@ impl OpenRouterClient {
         operation: &'static str,
     ) -> Result<LlmResponse, AiError> {
         let headers = self.auth_headers()?;
-        let started = Instant::now();
-        debug!(
-            provider = "openrouter",
-            model, operation, "ai request started"
-        );
+        let meta = crate::http::AiCallMeta {
+            provider: "openrouter",
+            model,
+            operation,
+            started: Instant::now(),
+        };
+        crate::http::log_ai_request_start(&meta);
 
         let response = self
             .http
@@ -217,15 +218,7 @@ impl OpenRouterClient {
         let status = response.status();
         if !status.is_success() {
             let err = map_openrouter_http_error(status, response).await;
-            warn!(
-                provider = "openrouter",
-                model,
-                operation,
-                status = status.as_u16(),
-                duration_ms = started.elapsed().as_millis(),
-                error = %err,
-                "ai request failed"
-            );
+            crate::http::log_ai_request_failure(&meta, status, &err);
             return Err(err);
         }
 
@@ -234,15 +227,7 @@ impl OpenRouterClient {
             AiError::InvalidResponse(format!("openrouter json decode failed: {err}"))
         })?;
         let result = convert_response(parsed, model)?;
-        info!(
-            provider = "openrouter",
-            model,
-            operation,
-            duration_ms = started.elapsed().as_millis(),
-            input_tokens = result.usage.input_tokens,
-            output_tokens = result.usage.output_tokens,
-            "ai request succeeded"
-        );
+        crate::http::log_ai_request_success(&meta, &result.usage);
         Ok(result)
     }
 }
@@ -314,10 +299,19 @@ impl LlmProvider for OpenRouterClient {
         }
 
         let (tx, rx) = mpsc::channel(LLM_STREAM_CHANNEL_CAPACITY);
-        let chunk_timeout = self.stream_first_byte_timeout;
-        tokio::spawn(async move {
-            drive_openrouter_sse(response, model, chunk_timeout, started, tx).await;
-        });
+        let cfg = crate::llm::sse::SseStreamConfig {
+            provider: "openrouter",
+            operation: "openrouter_stream",
+            model: model.clone(),
+            chunk_timeout: self.stream_first_byte_timeout,
+            started,
+        };
+        tokio::spawn(crate::llm::sse::drive_sse_stream(
+            response,
+            cfg,
+            OpenRouterSseHandler::new(model),
+            tx,
+        ));
         Ok(rx)
     }
 }
@@ -329,121 +323,34 @@ struct StreamToolAccumulator {
     arguments: String,
 }
 
-async fn drive_openrouter_sse(
-    mut response: reqwest::Response,
+struct OpenRouterSseHandler {
     model: String,
-    chunk_timeout: Duration,
-    started: Instant,
-    tx: mpsc::Sender<Result<LlmStreamEvent, AiError>>,
-) {
-    let mut parser = SseParser::new();
-    let mut pending_tools: BTreeMap<usize, StreamToolAccumulator> = BTreeMap::new();
-    let mut last_usage: Option<TokenUsage> = None;
-    let mut finish_reason = "stop".to_owned();
-    let mut saw_done = false;
-
-    loop {
-        let next = tokio::select! {
-            () = tx.closed() => return,
-            res = tokio::time::timeout(chunk_timeout, response.chunk()) => res,
-        };
-        let chunk = match next {
-            Ok(Ok(Some(bytes))) => bytes,
-            Ok(Ok(None)) => break,
-            Ok(Err(err)) => {
-                let _ = tx.send(Err(map_reqwest_error(err))).await;
-                return;
-            }
-            Err(_) => {
-                let _ = tx
-                    .send(Err(AiError::Timeout(
-                        "openrouter stream chunk timeout".to_owned(),
-                    )))
-                    .await;
-                return;
-            }
-        };
-        let text = match std::str::from_utf8(&chunk) {
-            Ok(valid) => valid,
-            Err(err) => {
-                let _ = tx
-                    .send(Err(AiError::InvalidResponse(format!(
-                        "openrouter sse invalid utf-8: {err}"
-                    ))))
-                    .await;
-                return;
-            }
-        };
-        let events = match parser.push_str(text) {
-            Ok(list) => list,
-            Err(err) => {
-                let _ = tx.send(Err(err)).await;
-                return;
-            }
-        };
-        if !process_sse_batch(
-            &events,
-            &model,
-            &mut pending_tools,
-            &mut last_usage,
-            &mut finish_reason,
-            &mut saw_done,
-            &tx,
-        )
-        .await
-        {
-            return;
-        }
-        if saw_done {
-            break;
-        }
-    }
-
-    if !saw_done {
-        let trailing = parser.finish();
-        if !process_sse_batch(
-            &trailing,
-            &model,
-            &mut pending_tools,
-            &mut last_usage,
-            &mut finish_reason,
-            &mut saw_done,
-            &tx,
-        )
-        .await
-        {
-            return;
-        }
-    }
-
-    finish_openrouter_stream(
-        pending_tools,
-        last_usage,
-        finish_reason,
-        &model,
-        started,
-        &tx,
-    )
-    .await;
+    pending_tools: BTreeMap<usize, StreamToolAccumulator>,
+    last_usage: Option<TokenUsage>,
+    finish_reason: String,
 }
 
-async fn process_sse_batch(
-    raw_events: &[String],
-    model: &str,
-    pending_tools: &mut BTreeMap<usize, StreamToolAccumulator>,
-    last_usage: &mut Option<TokenUsage>,
-    finish_reason: &mut String,
-    saw_done: &mut bool,
-    tx: &mpsc::Sender<Result<LlmStreamEvent, AiError>>,
-) -> bool {
-    for raw in raw_events {
+impl OpenRouterSseHandler {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            pending_tools: BTreeMap::new(),
+            last_usage: None,
+            finish_reason: "stop".to_owned(),
+        }
+    }
+
+    async fn process_single_event(
+        &mut self,
+        raw: &str,
+        tx: &crate::llm::sse::SseEventTx,
+    ) -> crate::llm::sse::SseBatchOutcome {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            continue;
+            return crate::llm::sse::SseBatchOutcome::Continue;
         }
         if trimmed == "[DONE]" {
-            *saw_done = true;
-            return true;
+            return crate::llm::sse::SseBatchOutcome::Done;
         }
         let parsed: OpenRouterStreamChunk = match serde_json::from_str(trimmed) {
             Ok(chunk) => chunk,
@@ -453,33 +360,70 @@ async fn process_sse_batch(
                         "openrouter sse chunk decode failed: {err}"
                     ))))
                     .await;
-                return false;
+                return crate::llm::sse::SseBatchOutcome::Abort;
             }
         };
         if let Some(usage) = parsed.usage {
-            *last_usage = Some(TokenUsage::new(
+            self.last_usage = Some(TokenUsage::new(
                 "openrouter",
-                model,
+                &self.model,
                 usage.prompt_tokens,
                 usage.completion_tokens,
             ));
         }
-        if let Some(choice) = parsed.choices.into_iter().next() {
-            if let Some(reason) = choice.finish_reason {
-                *finish_reason = reason;
-            }
-            if let Some(text) = choice.delta.content
-                && !text.is_empty()
-                && tx.send(Ok(LlmStreamEvent::Delta { text })).await.is_err()
-            {
-                return false;
-            }
-            for frag in choice.delta.tool_calls {
-                accumulate_tool_fragment(pending_tools, frag);
+        self.apply_stream_choice(parsed.choices.into_iter().next(), tx)
+            .await
+    }
+
+    async fn apply_stream_choice(
+        &mut self,
+        choice: Option<OpenRouterStreamChoice>,
+        tx: &crate::llm::sse::SseEventTx,
+    ) -> crate::llm::sse::SseBatchOutcome {
+        let Some(choice) = choice else {
+            return crate::llm::sse::SseBatchOutcome::Continue;
+        };
+        if let Some(reason) = choice.finish_reason {
+            self.finish_reason = reason;
+        }
+        if let Some(text) = choice.delta.content
+            && !text.is_empty()
+            && tx.send(Ok(LlmStreamEvent::Delta { text })).await.is_err()
+        {
+            return crate::llm::sse::SseBatchOutcome::Abort;
+        }
+        for frag in choice.delta.tool_calls {
+            accumulate_tool_fragment(&mut self.pending_tools, frag);
+        }
+        crate::llm::sse::SseBatchOutcome::Continue
+    }
+}
+
+impl crate::llm::sse::SseStreamHandler for OpenRouterSseHandler {
+    async fn handle_batch(
+        &mut self,
+        events: &[String],
+        tx: &crate::llm::sse::SseEventTx,
+    ) -> crate::llm::sse::SseBatchOutcome {
+        for raw in events {
+            match self.process_single_event(raw, tx).await {
+                crate::llm::sse::SseBatchOutcome::Continue => {}
+                outcome => return outcome,
             }
         }
+        crate::llm::sse::SseBatchOutcome::Continue
     }
-    true
+
+    async fn finalize(
+        self,
+        cfg: &crate::llm::sse::SseStreamConfig,
+        tx: &crate::llm::sse::SseEventTx,
+    ) {
+        if !flush_pending_tools(self.pending_tools, tx).await {
+            return;
+        }
+        crate::llm::sse::emit_usage_and_done(cfg, self.last_usage, self.finish_reason, tx).await;
+    }
 }
 
 fn accumulate_tool_fragment(
@@ -502,14 +446,10 @@ fn accumulate_tool_fragment(
     }
 }
 
-async fn finish_openrouter_stream(
+async fn flush_pending_tools(
     pending_tools: BTreeMap<usize, StreamToolAccumulator>,
-    last_usage: Option<TokenUsage>,
-    finish_reason: String,
-    model: &str,
-    started: Instant,
-    tx: &mpsc::Sender<Result<LlmStreamEvent, AiError>>,
-) {
+    tx: &crate::llm::sse::SseEventTx,
+) -> bool {
     for (_, acc) in pending_tools {
         let args = if acc.arguments.trim().is_empty() {
             json!({})
@@ -522,7 +462,7 @@ async fn finish_openrouter_stream(
                             "openrouter streamed tool arguments invalid json: {err}"
                         ))))
                         .await;
-                    return;
+                    return false;
                 }
             }
         };
@@ -532,64 +472,15 @@ async fn finish_openrouter_stream(
             arguments: args,
         };
         if tx.send(Ok(LlmStreamEvent::ToolCall(call))).await.is_err() {
-            return;
+            return false;
         }
     }
-    if let Some(usage) = last_usage {
-        info!(
-            provider = "openrouter",
-            model,
-            operation = "openrouter_stream",
-            duration_ms = started.elapsed().as_millis(),
-            input_tokens = usage.input_tokens,
-            output_tokens = usage.output_tokens,
-            finish_reason = %finish_reason,
-            "ai stream succeeded"
-        );
-        if tx.send(Ok(LlmStreamEvent::Usage(usage))).await.is_err() {
-            return;
-        }
-    }
-    let _ = tx.send(Ok(LlmStreamEvent::Done { finish_reason })).await;
+    true
 }
 
 async fn map_openrouter_http_error(status: StatusCode, response: reqwest::Response) -> AiError {
     let retry_after_secs = parse_retry_after_secs(response.headers());
-    let snippet = read_bounded_bytes(response, 16 * 1024)
-        .await
-        .map(|bytes| sanitize_error_snippet(&bytes))
-        .unwrap_or_default();
-    tracing::debug!(
-        provider = "openrouter",
-        status = status.as_u16(),
-        snippet = %snippet,
-        "upstream AI error response body"
-    );
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AiError::Unauthorized(format!(
-            "Upstream rejected the API key (HTTP {}).",
-            status.as_u16()
-        )),
-        StatusCode::TOO_MANY_REQUESTS => AiError::RateLimited { retry_after_secs },
-        StatusCode::SERVICE_UNAVAILABLE => AiError::Overloaded(format!(
-            "Upstream service overloaded (HTTP {}).",
-            status.as_u16()
-        )),
-        s if s.as_u16() == 529 => {
-            AiError::Overloaded("Upstream service overloaded (HTTP 529).".to_owned())
-        }
-        StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::UNPROCESSABLE_ENTITY => AiError::BadRequest(format!(
-            "Upstream rejected the request (HTTP {}).",
-            status.as_u16()
-        )),
-        _ => AiError::InvalidResponse(format!(
-            "Upstream returned an unexpected error (HTTP {}).",
-            status.as_u16()
-        )),
-    }
+    crate::http::map_upstream_http_error("openrouter", status, retry_after_secs, response).await
 }
 
 fn build_chat_request(request: &LlmRequest, model: &str, stream: bool) -> OpenRouterRequest {

@@ -19,6 +19,8 @@ exclude_patterns = [
   "**/target/**",
   "**/test-results/**",
   "**/*.d.ts",
+  # Build-time ESLint flat config is not shipped app source.
+  "apps/frontend/eslint.config.js",
 ]
 
 test_patterns = [
@@ -34,12 +36,52 @@ test_patterns = [
   "**/spec_*.*",
 ]
 
-[smells]
-mode = "comment"
-
 [[source]]
 name = "default"
 default = true
+
+# Smell thresholds aligned with Clippy (apps/backend/clippy.toml) and ESLint
+# (apps/frontend/eslint.config.js). Pinned by apps/frontend/src/repoPolicy.spec.ts.
+
+# WHY: Qlty reports `count >= threshold`. A calibrated ceiling of 100 keeps
+# cohesive modules (<= 99) free of opportunistic splits while forcing genuine
+# multi-concern accumulation (>= 100) into planned extractions.
+# Mirrored by `switchback/max-file-complexity` (max: 99) in ESLint.
+[smells.file_complexity]
+enabled = true
+threshold = 100
+
+# WHY: Qlty reports nesting `level >= threshold`. Setting 5 allows <= 4 levels
+# and flags >= 5, matching ESLint `max-depth: 4` and MAX_CONTROL_FLOW_DEPTH_SELECTOR.
+[smells.nested_control_flow]
+enabled = true
+threshold = 5
+
+# WHY: Qlty reports `count >= threshold`. Setting 16 aligns with Clippy
+# `cognitive-complexity-threshold = 15` and ESLint `max-cognitive-complexity: 15`
+# so <= 15 passes everywhere and >= 16 fails everywhere.
+[smells.function_complexity]
+enabled = true
+threshold = 16
+
+# WHY: Qlty reports `&&` / `||` operator count >= threshold. Setting 4 allows <= 3
+# operators and flags >= 4, matching ESLint `switchback/max-boolean-operators: 3`.
+[smells.boolean_logic]
+enabled = true
+threshold = 4
+
+# WHY: Qlty reports parameter count >= threshold. Setting 6 allows <= 5 parameters
+# and flags >= 6, matching Clippy `too-many-arguments-threshold = 5` and ESLint
+# `@typescript-eslint/max-params: 5`.
+[smells.function_parameters]
+enabled = true
+threshold = 6
+
+# WHY: Qlty reports return statement count >= threshold. Setting 6 allows <= 5
+# return statements and flags >= 6, matching ESLint `switchback/max-return-statements: 5`.
+[smells.return_statements]
+enabled = true
+threshold = 6
 
 # Note: `eslint`, `prettier`, and `rustfmt` are intentionally disabled here because CI already
 # executes authoritative native checks (`pnpm lint`, `pnpm format:check`, `cargo fmt --check`)

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -359,39 +360,8 @@ impl AppConfig {
     /// # Errors
     /// Returns [`ConfigError`] if any required variable is missing or fails validation.
     pub fn from_map(vars: &BTreeMap<String, String>) -> Result<Self, ConfigError> {
-        let app_env = parse_app_env(vars)?;
-        let dev_auth_bypass = parse_bool(vars, env_keys::DEV_AUTH_BYPASS, false)?;
-        let storage_mode = parse_storage_mode(vars, app_env)?;
-        let provider_mode = parse_provider_mode(vars, app_env)?;
-        let ai_mode = parse_ai_mode(vars, app_env)?;
-        let port = parse_u16_range(vars, env_keys::PORT, 8080, 1, u16::MAX)?;
-        let allowed_emails = parse_allowed_emails(vars);
-        let gcp_project_id = optional_non_empty(vars, env_keys::GCP_PROJECT_ID);
-        let firestore_emulator_host = optional_non_empty(vars, env_keys::FIRESTORE_EMULATOR_HOST);
-        let firebase_project_id = optional_non_empty(vars, env_keys::FIREBASE_PROJECT_ID);
-        let firebase_auth_emulator_host =
-            optional_non_empty(vars, env_keys::FIREBASE_AUTH_EMULATOR_HOST);
-        let cron_oidc_audience = optional_non_empty(vars, env_keys::CRON_OIDC_AUDIENCE);
-        let cron_service_account_email =
-            optional_non_empty(vars, env_keys::CRON_SERVICE_ACCOUNT_EMAIL);
-
-        let posture = SecurityPosture {
-            app_env,
-            dev_auth_bypass,
-            storage_mode,
-            provider_mode,
-            ai_mode,
-            allowed_emails: &allowed_emails,
-            gcp_project_id: gcp_project_id.as_deref(),
-            firestore_emulator_host: firestore_emulator_host.as_deref(),
-            firebase_project_id: firebase_project_id.as_deref(),
-            firebase_auth_emulator_host: firebase_auth_emulator_host.as_deref(),
-            cron_oidc_audience: cron_oidc_audience.as_deref(),
-            cron_service_account_email: cron_service_account_email.as_deref(),
-        };
-        validate_security_posture(&posture)?;
-
-        let (master_kek, used_ephemeral_kek) = parse_master_kek(vars, app_env)?;
+        let base = parse_validated_base_config(vars)?;
+        let (master_kek, used_ephemeral_kek) = parse_master_kek(vars, base.app_env)?;
         let master_kek_id = optional_non_empty(vars, env_keys::MASTER_KEK_ID)
             .unwrap_or_else(|| "kek-v1".to_owned());
         if switchback_domain::validate_doc_id(&master_kek_id).is_err() {
@@ -401,32 +371,32 @@ impl AppConfig {
             });
         }
         let previous_keks = parse_previous_keks(vars, &master_kek_id)?;
-        let cors_allowed_origins = parse_cors_origins(vars, app_env)?;
+        let cors_allowed_origins = parse_cors_origins(vars, base.app_env)?;
         let log_level = optional_non_empty(vars, env_keys::LOG_LEVEL).unwrap_or_else(|| {
-            if app_env == AppEnv::Local {
+            if base.app_env == AppEnv::Local {
                 "debug".to_owned()
             } else {
                 "info".to_owned()
             }
         });
-        let log_format = parse_log_format(vars, app_env)?;
-        let provider_urls = parse_provider_urls(vars, app_env)?;
+        let log_format = parse_log_format(vars, base.app_env)?;
+        let provider_urls = parse_provider_urls(vars, base.app_env)?;
         let limits = parse_operational_limits(vars)?;
 
         Ok(Self {
-            app_env,
-            dev_auth_bypass,
-            storage_mode,
-            provider_mode,
-            ai_mode,
-            port,
-            allowed_emails,
-            gcp_project_id,
-            firestore_emulator_host,
-            firebase_project_id,
-            firebase_auth_emulator_host,
-            cron_oidc_audience,
-            cron_service_account_email,
+            app_env: base.app_env,
+            dev_auth_bypass: base.dev_auth_bypass,
+            storage_mode: base.storage_mode,
+            provider_mode: base.provider_mode,
+            ai_mode: base.ai_mode,
+            port: base.port,
+            allowed_emails: base.allowed_emails,
+            gcp_project_id: base.gcp_project_id,
+            firestore_emulator_host: base.firestore_emulator_host,
+            firebase_project_id: base.firebase_project_id,
+            firebase_auth_emulator_host: base.firebase_auth_emulator_host,
+            cron_oidc_audience: base.cron_oidc_audience,
+            cron_service_account_email: base.cron_service_account_email,
             master_kek,
             master_kek_id,
             previous_keks,
@@ -447,7 +417,7 @@ impl AppConfig {
             otel_exporter_otlp_endpoint: parse_optional_url(
                 vars,
                 env_keys::OTEL_EXPORTER_OTLP_ENDPOINT,
-                app_env.is_deployed(),
+                base.app_env.is_deployed(),
             )?,
             cors_allowed_origins,
             log_level,
@@ -465,6 +435,91 @@ impl AppConfig {
     pub const fn dev_login_enabled(&self) -> bool {
         matches!(self.app_env, AppEnv::Local) && self.dev_auth_bypass
     }
+}
+
+struct ValidatedBaseConfig {
+    app_env: AppEnv,
+    dev_auth_bypass: bool,
+    storage_mode: StorageMode,
+    provider_mode: ProviderMode,
+    ai_mode: AiMode,
+    port: u16,
+    allowed_emails: BTreeSet<String>,
+    gcp_project_id: Option<String>,
+    firestore_emulator_host: Option<String>,
+    firebase_project_id: Option<String>,
+    firebase_auth_emulator_host: Option<String>,
+    cron_oidc_audience: Option<String>,
+    cron_service_account_email: Option<String>,
+}
+
+fn parse_validated_base_config(
+    vars: &BTreeMap<String, String>,
+) -> Result<ValidatedBaseConfig, ConfigError> {
+    let app_env = parse_app_env(vars)?;
+    let dev_auth_bypass = parse_bool(vars, env_keys::DEV_AUTH_BYPASS, false)?;
+    let storage_mode = parse_env_mode(
+        vars,
+        app_env,
+        env_keys::STORAGE_MODE,
+        ("memory", StorageMode::Memory),
+        ("firestore", StorageMode::Firestore),
+    )?;
+    let provider_mode = parse_env_mode(
+        vars,
+        app_env,
+        env_keys::PROVIDER_MODE,
+        ("mock", ProviderMode::Mock),
+        ("garmin", ProviderMode::Garmin),
+    )?;
+    let ai_mode = parse_env_mode(
+        vars,
+        app_env,
+        env_keys::AI_MODE,
+        ("mock", AiMode::Mock),
+        ("live", AiMode::Live),
+    )?;
+    let port = parse_int_range(vars, env_keys::PORT, 8080, 1, u16::MAX)?;
+    let allowed_emails = parse_allowed_emails(vars);
+    let gcp_project_id = optional_non_empty(vars, env_keys::GCP_PROJECT_ID);
+    let firestore_emulator_host = optional_non_empty(vars, env_keys::FIRESTORE_EMULATOR_HOST);
+    let firebase_project_id = optional_non_empty(vars, env_keys::FIREBASE_PROJECT_ID);
+    let firebase_auth_emulator_host =
+        optional_non_empty(vars, env_keys::FIREBASE_AUTH_EMULATOR_HOST);
+    let cron_oidc_audience = optional_non_empty(vars, env_keys::CRON_OIDC_AUDIENCE);
+    let cron_service_account_email = optional_non_empty(vars, env_keys::CRON_SERVICE_ACCOUNT_EMAIL);
+
+    let posture = SecurityPosture {
+        app_env,
+        dev_auth_bypass,
+        storage_mode,
+        provider_mode,
+        ai_mode,
+        allowed_emails: &allowed_emails,
+        gcp_project_id: gcp_project_id.as_deref(),
+        firestore_emulator_host: firestore_emulator_host.as_deref(),
+        firebase_project_id: firebase_project_id.as_deref(),
+        firebase_auth_emulator_host: firebase_auth_emulator_host.as_deref(),
+        cron_oidc_audience: cron_oidc_audience.as_deref(),
+        cron_service_account_email: cron_service_account_email.as_deref(),
+    };
+    validate_security_posture(&posture)?;
+
+    Ok(ValidatedBaseConfig {
+        app_env,
+        dev_auth_bypass,
+        storage_mode,
+        provider_mode,
+        ai_mode,
+        port,
+        allowed_emails,
+        gcp_project_id,
+        firestore_emulator_host,
+        firebase_project_id,
+        firebase_auth_emulator_host,
+        cron_oidc_audience,
+        cron_service_account_email,
+    })
 }
 
 fn optional_non_empty(vars: &BTreeMap<String, String>, key: &'static str) -> Option<String> {
@@ -536,69 +591,30 @@ fn parse_bool(
     }
 }
 
-fn parse_storage_mode(
+fn parse_env_mode<T: Copy>(
     vars: &BTreeMap<String, String>,
     app_env: AppEnv,
-) -> Result<StorageMode, ConfigError> {
+    key: &'static str,
+    (local_name, local_val): (&'static str, T),
+    (deployed_name, deployed_val): (&'static str, T),
+) -> Result<T, ConfigError> {
     let default = if app_env == AppEnv::Local {
-        "memory"
+        local_name
     } else {
-        "firestore"
+        deployed_name
     };
-    match optional_non_empty(vars, env_keys::STORAGE_MODE)
+    let normalized = optional_non_empty(vars, key)
         .unwrap_or_else(|| default.to_owned())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "memory" => Ok(StorageMode::Memory),
-        "firestore" => Ok(StorageMode::Firestore),
-        other => Err(ConfigError::Invalid {
-            key: env_keys::STORAGE_MODE,
-            reason: format!("must be 'memory' or 'firestore' (got '{other}')"),
-        }),
-    }
-}
-
-fn parse_provider_mode(
-    vars: &BTreeMap<String, String>,
-    app_env: AppEnv,
-) -> Result<ProviderMode, ConfigError> {
-    let default = if app_env == AppEnv::Local {
-        "mock"
+        .to_ascii_lowercase();
+    if normalized == local_name {
+        Ok(local_val)
+    } else if normalized == deployed_name {
+        Ok(deployed_val)
     } else {
-        "garmin"
-    };
-    match optional_non_empty(vars, env_keys::PROVIDER_MODE)
-        .unwrap_or_else(|| default.to_owned())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "mock" => Ok(ProviderMode::Mock),
-        "garmin" => Ok(ProviderMode::Garmin),
-        other => Err(ConfigError::Invalid {
-            key: env_keys::PROVIDER_MODE,
-            reason: format!("must be 'mock' or 'garmin' (got '{other}')"),
-        }),
-    }
-}
-
-fn parse_ai_mode(vars: &BTreeMap<String, String>, app_env: AppEnv) -> Result<AiMode, ConfigError> {
-    let default = if app_env == AppEnv::Local {
-        "mock"
-    } else {
-        "live"
-    };
-    match optional_non_empty(vars, env_keys::AI_MODE)
-        .unwrap_or_else(|| default.to_owned())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "mock" => Ok(AiMode::Mock),
-        "live" => Ok(AiMode::Live),
-        other => Err(ConfigError::Invalid {
-            key: env_keys::AI_MODE,
-            reason: format!("must be 'mock' or 'live' (got '{other}')"),
-        }),
+        Err(ConfigError::Invalid {
+            key,
+            reason: format!("must be '{local_name}' or '{deployed_name}' (got '{normalized}')"),
+        })
     }
 }
 
@@ -865,30 +881,35 @@ fn validate_cors_origin(origin: &str, parsed: &Url, app_env: AppEnv) -> Result<(
         });
     }
     if app_env.is_deployed() {
-        if parsed.scheme() != "https" {
-            return Err(ConfigError::Invalid {
-                key: env_keys::CORS_ALLOWED_ORIGINS,
-                reason: format!("origin must use https scheme outside APP_ENV=local: '{origin}'"),
-            });
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ConfigError::Invalid {
-                key: env_keys::CORS_ALLOWED_ORIGINS,
-                reason: format!("origin must not contain userinfo: '{origin}'"),
-            });
-        }
-        if !matches!(parsed.path(), "" | "/") {
-            return Err(ConfigError::Invalid {
-                key: env_keys::CORS_ALLOWED_ORIGINS,
-                reason: format!("origin must not contain a path: '{origin}'"),
-            });
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(ConfigError::Invalid {
-                key: env_keys::CORS_ALLOWED_ORIGINS,
-                reason: format!("origin must not contain query or fragment: '{origin}'"),
-            });
-        }
+        validate_deployed_cors_origin(origin, parsed)?;
+    }
+    Ok(())
+}
+
+fn validate_deployed_cors_origin(origin: &str, parsed: &Url) -> Result<(), ConfigError> {
+    if parsed.scheme() != "https" {
+        return Err(ConfigError::Invalid {
+            key: env_keys::CORS_ALLOWED_ORIGINS,
+            reason: format!("origin must use https scheme outside APP_ENV=local: '{origin}'"),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::Invalid {
+            key: env_keys::CORS_ALLOWED_ORIGINS,
+            reason: format!("origin must not contain userinfo: '{origin}'"),
+        });
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(ConfigError::Invalid {
+            key: env_keys::CORS_ALLOWED_ORIGINS,
+            reason: format!("origin must not contain a path: '{origin}'"),
+        });
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ConfigError::Invalid {
+            key: env_keys::CORS_ALLOWED_ORIGINS,
+            reason: format!("origin must not contain query or fragment: '{origin}'"),
+        });
     }
     Ok(())
 }
@@ -947,8 +968,8 @@ fn parse_operational_limits(
         general_per_min: parse_u32_min(vars, env_keys::RATE_LIMIT_GENERAL_PER_MIN, 120, 1)?,
         sync_per_hour: parse_u32_min(vars, env_keys::RATE_LIMIT_SYNC_PER_HOUR, 12, 1)?,
         coach_per_min: parse_u32_min(vars, env_keys::RATE_LIMIT_COACH_PER_MIN, 20, 1)?,
-        request_timeout_secs: parse_u64_range(vars, env_keys::REQUEST_TIMEOUT_SECS, 45, 5, 55)?,
-        max_fit_upload_bytes: parse_usize_range(
+        request_timeout_secs: parse_int_range(vars, env_keys::REQUEST_TIMEOUT_SECS, 45, 5, 55)?,
+        max_fit_upload_bytes: parse_int_range(
             vars,
             env_keys::MAX_FIT_UPLOAD_BYTES,
             10_485_760,
@@ -1017,17 +1038,20 @@ fn is_loopback_host(url: &Url) -> bool {
     )
 }
 
-fn parse_u16_range(
+fn parse_int_range<T>(
     vars: &BTreeMap<String, String>,
     key: &'static str,
-    default: u16,
-    min: u16,
-    max: u16,
-) -> Result<u16, ConfigError> {
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T, ConfigError>
+where
+    T: FromStr + Ord + Copy + fmt::Display,
+{
     let Some(raw) = optional_non_empty(vars, key) else {
         return Ok(default);
     };
-    let value = raw.parse::<u16>().map_err(|_| ConfigError::Invalid {
+    let value = raw.parse::<T>().map_err(|_| ConfigError::Invalid {
         key,
         reason: format!("must be an integer between {min} and {max}"),
     })?;
@@ -1057,52 +1081,6 @@ fn parse_u32_min(
         return Err(ConfigError::Invalid {
             key,
             reason: format!("must be >= {min}"),
-        });
-    }
-    Ok(value)
-}
-
-fn parse_u64_range(
-    vars: &BTreeMap<String, String>,
-    key: &'static str,
-    default: u64,
-    min: u64,
-    max: u64,
-) -> Result<u64, ConfigError> {
-    let Some(raw) = optional_non_empty(vars, key) else {
-        return Ok(default);
-    };
-    let value = raw.parse::<u64>().map_err(|_| ConfigError::Invalid {
-        key,
-        reason: format!("must be an integer between {min} and {max}"),
-    })?;
-    if value < min || value > max {
-        return Err(ConfigError::Invalid {
-            key,
-            reason: format!("must be between {min} and {max}"),
-        });
-    }
-    Ok(value)
-}
-
-fn parse_usize_range(
-    vars: &BTreeMap<String, String>,
-    key: &'static str,
-    default: usize,
-    min: usize,
-    max: usize,
-) -> Result<usize, ConfigError> {
-    let Some(raw) = optional_non_empty(vars, key) else {
-        return Ok(default);
-    };
-    let value = raw.parse::<usize>().map_err(|_| ConfigError::Invalid {
-        key,
-        reason: format!("must be an integer between {min} and {max}"),
-    })?;
-    if value < min || value > max {
-        return Err(ConfigError::Invalid {
-            key,
-            reason: format!("must be between {min} and {max}"),
         });
     }
     Ok(value)

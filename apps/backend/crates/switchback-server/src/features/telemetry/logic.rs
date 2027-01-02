@@ -329,16 +329,33 @@ pub fn merge_streams_and_downsample(
     }
 }
 
+/// Borrowed inputs for [`compute_benchmarks_response`].
+pub struct BenchmarksInput<'a> {
+    /// Local calendar date for rolling benchmark windows.
+    pub today: NaiveDate,
+    /// UTC timestamp stamped on the response.
+    pub computed_at: DateTime<Utc>,
+    /// Optional physiological zones snapshot.
+    pub zones: Option<&'a PhysioZones>,
+    /// Daily wellness history.
+    pub wellness: &'a [DailyWellness],
+    /// Recent activity summaries.
+    pub activities: &'a [Activity],
+    /// Sampled cycling power streams `(power_w, interval_sec)`.
+    pub power_streams: &'a [(&'a [Option<i64>], i64)],
+}
+
 /// Computes deterministic multi-sport benchmarks using `switchback-engine` only.
 #[must_use]
-pub fn compute_benchmarks_response(
-    today: NaiveDate,
-    computed_at: DateTime<Utc>,
-    zones: Option<&PhysioZones>,
-    wellness: &[DailyWellness],
-    activities: &[Activity],
-    power_streams: &[(&[Option<i64>], i64)],
-) -> BenchmarksResponse {
+pub fn compute_benchmarks_response(input: &BenchmarksInput<'_>) -> BenchmarksResponse {
+    let BenchmarksInput {
+        today,
+        computed_at,
+        zones,
+        wellness,
+        activities,
+        power_streams,
+    } = *input;
     let mut daily_load = Vec::new();
     for act in activities {
         if let Some(tss) = act.training_load {
@@ -575,7 +592,14 @@ mod tests {
     fn test_benchmarks_response_computes_deterministically() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         let now = Utc.with_ymd_and_hms(2026, 12, 31, 8, 0, 0).unwrap();
-        let res = compute_benchmarks_response(today, now, None, &[], &[], &[]);
+        let res = compute_benchmarks_response(&BenchmarksInput {
+            today,
+            computed_at: now,
+            zones: None,
+            wellness: &[],
+            activities: &[],
+            power_streams: &[],
+        });
         assert_eq!(res.computed_at, now);
         assert!(res.running.is_none());
         assert_eq!(res.general_health.zone2_weekly_minutes, 0);

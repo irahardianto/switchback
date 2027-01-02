@@ -5,6 +5,9 @@ import { AUTH_API_KEY } from '@/features/auth';
 import { createMockAuthApi } from '@/features/auth/api/mock';
 import ActivitiesView from '@/views/ActivitiesView.vue';
 import ActivityDetailView from '@/views/ActivityDetailView.vue';
+import ActivityFeedList from './ActivityFeedList.vue';
+import ActivityFilterBar from './ActivityFilterBar.vue';
+import FitUploadModal from './FitUploadModal.vue';
 import { ACTIVITIES_API_KEY } from '../api';
 import { createMockActivitiesApi } from '../api/mock';
 
@@ -111,5 +114,90 @@ describe('Activities views', () => {
     const notFoundWrapper = mountActivityDetailView('unknown-id-404');
     await flushPromises();
     expect(notFoundWrapper.text()).toContain('Activity not found');
+  });
+
+  it('ActivitiesView handles sport/date filter changes, sort, error retry, and FIT upload modal', async () => {
+    const errApi = createMockActivitiesApi();
+    const listSpy = vi
+      .spyOn(errApi, 'listActivities')
+      .mockRejectedValueOnce(new Error('Activities offline'))
+      .mockImplementation((params) => createMockActivitiesApi().listActivities(params));
+
+    const errWrapper = mountActivitiesView(errApi);
+    await flushPromises();
+    expect(errWrapper.text()).toContain('Unable to load activities');
+    expect(errWrapper.text()).toContain('Activities offline');
+
+    await errWrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Retry'))
+      ?.trigger('click');
+    await flushPromises();
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(errWrapper.text()).toContain('Morning Table Mesa Threshold');
+
+    const filterBar = errWrapper.findComponent(ActivityFilterBar);
+    filterBar.vm.$emit('update:sport', 'running');
+    filterBar.vm.$emit('update:dateRange', '30d');
+    filterBar.vm.$emit('clear');
+    await flushPromises();
+
+    const feed = errWrapper.findComponent(ActivityFeedList);
+    feed.vm.$emit('sort', 'distance_m');
+    await flushPromises();
+
+    // Trigger FIT upload modal success and error clear paths.
+    await errWrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Upload FIT'))
+      ?.trigger('click');
+    await flushPromises();
+    const uploadModal = errWrapper.findComponent(FitUploadModal);
+    const fitFile = new File([new Uint8Array(64)], 'tempo.fit', {
+      type: 'application/octet-stream',
+    });
+    uploadModal.vm.$emit('upload', { file: fitFile, name: 'Uploaded Tempo' });
+    await flushPromises();
+    expect(errWrapper.text()).toContain('Uploaded Tempo');
+    uploadModal.vm.$emit('clearError');
+    errWrapper.unmount();
+  });
+
+  it('ActivityDetailView surfaces detail error with retry and stream error with retry', async () => {
+    const detailErrApi = createMockActivitiesApi();
+    vi.spyOn(detailErrApi, 'getActivity')
+      .mockRejectedValueOnce(new Error('Detail service down'))
+      .mockImplementation((id) => createMockActivitiesApi().getActivity(id));
+
+    const wrapper = mountActivityDetailView('17823400123', detailErrApi);
+    await flushPromises();
+    expect(wrapper.text()).toContain('Unable to load activity');
+    expect(wrapper.text()).toContain('Detail service down');
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Retry'))
+      ?.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Morning Table Mesa Threshold');
+    wrapper.unmount();
+
+    const streamErrApi = createMockActivitiesApi();
+    vi.spyOn(streamErrApi, 'getActivityStreams')
+      .mockRejectedValueOnce(new Error('Stream timeout'))
+      .mockImplementation((id, params) => createMockActivitiesApi().getActivityStreams(id, params));
+
+    const streamWrapper = mountActivityDetailView('17823400123', streamErrApi);
+    await flushPromises();
+    expect(streamWrapper.text()).toContain('Stream telemetry unavailable');
+    expect(streamWrapper.text()).toContain('Stream timeout');
+
+    await streamWrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Retry stream'))
+      ?.trigger('click');
+    await flushPromises();
+    expect(streamWrapper.text()).toContain('Telemetry Streams');
+    streamWrapper.unmount();
   });
 });

@@ -322,12 +322,14 @@ impl PlansService {
         let latest_benchmarks = self.telemetry.get_latest_benchmarks(uid).await?;
 
         Ok(logic::compute_plan_benchmarks(
-            &plan,
-            &activities,
-            &wellness,
-            &latest_benchmarks,
-            today,
-            self.clock.now_utc(),
+            &logic::PlanBenchmarksInput {
+                plan: &plan,
+                activities: &activities,
+                wellness: &wellness,
+                latest_benchmarks: &latest_benchmarks,
+                today,
+                computed_at: self.clock.now_utc(),
+            },
         ))
     }
 
@@ -484,22 +486,7 @@ mod tests {
 
         // date_bound without target_date fails with 422.
         let err = service
-            .create_plan(
-                &uid,
-                CreatePlanRequest {
-                    title: "HM".to_owned(),
-                    kind: "date_bound".to_owned(),
-                    priority: "primary".to_owned(),
-                    sports: vec!["running".to_owned()],
-                    start_date: "2026-12-31".to_owned(),
-                    target_date: None,
-                    goal_metric: None,
-                    weekly_target_hours: Some(6.0),
-                    weekly_target_load: Some(300.0),
-                    notes: None,
-                    generate_with_ai: false,
-                },
-            )
+            .create_plan(&uid, date_bound_plan_req("HM", "primary", None, false))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -511,19 +498,7 @@ mod tests {
         let err_ongoing = service
             .create_plan(
                 &uid,
-                CreatePlanRequest {
-                    title: "Base".to_owned(),
-                    kind: "ongoing".to_owned(),
-                    priority: "supporting".to_owned(),
-                    sports: vec!["strength".to_owned()],
-                    start_date: "2026-12-31".to_owned(),
-                    target_date: Some("2027-04-01".to_owned()),
-                    goal_metric: None,
-                    weekly_target_hours: None,
-                    weekly_target_load: None,
-                    notes: None,
-                    generate_with_ai: false,
-                },
+                ongoing_plan_req("Base", "strength", Some("2027-04-01"), None),
             )
             .await
             .unwrap_err();
@@ -536,19 +511,7 @@ mod tests {
         let created = service
             .create_plan(
                 &uid,
-                CreatePlanRequest {
-                    title: "Spring HM".to_owned(),
-                    kind: "date_bound".to_owned(),
-                    priority: "supporting".to_owned(),
-                    sports: vec!["running".to_owned()],
-                    start_date: "2026-12-31".to_owned(),
-                    target_date: Some("2027-04-18".to_owned()),
-                    goal_metric: None,
-                    weekly_target_hours: Some(6.0),
-                    weekly_target_load: Some(300.0),
-                    notes: None,
-                    generate_with_ai: true,
-                },
+                date_bound_plan_req("Spring HM", "supporting", Some("2027-04-18"), true),
             )
             .await
             .unwrap();
@@ -557,7 +520,7 @@ mod tests {
             created
                 .sessions
                 .iter()
-                .all(|s| s.plan_priority == "supporting")
+                .all(|s| s.core.plan_priority == "supporting")
         );
 
         // Promoting priority mirrors onto future scheduled workouts.
@@ -576,13 +539,47 @@ mod tests {
             promoted
                 .sessions
                 .iter()
-                .all(|s| s.plan_priority == "primary")
+                .all(|s| s.core.plan_priority == "primary")
         );
 
         // Soft archive sets status = archived.
         service.archive_plan(&uid, &created.plan_id).await.unwrap();
         let archived = service.get_plan(&uid, &created.plan_id).await.unwrap();
         assert_eq!(archived.status, "archived");
+    }
+
+    fn ongoing_plan_req(
+        title: &str,
+        sport: &str,
+        target_date: Option<&str>,
+        weekly_targets: Option<(f64, f64)>,
+    ) -> CreatePlanRequest {
+        CreatePlanRequest {
+            title: title.to_owned(),
+            kind: "ongoing".to_owned(),
+            priority: "supporting".to_owned(),
+            sports: vec![sport.to_owned()],
+            start_date: "2026-12-31".to_owned(),
+            target_date: target_date.map(str::to_owned),
+            goal_metric: None,
+            weekly_target_hours: weekly_targets.map(|(h, _)| h),
+            weekly_target_load: weekly_targets.map(|(_, l)| l),
+            notes: None,
+            generate_with_ai: false,
+        }
+    }
+
+    fn date_bound_plan_req(
+        title: &str,
+        priority: &str,
+        target_date: Option<&str>,
+        generate_with_ai: bool,
+    ) -> CreatePlanRequest {
+        let mut req = ongoing_plan_req(title, "running", target_date, Some((6.0, 300.0)));
+        req.kind = "date_bound".to_owned();
+        req.priority = priority.to_owned();
+        req.generate_with_ai = generate_with_ai;
+        req
     }
 
     #[tokio::test]
@@ -599,38 +596,14 @@ mod tests {
         let kept = service
             .create_plan(
                 &uid,
-                CreatePlanRequest {
-                    title: "Kept Base Plan".to_owned(),
-                    kind: "ongoing".to_owned(),
-                    priority: "supporting".to_owned(),
-                    sports: vec!["running".to_owned()],
-                    start_date: "2026-12-31".to_owned(),
-                    target_date: None,
-                    goal_metric: None,
-                    weekly_target_hours: Some(5.0),
-                    weekly_target_load: Some(240.0),
-                    notes: None,
-                    generate_with_ai: false,
-                },
+                ongoing_plan_req("Kept Base Plan", "running", None, Some((5.0, 240.0))),
             )
             .await
             .unwrap();
         let removed = service
             .create_plan(
                 &uid,
-                CreatePlanRequest {
-                    title: "Archived Plan".to_owned(),
-                    kind: "ongoing".to_owned(),
-                    priority: "supporting".to_owned(),
-                    sports: vec!["running".to_owned()],
-                    start_date: "2026-12-31".to_owned(),
-                    target_date: None,
-                    goal_metric: None,
-                    weekly_target_hours: Some(4.0),
-                    weekly_target_load: Some(200.0),
-                    notes: None,
-                    generate_with_ai: false,
-                },
+                ongoing_plan_req("Archived Plan", "running", None, Some((4.0, 200.0))),
             )
             .await
             .unwrap();

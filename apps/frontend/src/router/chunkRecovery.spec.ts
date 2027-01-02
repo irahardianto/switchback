@@ -73,4 +73,41 @@ describe('chunkRecovery', () => {
     expect(recoverFromStaleChunkError(err, '/glossary#ctl', adapter)).toBe(true);
     expect(navigate).toHaveBeenLastCalledWith('/glossary#ctl');
   });
+
+  it('uses the default browser sessionStorage adapter and swallows storage errors', () => {
+    const assignSpy = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      writable: true,
+      value: { assign: assignSpy },
+    });
+    window.sessionStorage.clear();
+
+    const err = new Error('Loading chunk 42 failed');
+    expect(recoverFromStaleChunkError(err, '/plans')).toBe(true);
+    expect(assignSpy).toHaveBeenCalledWith('/plans');
+    expect(recoverFromStaleChunkError(err, '/plans')).toBe(false);
+
+    clearStaleChunkGuard('/plans');
+    expect(window.sessionStorage.getItem('switchback-chunk-reload:/plans')).toBeNull();
+
+    // Non-error values return false immediately
+    expect(isStaleChunkError(42)).toBe(false);
+
+    // Storage access errors fail closed without throwing
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+    vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+
+    expect(recoverFromStaleChunkError(err, '/coach')).toBe(true);
+    expect(() => {
+      clearStaleChunkGuard('/coach');
+    }).not.toThrow();
+  });
 });

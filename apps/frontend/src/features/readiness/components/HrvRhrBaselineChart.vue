@@ -105,37 +105,65 @@ const chartAriaLabel = computed<string>(() => {
   return `${label} rolling baseline chart over ${props.points.length} days: latest ${latest.value.toFixed(1)} ${unit}, 7-day average ${latest.ma7?.toFixed(1) ?? 'unavailable'} ${unit}.`;
 });
 
+type BaselinePalette = ReturnType<typeof readChartThemePalette>;
+
+function resolveHrvPointColor(
+  val: number,
+  entry: ComputedSeriesPoint,
+  rawPoint: ReadinessTrendPoint | undefined,
+  pal: BaselinePalette,
+): string {
+  const ref30 = rawPoint?.hrv_baseline_30d_ms ?? entry.ma7;
+  if (!ref30 || ref30 <= 0) {
+    return pal.seriesHrv;
+  }
+  const pctDiff = ((val - ref30) / ref30) * 100;
+  if (pctDiff <= -15) return pal.signalRest;
+  if (pctDiff <= -8) return pal.signalCaution;
+  return pal.seriesHrv;
+}
+
+function resolveRhrPointColor(
+  val: number,
+  entry: ComputedSeriesPoint,
+  pal: BaselinePalette,
+): string {
+  const bandMid =
+    entry.bandLow !== null && entry.bandHigh !== null
+      ? (entry.bandLow + entry.bandHigh) / 2
+      : entry.ma7;
+  if (bandMid === null) {
+    return pal.seriesRhr;
+  }
+  const delta = val - bandMid;
+  if (delta >= 5) return pal.signalRest;
+  if (delta >= 3) return pal.signalCaution;
+  return pal.seriesRhr;
+}
+
+function resolveBaselinePointColor(
+  isHrv: boolean,
+  entry: ComputedSeriesPoint,
+  rawPoint: ReadinessTrendPoint | undefined,
+  pal: BaselinePalette,
+): string {
+  if (entry.value === null) {
+    return isHrv ? pal.seriesHrv : pal.seriesRhr;
+  }
+  return isHrv
+    ? resolveHrvPointColor(entry.value, entry, rawPoint, pal)
+    : resolveRhrPointColor(entry.value, entry, pal);
+}
+
 const chartData = computed<ChartData<'line', (number | null)[], string>>(() => {
   const pal = palette.value;
   const isHrv = activeMetric.value === 'hrv';
   const baseColor = isHrv ? pal.seriesHrv : pal.seriesRhr;
   const washAlpha = isDark.value ? 0.14 : 0.1;
   const labels = seriesData.value.map((p) => formatShortDate(p.date));
-
-  const pointColors = seriesData.value.map((entry, idx) => {
-    const val = entry.value;
-    if (val === null) return baseColor;
-    const rawPoint = props.points[idx];
-    if (isHrv) {
-      const ref30 = rawPoint?.hrv_baseline_30d_ms ?? entry.ma7;
-      if (ref30 && ref30 > 0) {
-        const pctDiff = ((val - ref30) / ref30) * 100;
-        if (pctDiff <= -15) return pal.signalRest;
-        if (pctDiff <= -8) return pal.signalCaution;
-      }
-      return pal.seriesHrv;
-    }
-    const bandMid =
-      entry.bandLow !== null && entry.bandHigh !== null
-        ? (entry.bandLow + entry.bandHigh) / 2
-        : entry.ma7;
-    if (bandMid !== null) {
-      const delta = val - bandMid;
-      if (delta >= 5) return pal.signalRest;
-      if (delta >= 3) return pal.signalCaution;
-    }
-    return pal.seriesRhr;
-  });
+  const pointColors = seriesData.value.map((entry, idx) =>
+    resolveBaselinePointColor(isHrv, entry, props.points[idx], pal),
+  );
 
   return {
     labels,

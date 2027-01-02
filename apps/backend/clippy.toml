@@ -1,2 +1,10 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Aligned with .qlty/qlty.toml thresholds so `cargo clippy` catches structural
+# violations before Qlty does:
+# - cognitive_complexity <= 15 (Qlty function_complexity threshold = 16)
+# - too_many_arguments <= 5 (Qlty function_parameters threshold = 6)
+# - too_many_lines <= 100 (matches ESLint max-lines-per-function = 100)
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 100

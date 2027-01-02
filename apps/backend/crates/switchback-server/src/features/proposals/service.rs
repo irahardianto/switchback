@@ -61,13 +61,9 @@ impl ProposalsService {
             None => None,
         };
         let plan_id = match query.plan_id.as_deref() {
-            Some(raw) => Some(
-                PlanId::new(raw.trim()).map_err(|_| ProposalsError::Validation {
-                    field: "plan_id".to_owned(),
-                    code: "invalid_id".to_owned(),
-                    message: "plan_id is invalid".to_owned(),
-                })?,
-            ),
+            Some(raw) => Some(PlanId::new(raw.trim()).map_err(|_| {
+                ProposalsError::validation("plan_id", "invalid_id", "plan_id is invalid")
+            })?),
             None => None,
         };
         let limit = logic::validate_page_limit(query.limit)?;
@@ -77,7 +73,15 @@ impl ProposalsService {
         };
         let page = self
             .repo
-            .list_proposals(uid, status, plan_id.as_ref(), limit, cursor.as_ref())
+            .list_proposals(
+                uid,
+                &crate::features::proposals::repo::ListProposalsParams {
+                    status,
+                    plan_id: plan_id.as_ref(),
+                    limit,
+                    cursor: cursor.as_ref(),
+                },
+            )
             .await?;
         Ok(ProposalListResponse {
             items: page.items.iter().map(ProposalResponse::from).collect(),
@@ -122,7 +126,15 @@ impl ProposalsService {
         let now = self.clock.now_utc();
         let res = self
             .repo
-            .accept_proposal(uid, &id, clean_note, clean_key, now)
+            .accept_proposal(
+                uid,
+                &crate::features::proposals::repo::AcceptProposalParams {
+                    proposal_id: &id,
+                    note: clean_note,
+                    idempotency_key: clean_key,
+                    now,
+                },
+            )
             .await?;
         Ok(AcceptProposalResponse {
             proposal: ProposalResponse::from(&res.proposal),

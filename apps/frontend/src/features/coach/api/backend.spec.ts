@@ -237,4 +237,82 @@ describe('createBackendCoachApi', () => {
       },
     });
   });
+
+  it('covers conversation CRUD and inline proposal accept/dismiss endpoints', async () => {
+    const { createMockCoachApi } = await import('./mock');
+    const mockApi = createMockCoachApi();
+    const list = await mockApi.listConversations();
+    const first = list.items[0];
+    if (!first) throw new Error('Expected seeded conversation');
+    const detail = await mockApi.getConversation(first.conversation_id);
+    const jsonHeaders = { 'Content-Type': 'application/json' };
+    const { createMockProposalsApi } = await import('@/features/proposals/api/mock');
+    const propList = await createMockProposalsApi().listProposals();
+    const sampleProposal = propList.items[0];
+    if (!sampleProposal) throw new Error('Expected seeded proposal');
+    const proposalAccepted = {
+      conversation_id: first.conversation_id,
+      proposal: { ...sampleProposal, status: 'accepted' as const },
+      updated_plan_ids: [...sampleProposal.affected_plan_ids],
+      updated_session_ids: ['sess-1'],
+    };
+    const proposalDismissed = {
+      conversation_id: first.conversation_id,
+      proposal: { ...sampleProposal, status: 'dismissed' as const },
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(list), { status: 200, headers: jsonHeaders }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(detail), { status: 201, headers: jsonHeaders }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(detail), { status: 200, headers: jsonHeaders }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...first, title: 'Renamed' }), {
+          status: 200,
+          headers: jsonHeaders,
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(proposalAccepted), { status: 200, headers: jsonHeaders }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(proposalDismissed), { status: 200, headers: jsonHeaders }),
+      );
+
+    const client = createApiClient({
+      baseUrl: '',
+      getAccessToken: () => 'tok',
+      fetchImpl: fetchMock,
+    });
+    const api = createBackendCoachApi(client);
+
+    await api.listConversations({ cursor: 'cur-1' });
+    await expect(api.createConversation({ title: first.title })).resolves.toMatchObject({
+      conversation_id: first.conversation_id,
+    });
+    await expect(api.getConversation(first.conversation_id)).resolves.toMatchObject({
+      conversation_id: first.conversation_id,
+    });
+    await expect(
+      api.updateConversation(first.conversation_id, { title: 'Renamed' }),
+    ).resolves.toMatchObject({ title: 'Renamed' });
+    await expect(api.deleteConversation(first.conversation_id)).resolves.toBeUndefined();
+    await expect(
+      api.acceptProposal(first.conversation_id, sampleProposal.proposal_id),
+    ).resolves.toMatchObject({
+      conversation_id: first.conversation_id,
+    });
+    await expect(
+      api.dismissProposal(first.conversation_id, sampleProposal.proposal_id),
+    ).resolves.toMatchObject({
+      conversation_id: first.conversation_id,
+    });
+  });
 });

@@ -115,17 +115,15 @@ pub struct PlanListResponse {
     pub items: Vec<PlanSummaryDto>,
 }
 
-/// Planned workout session wire DTO.
+/// Core planned session fields flattened into [`PlannedSessionResponse`] and [`ScheduleSessionDto`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-pub struct PlannedSessionResponse {
+pub struct SessionCoreDto {
     /// Session identifier.
     pub session_id: String,
     /// Owning plan identifier.
     pub plan_id: String,
     /// Owning plan priority (`"primary"` or `"supporting"`).
     pub plan_priority: String,
-    /// Scheduled local date (`YYYY-MM-DD`).
-    pub date: NaiveDate,
     /// Sport category.
     pub sport: String,
     /// Session title.
@@ -144,13 +142,12 @@ pub struct PlannedSessionResponse {
     pub matched_activity_id: Option<String>,
 }
 
-impl From<&PlannedWorkout> for PlannedSessionResponse {
+impl From<&PlannedWorkout> for SessionCoreDto {
     fn from(w: &PlannedWorkout) -> Self {
         Self {
             session_id: w.id.as_str().to_owned(),
             plan_id: w.plan_id.as_str().to_owned(),
             plan_priority: enum_to_wire(&w.plan_priority),
-            date: w.date,
             sport: enum_to_wire(&w.sport_category),
             title: w.title.clone(),
             intensity: enum_to_wire(&w.intensity),
@@ -162,6 +159,25 @@ impl From<&PlannedWorkout> for PlannedSessionResponse {
                 .matched_activity_id
                 .as_ref()
                 .map(|id| id.as_str().to_owned()),
+        }
+    }
+}
+
+/// Planned workout session wire DTO.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct PlannedSessionResponse {
+    /// Scheduled local date (`YYYY-MM-DD`).
+    pub date: NaiveDate,
+    /// Core session fields flattened at the top level for wire compatibility.
+    #[serde(flatten)]
+    pub core: SessionCoreDto,
+}
+
+impl From<&PlannedWorkout> for PlannedSessionResponse {
+    fn from(w: &PlannedWorkout) -> Self {
+        Self {
+            date: w.date,
+            core: SessionCoreDto::from(w),
         }
     }
 }
@@ -210,30 +226,11 @@ pub struct PlanDetailResponse {
 /// Schedule session entry enriched with parent `plan_title`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ScheduleSessionDto {
-    /// Session identifier.
-    pub session_id: String,
-    /// Owning plan identifier.
-    pub plan_id: String,
     /// Owning plan title.
     pub plan_title: String,
-    /// Owning plan priority (`"primary"` or `"supporting"`).
-    pub plan_priority: String,
-    /// Sport category.
-    pub sport: String,
-    /// Session title.
-    pub title: String,
-    /// Session intensity.
-    pub intensity: String,
-    /// Prescribed duration in minutes.
-    pub planned_duration_min: i64,
-    /// Prescribed training load (`TSS`).
-    pub planned_load: f64,
-    /// Execution status.
-    pub status: String,
-    /// Prescription description.
-    pub description: String,
-    /// Matched completed activity ID, if any.
-    pub matched_activity_id: Option<String>,
+    /// Core session fields flattened at the top level for wire compatibility.
+    #[serde(flatten)]
+    pub core: SessionCoreDto,
 }
 
 /// Lightweight completed activity embedded inside a schedule day.

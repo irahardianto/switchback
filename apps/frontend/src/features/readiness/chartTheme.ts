@@ -174,6 +174,108 @@ export function buildBaseTooltipAndScales(palette: ChartThemePalette): {
   };
 }
 
+interface AcwrBandSpec {
+  readonly yTop: number;
+  readonly yBottom: number;
+  readonly fill: string;
+  readonly label: string;
+  readonly labelColor: string;
+}
+
+interface ChartBounds {
+  readonly left: number;
+  readonly right: number;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+function buildAcwrZones(
+  bounds: ChartBounds,
+  palette: ChartThemePalette,
+  getY: (val: number) => number,
+): AcwrBandSpec[] {
+  const y08 = getY(0.8);
+  const y13 = getY(1.3);
+  const y15 = getY(1.5);
+  return [
+    {
+      yTop: y08,
+      yBottom: bounds.bottom,
+      fill: palette.bandUnderload,
+      label: 'UNDERLOAD',
+      labelColor: palette.signalInfoText,
+    },
+    {
+      yTop: y13,
+      yBottom: y08,
+      fill: palette.bandSweet,
+      label: 'SWEET SPOT',
+      labelColor: palette.signalReadyText,
+    },
+    {
+      yTop: y15,
+      yBottom: y13,
+      fill: palette.bandCaution,
+      label: 'CAUTION',
+      labelColor: palette.signalCautionText,
+    },
+    {
+      yTop: bounds.top,
+      yBottom: y15,
+      fill: palette.bandDanger,
+      label: 'DANGER',
+      labelColor: palette.signalRestText,
+    },
+  ];
+}
+
+function drawAcwrZones(
+  ctx: CanvasRenderingContext2D,
+  bounds: ChartBounds,
+  palette: ChartThemePalette,
+  zones: readonly AcwrBandSpec[],
+): void {
+  const width = bounds.right - bounds.left;
+  for (const zone of zones) {
+    const bandHeight = zone.yBottom - zone.yTop;
+    if (bandHeight <= 0) continue;
+    ctx.fillStyle = zone.fill;
+    ctx.fillRect(bounds.left, zone.yTop, width, bandHeight);
+    if (bandHeight >= 14) {
+      ctx.font = `600 9px ${palette.fontBody}`;
+      ctx.fillStyle = zone.labelColor;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(zone.label, bounds.right - 8, zone.yTop + 4);
+    }
+  }
+}
+
+function drawAcwrThresholds(
+  ctx: CanvasRenderingContext2D,
+  bounds: ChartBounds,
+  palette: ChartThemePalette,
+  getPixel: (val: number) => number,
+): void {
+  const thresholds = [
+    { value: 0.8, color: colorWithAlpha(palette.seriesTsb, 0.45) },
+    { value: 1.3, color: colorWithAlpha(palette.signalReady, 0.5) },
+    { value: 1.5, color: colorWithAlpha(palette.signalCaution, 0.55) },
+  ];
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  for (const threshold of thresholds) {
+    const yPx = getPixel(threshold.value);
+    if (yPx >= bounds.top && yPx <= bounds.bottom) {
+      ctx.strokeStyle = threshold.color;
+      ctx.beginPath();
+      ctx.moveTo(bounds.left, yPx);
+      ctx.lineTo(bounds.right, yPx);
+      ctx.stroke();
+    }
+  }
+}
+
 /**
  * Chart.js plugin rendering shaded ACWR risk zones (`<0.8` Underload, `0.8–1.3` Sweet Spot,
  * `1.3–1.5` Caution, `>1.5` Danger) with dashed threshold hairlines and AA-legible zone labels.
@@ -183,90 +285,17 @@ export function createAcwrRiskBandsPlugin(getPalette: () => ChartThemePalette): 
     id: 'switchbackAcwrRiskBands',
     beforeDatasetsDraw(chart) {
       const yScale = chart.scales['y'];
-      const { ctx, chartArea } = chart;
       if (!yScale) return;
 
       const palette = getPalette();
-      const { left, right, top, bottom } = chartArea;
-      const width = right - left;
-
-      const yMinPx = bottom;
-      const yMaxPx = top;
+      const bounds: ChartBounds = chart.chartArea;
       const clampY = (val: number): number =>
-        Math.min(yMinPx, Math.max(yMaxPx, yScale.getPixelForValue(val)));
+        Math.min(bounds.bottom, Math.max(bounds.top, yScale.getPixelForValue(val)));
 
-      const y08 = clampY(0.8);
-      const y13 = clampY(1.3);
-      const y15 = clampY(1.5);
-
-      const zones = [
-        {
-          yTop: y08,
-          yBottom: yMinPx,
-          fill: palette.bandUnderload,
-          label: 'UNDERLOAD',
-          labelColor: palette.signalInfoText,
-        },
-        {
-          yTop: y13,
-          yBottom: y08,
-          fill: palette.bandSweet,
-          label: 'SWEET SPOT',
-          labelColor: palette.signalReadyText,
-        },
-        {
-          yTop: y15,
-          yBottom: y13,
-          fill: palette.bandCaution,
-          label: 'CAUTION',
-          labelColor: palette.signalCautionText,
-        },
-        {
-          yTop: yMaxPx,
-          yBottom: y15,
-          fill: palette.bandDanger,
-          label: 'DANGER',
-          labelColor: palette.signalRestText,
-        },
-      ];
-
+      const { ctx } = chart;
       ctx.save();
-
-      for (const zone of zones) {
-        const bandHeight = zone.yBottom - zone.yTop;
-        if (bandHeight <= 0) continue;
-
-        ctx.fillStyle = zone.fill;
-        ctx.fillRect(left, zone.yTop, width, bandHeight);
-
-        if (bandHeight >= 14) {
-          ctx.font = `600 9px ${palette.fontBody}`;
-          ctx.fillStyle = zone.labelColor;
-          ctx.textAlign = 'right';
-          ctx.textBaseline = 'top';
-          ctx.fillText(zone.label, right - 8, zone.yTop + 4);
-        }
-      }
-
-      const thresholds = [
-        { value: 0.8, color: colorWithAlpha(palette.seriesTsb, 0.45) },
-        { value: 1.3, color: colorWithAlpha(palette.signalReady, 0.5) },
-        { value: 1.5, color: colorWithAlpha(palette.signalCaution, 0.55) },
-      ];
-
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      for (const threshold of thresholds) {
-        const yPx = yScale.getPixelForValue(threshold.value);
-        if (yPx >= yMaxPx && yPx <= yMinPx) {
-          ctx.strokeStyle = threshold.color;
-          ctx.beginPath();
-          ctx.moveTo(left, yPx);
-          ctx.lineTo(right, yPx);
-          ctx.stroke();
-        }
-      }
-
+      drawAcwrZones(ctx, bounds, palette, buildAcwrZones(bounds, palette, clampY));
+      drawAcwrThresholds(ctx, bounds, palette, (val) => yScale.getPixelForValue(val));
       ctx.restore();
     },
   };

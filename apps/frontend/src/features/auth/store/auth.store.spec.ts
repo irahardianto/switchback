@@ -141,4 +141,148 @@ describe('useAuthStore', () => {
     expect(store.isAuthenticated).toBe(true);
     expect(store.accessToken).toBe('refreshed-firebase-token');
   });
+
+  it('updates profile, settings, toggles, verifies keys, and inserts missing provider key slot', async () => {
+    const mockApi = createMockAuthApi();
+    const { store } = setupStoreWithApi(mockApi);
+    await store.signInDev();
+
+    const updatedProfile = await store.updateProfile({ display_name: 'Trail Runner' });
+    expect(updatedProfile.display_name).toBe('Trail Runner');
+    expect(store.user?.display_name).toBe('Trail Runner');
+
+    const refreshed = await store.refreshMe();
+    expect(refreshed.display_name).toBe('Trail Runner');
+
+    const updatedSettings = await store.updateSettings({ theme_preference: 'dark' });
+    expect(updatedSettings.theme_preference).toBe('dark');
+    expect(store.settings?.theme_preference).toBe('dark');
+
+    if (!store.toggles) throw new Error('Expected toggles');
+    const updatedToggles = await store.updateToggles({
+      sports: { ...store.toggles.sports, swimming: false },
+      metrics: { ...store.toggles.metrics, steps: true },
+    });
+    expect(updatedToggles.sports.swimming).toBe(false);
+
+    const verify = await store.verifyApiKey('garmin_personal_api');
+    expect(verify.valid).toBe(true);
+
+    store.apiKeys = [];
+    await store.upsertApiKey('gemini', { api_key: 'AIzaSyTestKeyValue-1234' });
+    expect(store.apiKeys).toHaveLength(1);
+  });
+
+  it('handles bootstrap config errors, 403 rejection, missing refresh token, and signOut errors', async () => {
+    const api403 = createMockAuthApi();
+    window.sessionStorage.setItem('switchback-access-token', 'stale-token');
+    vi.spyOn(api403, 'getMe').mockRejectedValue(
+      new ApiProblemError({
+        status: 403,
+        problemType: 'urn:switchback:problem:forbidden',
+        title: 'Forbidden',
+        detail: 'Blocked',
+        instance: '/api/v1/auth/me',
+        correlationId: 'corr-403',
+      }),
+    );
+    const forbiddenSetup = setupStoreWithApi(api403);
+    await forbiddenSetup.store.bootstrap();
+    expect(forbiddenSetup.store.isAuthenticated).toBe(false);
+
+    // 401 with no refreshed token clears session
+    const api401 = createMockAuthApi();
+    window.sessionStorage.setItem('switchback-access-token', 'stale-token');
+    vi.spyOn(api401, 'getAuthConfig').mockResolvedValue({
+      auth_mode: 'firebase',
+      dev_login_enabled: false,
+      firebase_project_id: 'proj',
+    });
+    api401.getFreshIdToken = () => Promise.resolve(null);
+    vi.spyOn(api401, 'getMe').mockRejectedValue(
+      new ApiProblemError({
+        status: 401,
+        problemType: 'urn:switchback:problem:unauthorized',
+        title: 'Unauthorized',
+        detail: 'Expired',
+        instance: '/api/v1/auth/me',
+        correlationId: 'corr-401',
+      }),
+    );
+    const expiredSetup = setupStoreWithApi(api401);
+    await expiredSetup.store.bootstrap();
+    expect(expiredSetup.store.accessToken).toBeNull();
+
+    // 401 where retry after refresh fails with 403 clears session
+    const apiRetry403 = createMockAuthApi();
+    window.sessionStorage.setItem('switchback-access-token', 'stale-token');
+    vi.spyOn(apiRetry403, 'getAuthConfig').mockResolvedValue({
+      auth_mode: 'firebase',
+      dev_login_enabled: false,
+      firebase_project_id: 'proj',
+    });
+    apiRetry403.getFreshIdToken = () => Promise.resolve('fresh-tok');
+    vi.spyOn(apiRetry403, 'getMe')
+      .mockRejectedValueOnce(
+        new ApiProblemError({
+          status: 401,
+          problemType: 'urn:switchback:problem:unauthorized',
+          title: 'Unauthorized',
+          detail: 'Expired',
+          instance: '/api/v1/auth/me',
+          correlationId: 'corr-401',
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiProblemError({
+          status: 403,
+          problemType: 'urn:switchback:problem:forbidden',
+          title: 'Forbidden',
+          detail: 'Denied',
+          instance: '/api/v1/auth/me',
+          correlationId: 'corr-403',
+        }),
+      );
+    const retrySetup = setupStoreWithApi(apiRetry403);
+    await retrySetup.store.bootstrap();
+    expect(retrySetup.store.isAuthenticated).toBe(false);
+
+    // signOut clears local state even when external signOut throws
+    const apiSignOutErr = createMockAuthApi();
+    vi.spyOn(apiSignOutErr, 'signOutExternal').mockRejectedValueOnce('unknown error');
+    const signOutSetup = setupStoreWithApi(apiSignOutErr);
+    await signOutSetup.store.signInDev();
+    await signOutSetup.store.signOut();
+    expect(signOutSetup.store.isAuthenticated).toBe(false);
+    expect(signOutSetup.store.error).toBe('Authentication failed. Please try again.');
+  });
+
+  it('coalesces concurrent Firebase token refreshes and recovers from refresh errors', async () => {
+    const mockApi = createMockAuthApi();
+    vi.spyOn(mockApi, 'getAuthConfig').mockResolvedValue({
+      auth_mode: 'firebase',
+      dev_login_enabled: false,
+      firebase_project_id: 'proj',
+    });
+    let resolveToken: ((val: string | null) => void) | undefined;
+    const getFreshIdToken = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveToken = resolve;
+        }),
+    );
+    mockApi.getFreshIdToken = getFreshIdToken;
+
+    const { store } = setupStoreWithApi(mockApi);
+    const bootPromise = store.bootstrap();
+    await Promise.resolve();
+    const secondRefresh = store.refreshAccessToken(false);
+    resolveToken?.('coalesced-token');
+    await Promise.all([bootPromise, secondRefresh]);
+    expect(getFreshIdToken).toHaveBeenCalledTimes(1);
+    expect(store.accessToken).toBe('coalesced-token');
+
+    mockApi.getFreshIdToken = () => Promise.reject(new Error('Network down'));
+    await expect(store.refreshAccessToken(true)).resolves.toBeNull();
+  });
 });

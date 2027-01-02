@@ -224,12 +224,14 @@ impl TelemetryService {
             .map(|(samples, interval)| (samples.as_slice(), *interval))
             .collect();
         Ok(logic::compute_benchmarks_response(
-            today,
-            now,
-            zones.as_ref(),
-            &wellness,
-            &activities,
-            &refs,
+            &logic::BenchmarksInput {
+                today,
+                computed_at: now,
+                zones: zones.as_ref(),
+                wellness: &wellness,
+                activities: &activities,
+                power_streams: &refs,
+            },
         ))
     }
 
@@ -366,28 +368,12 @@ impl TelemetryService {
                 ts.extend_from_slice(&c.series.t_s);
             }
             if power.iter().any(Option::is_some) {
-                let interval = infer_median_interval_sec(&ts);
+                let interval = switchback_engine::infer_sample_interval_sec(&ts);
                 out.push((power, interval));
             }
         }
         Ok(out)
     }
-}
-
-fn infer_median_interval_sec(t_s: &[i64]) -> i64 {
-    if t_s.len() < 2 {
-        return 1;
-    }
-    let mut deltas: Vec<i64> = t_s
-        .windows(2)
-        .map(|pair| pair[1] - pair[0])
-        .filter(|&d| d > 0)
-        .collect();
-    if deltas.is_empty() {
-        return 1;
-    }
-    deltas.sort_unstable();
-    deltas[deltas.len() / 2].max(1)
 }
 
 #[cfg(test)]

@@ -110,51 +110,55 @@ function handleClose(): void {
   emit('cancel');
 }
 
-function handleSubmit(): void {
-  fieldErrors.value = {};
-  const trimmedTitle = form.title.trim();
-  const trimmedNotes = form.notes.trim();
-  const endDateVal = form.endDate.trim();
-
-  if (props.editingEvent) {
-    const candidate: UpdateLifeEventRequest = {
-      kind: form.kind,
-      title: trimmedTitle,
-      start_date: form.startDate,
-      end_date: endDateVal ? endDateVal : null,
-      severity: form.severity,
-      notes: trimmedNotes ? trimmedNotes : null,
-    };
-    const parsed = UpdateLifeEventRequestSchema.safeParse(candidate);
-    if (!parsed.success) {
-      for (const issue of parsed.error.issues) {
-        const key = String(issue.path[0] ?? 'title');
-        fieldErrors.value[key] = issue.message;
-      }
-      return;
-    }
-    emit('update', props.editingEvent.event_id, parsed.data);
-    return;
+function applyZodIssues(issues: readonly { path: PropertyKey[]; message: string }[]): void {
+  for (const issue of issues) {
+    const key = String(issue.path[0] ?? 'title');
+    fieldErrors.value[key] = issue.message;
   }
+}
 
-  const candidate: CreateLifeEventRequest = {
+function buildBasePayload(): UpdateLifeEventRequest {
+  const endDateVal = form.endDate.trim();
+  const trimmedNotes = form.notes.trim();
+  return {
     kind: form.kind,
-    title: trimmedTitle,
+    title: form.title.trim(),
     start_date: form.startDate,
     end_date: endDateVal ? endDateVal : null,
     severity: form.severity,
     notes: trimmedNotes ? trimmedNotes : null,
-    evaluate_proposals: form.evaluateProposals,
   };
-  const parsed = CreateLifeEventRequestSchema.safeParse(candidate);
+}
+
+function submitUpdate(editingEvent: LifeEvent, base: UpdateLifeEventRequest): void {
+  const parsed = UpdateLifeEventRequestSchema.safeParse(base);
   if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
-      const key = String(issue.path[0] ?? 'title');
-      fieldErrors.value[key] = issue.message;
-    }
+    applyZodIssues(parsed.error.issues);
+    return;
+  }
+  emit('update', editingEvent.event_id, parsed.data);
+}
+
+function submitCreate(base: UpdateLifeEventRequest): void {
+  const parsed = CreateLifeEventRequestSchema.safeParse({
+    ...base,
+    evaluate_proposals: form.evaluateProposals,
+  });
+  if (!parsed.success) {
+    applyZodIssues(parsed.error.issues);
     return;
   }
   emit('create', parsed.data);
+}
+
+function handleSubmit(): void {
+  fieldErrors.value = {};
+  const base = buildBasePayload();
+  if (props.editingEvent) {
+    submitUpdate(props.editingEvent, base);
+    return;
+  }
+  submitCreate(base);
 }
 </script>
 

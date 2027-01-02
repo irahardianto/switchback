@@ -69,17 +69,19 @@ const regionOptions: readonly SelectOption[] = [
   { value: 'china', label: 'China (garmin.cn)' },
 ];
 
+function hasSettingsChanges(current: UserSettings): boolean {
+  if (autoSync.value !== current.auto_sync_enabled) return true;
+  if (morningTime.value !== current.morning_sync_time) return true;
+  if (eveningTime.value !== current.evening_sync_time) return true;
+  return garminRegion.value !== current.garmin_region;
+}
+
 const isDirty = computed(() => {
+  const timezoneChanged = timezoneDraft.value !== props.timezone;
   if (!props.settings) {
-    return timezoneDraft.value !== props.timezone;
+    return timezoneChanged;
   }
-  return (
-    autoSync.value !== props.settings.auto_sync_enabled ||
-    morningTime.value !== props.settings.morning_sync_time ||
-    eveningTime.value !== props.settings.evening_sync_time ||
-    garminRegion.value !== props.settings.garmin_region ||
-    timezoneDraft.value !== props.timezone
-  );
+  return timezoneChanged || hasSettingsChanges(props.settings);
 });
 
 function handleSave(): void {
@@ -98,13 +100,7 @@ function handleSave(): void {
     emit('saveProfile', { timezone: timezoneDraft.value });
   }
 
-  if (
-    props.settings &&
-    (autoSync.value !== props.settings.auto_sync_enabled ||
-      morningTime.value !== props.settings.morning_sync_time ||
-      eveningTime.value !== props.settings.evening_sync_time ||
-      garminRegion.value !== props.settings.garmin_region)
-  ) {
+  if (props.settings && hasSettingsChanges(props.settings)) {
     emit('saveSettings', {
       auto_sync_enabled: autoSync.value,
       morning_sync_time: morningTime.value,

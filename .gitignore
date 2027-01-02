@@ -20,3 +20,8 @@ apps/frontend/dist/
 .qlty/plugin_cachedir/
 .qlty/results/
 .qlty/sources/
+
+# Test coverage reports
+lcov.info
+lcov-*.info
+apps/frontend/coverage/

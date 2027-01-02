@@ -134,18 +134,20 @@ async fn test_plans_create_validation_priority_benchmarks_and_delete() {
     // date_bound missing target_date -> 422
     let (bad_db_status, bad_db_headers, bad_db_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/plans",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({
-            "title": "Missing target date",
-            "kind": "date_bound",
-            "priority": "supporting",
-            "sports": ["running"],
-            "start_date": "2026-12-01",
-            "target_date": null
-        }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/plans",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({
+                "title": "Missing target date",
+                "kind": "date_bound",
+                "priority": "supporting",
+                "sports": ["running"],
+                "start_date": "2026-12-01",
+                "target_date": null
+            }),
+        },
     )
     .await;
     common::assert_problem_json(
@@ -158,18 +160,20 @@ async fn test_plans_create_validation_priority_benchmarks_and_delete() {
     // ongoing with target_date -> 422
     let (bad_og_status, bad_og_headers, bad_og_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/plans",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({
-            "title": "Ongoing with target",
-            "kind": "ongoing",
-            "priority": "supporting",
-            "sports": ["cycling"],
-            "start_date": "2026-12-01",
-            "target_date": "2027-03-01"
-        }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/plans",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({
+                "title": "Ongoing with target",
+                "kind": "ongoing",
+                "priority": "supporting",
+                "sports": ["cycling"],
+                "start_date": "2026-12-01",
+                "target_date": "2027-03-01"
+            }),
+        },
     )
     .await;
     common::assert_problem_json(
@@ -241,11 +245,13 @@ async fn test_proposals_idempotent_accept_and_conflict() {
     let idem = [("idempotency-key", "key-abc")];
     let (s1, _, b1) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/proposals/prop-001/accept",
-        Some(DEV_LOCAL_TOKEN),
-        &idem,
-        &json!({ "note": "First accept" }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/proposals/prop-001/accept",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &idem,
+            body: &json!({ "note": "First accept" }),
+        },
     )
     .await;
     assert_eq!(s1, StatusCode::OK);
@@ -255,11 +261,13 @@ async fn test_proposals_idempotent_accept_and_conflict() {
     // Replay with same Idempotency-Key -> 200
     let (s2, _, b2) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/proposals/prop-001/accept",
-        Some(DEV_LOCAL_TOKEN),
-        &idem,
-        &json!({ "note": "Replay" }),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/proposals/prop-001/accept",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &idem,
+            body: &json!({ "note": "Replay" }),
+        },
     )
     .await;
     assert_eq!(s2, StatusCode::OK);
@@ -269,11 +277,13 @@ async fn test_proposals_idempotent_accept_and_conflict() {
     // Double-Accept without matching key -> 409 Conflict
     let (s3, h3, b3) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/api/v1/proposals/prop-001/accept",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({}),
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/proposals/prop-001/accept",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({}),
+        },
     )
     .await;
     common::assert_problem_json(s3, &h3, &b3, StatusCode::CONFLICT);
@@ -295,23 +305,25 @@ async fn test_proposals_concurrent_double_accept_returns_strictly_one_200_and_on
     let uri_b = uri;
 
     let empty = json!({});
+    let headers_a = [("idempotency-key", "race-a")];
+    let headers_b = [("idempotency-key", "race-b")];
+    let first_req = common::JsonRequest {
+        method: Method::POST,
+        uri: &uri_a,
+        bearer_token: Some(DEV_LOCAL_TOKEN),
+        extra_headers: &headers_a,
+        body: &empty,
+    };
+    let second_req = common::JsonRequest {
+        method: Method::POST,
+        uri: &uri_b,
+        bearer_token: Some(DEV_LOCAL_TOKEN),
+        extra_headers: &headers_b,
+        body: &empty,
+    };
     let (res_a, res_b) = tokio::join!(
-        common::send_json_with_headers(
-            &app_a,
-            Method::POST,
-            &uri_a,
-            Some(DEV_LOCAL_TOKEN),
-            &[("idempotency-key", "race-a")],
-            &empty,
-        ),
-        common::send_json_with_headers(
-            &app_b,
-            Method::POST,
-            &uri_b,
-            Some(DEV_LOCAL_TOKEN),
-            &[("idempotency-key", "race-b")],
-            &empty,
-        ),
+        common::send_json_with_headers(&app_a, &first_req),
+        common::send_json_with_headers(&app_b, &second_req),
     );
 
     let mut statuses = [res_a.0, res_b.0];
@@ -357,11 +369,13 @@ async fn test_proposals_escalate_then_dismiss_and_409_after_resolved() {
     for action in ["accept", "dismiss", "escalate"] {
         let (s, h, b) = common::send_json_with_headers(
             &app,
-            Method::POST,
-            &format!("/api/v1/proposals/{prop_id}/{action}"),
-            Some(DEV_LOCAL_TOKEN),
-            &[],
-            &json!({}),
+            &common::JsonRequest {
+                method: Method::POST,
+                uri: &format!("/api/v1/proposals/{prop_id}/{action}"),
+                bearer_token: Some(DEV_LOCAL_TOKEN),
+                extra_headers: &[],
+                body: &json!({}),
+            },
         )
         .await;
         common::assert_problem_json(s, &h, &b, StatusCode::CONFLICT);

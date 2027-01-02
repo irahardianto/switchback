@@ -35,6 +35,32 @@ pub struct AcceptRepoResult {
     pub replayed: bool,
 }
 
+/// Filter and pagination parameters for [`ProposalsRepo::list_proposals`].
+#[derive(Debug, Clone, Copy)]
+pub struct ListProposalsParams<'a> {
+    /// Optional lifecycle status filter.
+    pub status: Option<ProposalStatus>,
+    /// Optional affected plan ID filter.
+    pub plan_id: Option<&'a PlanId>,
+    /// Maximum items to return.
+    pub limit: u32,
+    /// Optional keyset pagination cursor.
+    pub cursor: Option<&'a ProposalCursor>,
+}
+
+/// Parameters for atomic [`ProposalsRepo::accept_proposal`].
+#[derive(Debug, Clone)]
+pub struct AcceptProposalParams<'a> {
+    /// Target proposal identifier.
+    pub proposal_id: &'a ProposalId,
+    /// Optional user decision note.
+    pub note: Option<String>,
+    /// Optional idempotency token from header.
+    pub idempotency_key: Option<String>,
+    /// Decision timestamp (UTC).
+    pub now: DateTime<Utc>,
+}
+
 /// Persistence contract for `/users/{uid}/proposals/**` with transactional accept semantics.
 #[async_trait]
 pub trait ProposalsRepo: Send + Sync {
@@ -55,10 +81,7 @@ pub trait ProposalsRepo: Send + Sync {
     async fn list_proposals(
         &self,
         uid: &UserId,
-        status: Option<ProposalStatus>,
-        plan_id: Option<&PlanId>,
-        limit: u32,
-        cursor: Option<&ProposalCursor>,
+        params: &ListProposalsParams<'_>,
     ) -> Result<ProposalListPage, ProposalsError>;
 
     /// Fetches a single proposal owned by `uid`.
@@ -84,10 +107,7 @@ pub trait ProposalsRepo: Send + Sync {
     async fn accept_proposal(
         &self,
         uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<String>,
-        idempotency_key: Option<String>,
-        now: DateTime<Utc>,
+        params: &AcceptProposalParams<'_>,
     ) -> Result<AcceptRepoResult, ProposalsError>;
 
     /// Precondition-checked transition from `pending | escalated` to `dismissed`.

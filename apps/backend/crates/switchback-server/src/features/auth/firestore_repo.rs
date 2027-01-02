@@ -796,3 +796,7 @@ mod tests {
         handle.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo_test.rs"]
+mod extra_tests;

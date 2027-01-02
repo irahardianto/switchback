@@ -271,34 +271,46 @@ function latestOrAvg(values: readonly (number | null)[]): string {
   return Number.isInteger(avg) ? String(avg) : avg.toFixed(1);
 }
 
-const tableRows = computed(() => {
-  const step = Math.max(1, Math.floor(props.streams.timestamps_sec.length / 12));
-  const rows: Array<{
-    time: string;
-    hr: string;
-    power: string;
-    speed: string;
-    altitude: string;
-    cadence: string;
-  }> = [];
+interface StreamTableRow {
+  readonly time: string;
+  readonly hr: string;
+  readonly power: string;
+  readonly speed: string;
+  readonly altitude: string;
+  readonly cadence: string;
+}
 
+function formatRoundedCell(value: number | null | undefined): string {
+  return value !== null && value !== undefined ? String(Math.round(value)) : '—';
+}
+
+function formatFixedCell(value: number | null | undefined, digits: number): string {
+  return value !== null && value !== undefined ? value.toFixed(digits) : '—';
+}
+
+function buildTableRow(
+  streams: ActivityStreamsResponse,
+  index: number,
+  timeSec: number,
+): StreamTableRow {
+  return {
+    time: formatDuration(timeSec),
+    hr: formatRoundedCell(streams.heart_rate_bpm[index]),
+    power: formatRoundedCell(streams.power_watts[index]),
+    speed: formatFixedCell(streams.speed_mps[index], 2),
+    altitude: formatFixedCell(streams.altitude_m[index], 1),
+    cadence: formatRoundedCell(streams.cadence[index]),
+  };
+}
+
+const tableRows = computed<StreamTableRow[]>(() => {
+  const step = Math.max(1, Math.floor(props.streams.timestamps_sec.length / 12));
+  const rows: StreamTableRow[] = [];
   for (let i = 0; i < props.streams.timestamps_sec.length; i += step) {
     const t = props.streams.timestamps_sec[i];
-    if (t === undefined) continue;
-    const hr = props.streams.heart_rate_bpm[i];
-    const pwr = props.streams.power_watts[i];
-    const spd = props.streams.speed_mps[i];
-    const alt = props.streams.altitude_m[i];
-    const cad = props.streams.cadence[i];
-
-    rows.push({
-      time: formatDuration(t),
-      hr: hr !== null && hr !== undefined ? String(Math.round(hr)) : '—',
-      power: pwr !== null && pwr !== undefined ? String(Math.round(pwr)) : '—',
-      speed: spd !== null && spd !== undefined ? spd.toFixed(2) : '—',
-      altitude: alt !== null && alt !== undefined ? alt.toFixed(1) : '—',
-      cadence: cad !== null && cad !== undefined ? String(Math.round(cad)) : '—',
-    });
+    if (t !== undefined) {
+      rows.push(buildTableRow(props.streams, i, t));
+    }
   }
   return rows;
 });

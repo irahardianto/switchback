@@ -85,6 +85,19 @@ impl TelemetryUserTzPort for DefaultUtcTzPort {
     }
 }
 
+/// Parameters for updating engine-computed load and readiness on a daily wellness document.
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateWellnessReadinessInput<'a> {
+    /// Calendar date of the wellness document.
+    pub date: NaiveDate,
+    /// Total daily training load (`TSS`).
+    pub total_daily_tss: f64,
+    /// Engine-computed readiness snapshot.
+    pub readiness: &'a ReadinessSnapshot,
+    /// Update timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Repository abstraction isolating all `telemetry` persistence behind `uid`-scoped methods.
 #[async_trait]
 pub trait TelemetryRepo: Send + Sync {
@@ -126,10 +139,7 @@ pub trait TelemetryRepo: Send + Sync {
     async fn update_wellness_readiness(
         &self,
         uid: &UserId,
-        date: NaiveDate,
-        total_daily_tss: f64,
-        readiness: &ReadinessSnapshot,
-        updated_at: DateTime<Utc>,
+        input: &UpdateWellnessReadinessInput<'_>,
     ) -> Result<(), TelemetryError>;
 
     /// Lists activities matching `filter` using deterministic keyset pagination.

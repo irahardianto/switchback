@@ -312,34 +312,54 @@ pub fn validate_system_one_response(response: &SystemOneResponse) -> Result<(), 
                 choice,
                 confidence,
                 probabilities,
-            } => {
-                if choice.trim().is_empty() {
-                    return Err(AiError::InvalidResponse(format!(
-                        "jev choice answer '{id}' had empty choice"
-                    )));
-                }
-                ensure_unit_interval(*confidence, id, "confidence")?;
-                for (opt, prob) in probabilities {
-                    ensure_unit_interval(*prob, id, opt)?;
-                }
-            }
+            } => validate_choice_answer(id, choice, *confidence, probabilities)?,
             Answer::Score {
                 score,
                 confidence,
                 probabilities,
                 ..
-            } => {
-                if !score.is_finite() || *score < 0.0 {
-                    return Err(AiError::InvalidResponse(format!(
-                        "jev score answer '{id}' had invalid score {score}"
-                    )));
-                }
-                ensure_unit_interval(*confidence, id, "confidence")?;
-                for (lvl, prob) in probabilities {
-                    ensure_unit_interval(*prob, id, lvl)?;
-                }
-            }
+            } => validate_score_answer(id, *score, *confidence, probabilities)?,
         }
+    }
+    Ok(())
+}
+
+fn validate_choice_answer(
+    id: &str,
+    choice: &str,
+    confidence: f64,
+    probabilities: &BTreeMap<String, f64>,
+) -> Result<(), AiError> {
+    if choice.trim().is_empty() {
+        return Err(AiError::InvalidResponse(format!(
+            "jev choice answer '{id}' had empty choice"
+        )));
+    }
+    validate_confidence_and_probs(id, confidence, probabilities)
+}
+
+fn validate_score_answer(
+    id: &str,
+    score: f64,
+    confidence: f64,
+    probabilities: &BTreeMap<String, f64>,
+) -> Result<(), AiError> {
+    if !score.is_finite() || score < 0.0 {
+        return Err(AiError::InvalidResponse(format!(
+            "jev score answer '{id}' had invalid score {score}"
+        )));
+    }
+    validate_confidence_and_probs(id, confidence, probabilities)
+}
+
+fn validate_confidence_and_probs(
+    id: &str,
+    confidence: f64,
+    probabilities: &BTreeMap<String, f64>,
+) -> Result<(), AiError> {
+    ensure_unit_interval(confidence, id, "confidence")?;
+    for (label, prob) in probabilities {
+        ensure_unit_interval(*prob, id, label)?;
     }
     Ok(())
 }
@@ -349,49 +369,68 @@ fn validate_question(id: &str, question: &Question) -> Result<(), AiError> {
         Question::Noul {
             instructions,
             criteria,
-        } => {
-            check_json_depth(instructions, 1, id)?;
-            if let Some(c) = criteria {
-                if let Some(t) = &c.when_true {
-                    check_json_depth(t, 1, id)?;
-                }
-                if let Some(f) = &c.when_false {
-                    check_json_depth(f, 1, id)?;
-                }
-            }
-        }
+        } => validate_noul_question(id, instructions, criteria.as_ref()),
         Question::Choice {
             instructions,
             criteria,
-        } => {
-            if let Some(inst) = instructions {
-                check_json_depth(inst, 1, id)?;
-            }
-            if criteria.is_empty() || criteria.len() > MAX_JEV_CHOICE_OPTIONS {
-                return Err(AiError::BadRequest(format!(
-                    "choice question '{id}' must declare 1..={MAX_JEV_CHOICE_OPTIONS} options"
-                )));
-            }
-            for desc in criteria.values() {
-                check_json_depth(desc, 1, id)?;
-            }
-        }
+        } => validate_choice_question(id, instructions.as_ref(), criteria),
         Question::Score {
             instructions,
             criteria,
-        } => {
-            if let Some(inst) = instructions {
-                check_json_depth(inst, 1, id)?;
-            }
-            if criteria.is_empty() || criteria.len() > MAX_JEV_SCORE_LEVELS {
-                return Err(AiError::BadRequest(format!(
-                    "score question '{id}' must declare 1..={MAX_JEV_SCORE_LEVELS} levels"
-                )));
-            }
-            for level in criteria {
-                check_json_depth(level, 1, id)?;
-            }
-        }
+        } => validate_score_question(id, instructions.as_ref(), criteria),
+    }
+}
+
+fn validate_optional_depth(value: Option<&Value>, id: &str) -> Result<(), AiError> {
+    if let Some(val) = value {
+        check_json_depth(val, 1, id)?;
+    }
+    Ok(())
+}
+
+fn validate_noul_question(
+    id: &str,
+    instructions: &Value,
+    criteria: Option<&NoulCriteria>,
+) -> Result<(), AiError> {
+    check_json_depth(instructions, 1, id)?;
+    if let Some(c) = criteria {
+        validate_optional_depth(c.when_true.as_ref(), id)?;
+        validate_optional_depth(c.when_false.as_ref(), id)?;
+    }
+    Ok(())
+}
+
+fn validate_choice_question(
+    id: &str,
+    instructions: Option<&Value>,
+    criteria: &BTreeMap<String, Value>,
+) -> Result<(), AiError> {
+    validate_optional_depth(instructions, id)?;
+    if criteria.is_empty() || criteria.len() > MAX_JEV_CHOICE_OPTIONS {
+        return Err(AiError::BadRequest(format!(
+            "choice question '{id}' must declare 1..={MAX_JEV_CHOICE_OPTIONS} options"
+        )));
+    }
+    for desc in criteria.values() {
+        check_json_depth(desc, 1, id)?;
+    }
+    Ok(())
+}
+
+fn validate_score_question(
+    id: &str,
+    instructions: Option<&Value>,
+    criteria: &[Value],
+) -> Result<(), AiError> {
+    validate_optional_depth(instructions, id)?;
+    if criteria.is_empty() || criteria.len() > MAX_JEV_SCORE_LEVELS {
+        return Err(AiError::BadRequest(format!(
+            "score question '{id}' must declare 1..={MAX_JEV_SCORE_LEVELS} levels"
+        )));
+    }
+    for level in criteria {
+        check_json_depth(level, 1, id)?;
     }
     Ok(())
 }

@@ -12,16 +12,15 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::AiError;
 use crate::http::{
-    SseParser, build_http_client, join_url_path, map_reqwest_error, parse_retry_after_secs,
-    read_bounded_bytes, sanitize_error_snippet, validate_api_key, validate_base_url,
-    validate_path_model_id,
+    build_http_client, join_url_path, map_reqwest_error, parse_retry_after_secs,
+    read_bounded_bytes, validate_api_key, validate_base_url, validate_path_model_id,
 };
 use crate::llm::provider::LlmProvider;
 use crate::llm::types::{
@@ -168,8 +167,13 @@ impl GeminiClient {
             &format!("v1beta/models/{model}:generateContent"),
         )?;
         let headers = self.auth_headers()?;
-        let started = Instant::now();
-        debug!(provider = "gemini", model, operation, "ai request started");
+        let meta = crate::http::AiCallMeta {
+            provider: "gemini",
+            model,
+            operation,
+            started: Instant::now(),
+        };
+        crate::http::log_ai_request_start(&meta);
 
         let response = self
             .http
@@ -183,15 +187,7 @@ impl GeminiClient {
         let status = response.status();
         if !status.is_success() {
             let err = map_gemini_http_error(status, response).await;
-            warn!(
-                provider = "gemini",
-                model,
-                operation,
-                status = status.as_u16(),
-                duration_ms = started.elapsed().as_millis(),
-                error = %err,
-                "ai request failed"
-            );
+            crate::http::log_ai_request_failure(&meta, status, &err);
             return Err(err);
         }
 
@@ -199,15 +195,7 @@ impl GeminiClient {
         let parsed: GeminiResponse = serde_json::from_slice(&body)
             .map_err(|err| AiError::InvalidResponse(format!("gemini json decode failed: {err}")))?;
         let result = convert_gemini_response(parsed, model);
-        info!(
-            provider = "gemini",
-            model,
-            operation,
-            duration_ms = started.elapsed().as_millis(),
-            input_tokens = result.usage.input_tokens,
-            output_tokens = result.usage.output_tokens,
-            "ai request succeeded"
-        );
+        crate::http::log_ai_request_success(&meta, &result.usage);
         Ok(result)
     }
 }
@@ -273,102 +261,46 @@ impl LlmProvider for GeminiClient {
         }
 
         let (tx, rx) = mpsc::channel(LLM_STREAM_CHANNEL_CAPACITY);
-        let chunk_timeout = self.stream_first_byte_timeout;
-        tokio::spawn(async move {
-            drive_gemini_sse(response, model, chunk_timeout, started, tx).await;
-        });
+        let cfg = crate::llm::sse::SseStreamConfig {
+            provider: "gemini",
+            operation: "gemini_stream",
+            model: model.clone(),
+            chunk_timeout: self.stream_first_byte_timeout,
+            started,
+        };
+        tokio::spawn(crate::llm::sse::drive_sse_stream(
+            response,
+            cfg,
+            GeminiSseHandler::new(model),
+            tx,
+        ));
         Ok(rx)
     }
 }
 
-async fn drive_gemini_sse(
-    mut response: reqwest::Response,
+struct GeminiSseHandler {
     model: String,
-    chunk_timeout: Duration,
-    started: Instant,
-    tx: mpsc::Sender<Result<LlmStreamEvent, AiError>>,
-) {
-    let mut parser = SseParser::new();
-    let mut last_usage: Option<TokenUsage> = None;
-    let mut finish_reason = "stop".to_owned();
-
-    loop {
-        let next = tokio::select! {
-            () = tx.closed() => return,
-            res = tokio::time::timeout(chunk_timeout, response.chunk()) => res,
-        };
-        let chunk = match next {
-            Ok(Ok(Some(bytes))) => bytes,
-            Ok(Ok(None)) => break,
-            Ok(Err(err)) => {
-                let _ = tx.send(Err(map_reqwest_error(err))).await;
-                return;
-            }
-            Err(_) => {
-                let _ = tx
-                    .send(Err(AiError::Timeout(
-                        "gemini stream chunk timeout".to_owned(),
-                    )))
-                    .await;
-                return;
-            }
-        };
-        let text = match std::str::from_utf8(&chunk) {
-            Ok(valid) => valid,
-            Err(err) => {
-                let _ = tx
-                    .send(Err(AiError::InvalidResponse(format!(
-                        "gemini sse invalid utf-8: {err}"
-                    ))))
-                    .await;
-                return;
-            }
-        };
-        let events = match parser.push_str(text) {
-            Ok(list) => list,
-            Err(err) => {
-                let _ = tx.send(Err(err)).await;
-                return;
-            }
-        };
-        if !emit_gemini_events(&events, &model, &mut last_usage, &mut finish_reason, &tx).await {
-            return;
-        }
-    }
-
-    let trailing = parser.finish();
-    if !emit_gemini_events(&trailing, &model, &mut last_usage, &mut finish_reason, &tx).await {
-        return;
-    }
-    if let Some(usage) = last_usage.clone() {
-        info!(
-            provider = "gemini",
-            model = %model,
-            operation = "gemini_stream",
-            duration_ms = started.elapsed().as_millis(),
-            input_tokens = usage.input_tokens,
-            output_tokens = usage.output_tokens,
-            finish_reason = %finish_reason,
-            "ai stream succeeded"
-        );
-        if tx.send(Ok(LlmStreamEvent::Usage(usage))).await.is_err() {
-            return;
-        }
-    }
-    let _ = tx.send(Ok(LlmStreamEvent::Done { finish_reason })).await;
+    last_usage: Option<TokenUsage>,
+    finish_reason: String,
 }
 
-async fn emit_gemini_events(
-    raw_events: &[String],
-    model: &str,
-    last_usage: &mut Option<TokenUsage>,
-    finish_reason: &mut String,
-    tx: &mpsc::Sender<Result<LlmStreamEvent, AiError>>,
-) -> bool {
-    for raw in raw_events {
+impl GeminiSseHandler {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            last_usage: None,
+            finish_reason: "stop".to_owned(),
+        }
+    }
+
+    async fn process_single_event(
+        &mut self,
+        raw: &str,
+        tx: &crate::llm::sse::SseEventTx,
+    ) -> crate::llm::sse::SseBatchOutcome {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
-            continue;
+            return crate::llm::sse::SseBatchOutcome::Continue;
         }
         let parsed: GeminiResponse = match serde_json::from_str(trimmed) {
             Ok(item) => item,
@@ -378,29 +310,62 @@ async fn emit_gemini_events(
                         "gemini sse chunk decode failed: {err}"
                     ))))
                     .await;
-                return false;
+                return crate::llm::sse::SseBatchOutcome::Abort;
             }
         };
         if let Some(meta) = parsed.usage_metadata {
-            *last_usage = Some(TokenUsage::new(
+            self.last_usage = Some(TokenUsage::new(
                 "gemini",
-                model,
+                &self.model,
                 meta.prompt_token_count,
                 meta.candidates_token_count,
             ));
         }
         if let Some(candidate) = parsed.candidates.into_iter().next() {
             if let Some(reason) = candidate.finish_reason {
-                *finish_reason = reason.to_ascii_lowercase();
+                self.finish_reason = reason.to_ascii_lowercase();
             }
-            for part in candidate.content.map(|c| c.parts).unwrap_or_default() {
-                let Some(event) = part_to_stream_event(part) else {
-                    continue;
-                };
-                if tx.send(Ok(event)).await.is_err() {
-                    return false;
-                }
+            if !emit_candidate_parts(candidate.content, tx).await {
+                return crate::llm::sse::SseBatchOutcome::Abort;
             }
+        }
+        crate::llm::sse::SseBatchOutcome::Continue
+    }
+}
+
+impl crate::llm::sse::SseStreamHandler for GeminiSseHandler {
+    async fn handle_batch(
+        &mut self,
+        events: &[String],
+        tx: &crate::llm::sse::SseEventTx,
+    ) -> crate::llm::sse::SseBatchOutcome {
+        for raw in events {
+            if self.process_single_event(raw, tx).await == crate::llm::sse::SseBatchOutcome::Abort {
+                return crate::llm::sse::SseBatchOutcome::Abort;
+            }
+        }
+        crate::llm::sse::SseBatchOutcome::Continue
+    }
+
+    async fn finalize(
+        self,
+        cfg: &crate::llm::sse::SseStreamConfig,
+        tx: &crate::llm::sse::SseEventTx,
+    ) {
+        crate::llm::sse::emit_usage_and_done(cfg, self.last_usage, self.finish_reason, tx).await;
+    }
+}
+
+async fn emit_candidate_parts(
+    content: Option<GeminiContent>,
+    tx: &crate::llm::sse::SseEventTx,
+) -> bool {
+    for part in content.map(|c| c.parts).unwrap_or_default() {
+        let Some(event) = part_to_stream_event(part) else {
+            continue;
+        };
+        if tx.send(Ok(event)).await.is_err() {
+            return false;
         }
     }
     true
@@ -424,41 +389,7 @@ fn part_to_stream_event(part: GeminiPart) -> Option<LlmStreamEvent> {
 
 async fn map_gemini_http_error(status: StatusCode, response: reqwest::Response) -> AiError {
     let retry_after_secs = parse_retry_after_secs(response.headers());
-    let snippet = read_bounded_bytes(response, 16 * 1024)
-        .await
-        .map(|bytes| sanitize_error_snippet(&bytes))
-        .unwrap_or_default();
-    tracing::debug!(
-        provider = "gemini",
-        status = status.as_u16(),
-        snippet = %snippet,
-        "upstream AI error response body"
-    );
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AiError::Unauthorized(format!(
-            "Upstream rejected the API key (HTTP {}).",
-            status.as_u16()
-        )),
-        StatusCode::TOO_MANY_REQUESTS => AiError::RateLimited { retry_after_secs },
-        StatusCode::SERVICE_UNAVAILABLE => AiError::Overloaded(format!(
-            "Upstream service overloaded (HTTP {}).",
-            status.as_u16()
-        )),
-        s if s.as_u16() == 529 => {
-            AiError::Overloaded("Upstream service overloaded (HTTP 529).".to_owned())
-        }
-        StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::UNPROCESSABLE_ENTITY => AiError::BadRequest(format!(
-            "Upstream rejected the request (HTTP {}).",
-            status.as_u16()
-        )),
-        _ => AiError::InvalidResponse(format!(
-            "Upstream returned an unexpected error (HTTP {}).",
-            status.as_u16()
-        )),
-    }
+    crate::http::map_upstream_http_error("gemini", status, retry_after_secs, response).await
 }
 
 fn build_gemini_request(request: &LlmRequest) -> GeminiRequest {

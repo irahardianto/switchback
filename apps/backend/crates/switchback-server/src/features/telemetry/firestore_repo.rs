@@ -96,11 +96,14 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
     async fn update_wellness_readiness(
         &self,
         uid: &UserId,
-        date: NaiveDate,
-        total_daily_tss: f64,
-        readiness: &ReadinessSnapshot,
-        updated_at: DateTime<Utc>,
+        input: &crate::features::telemetry::repo::UpdateWellnessReadinessInput<'_>,
     ) -> Result<(), TelemetryError> {
+        let crate::features::telemetry::repo::UpdateWellnessReadinessInput {
+            date,
+            total_daily_tss,
+            readiness,
+            updated_at,
+        } = *input;
         let path = format!("users/{uid}/wellness/{date}");
         let mut fields = BTreeMap::new();
         fields.insert("id".to_owned(), FsValue::String(date.to_string()));
@@ -1625,3 +1628,7 @@ mod tests {
         handle.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo_test.rs"]
+mod extra_tests;

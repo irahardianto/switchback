@@ -88,11 +88,9 @@ pub fn default_power_zones(ftp_watts: i64) -> Vec<PowerZone> {
         return Vec::new();
     }
     let pct = |p: f64| -> i64 {
-        // ALLOW: FTP wattage is well below 2^52.
-        #[allow(clippy::cast_precision_loss)]
+        #[allow(clippy::cast_precision_loss)] // ALLOW: FTP wattage is well below 2^52.
         let raw = (ftp_watts as f64) * p;
-        // ALLOW: rounded watts fit safely in i64.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation)] // ALLOW: rounded watts fit safely in i64.
         {
             raw.round() as i64
         }

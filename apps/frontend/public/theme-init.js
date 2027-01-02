@@ -1,8 +1,8 @@
 (function () {
   try {
-    var stored = localStorage.getItem('switchback-theme');
-    var theme = stored === 'dark' || stored === 'light' || stored === 'system' ? stored : 'light';
-    var root = document.documentElement;
+    const stored = localStorage.getItem('switchback-theme');
+    const theme = stored === 'dark' || stored === 'light' || stored === 'system' ? stored : 'light';
+    const root = document.documentElement;
     root.classList.remove('light', 'dark');
     if (theme === 'dark' || theme === 'light') {
       root.classList.add(theme);

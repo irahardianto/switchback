@@ -21,6 +21,25 @@ function getBaseOrigin(): string {
   return FALLBACK_ORIGIN;
 }
 
+function isSafeRelativePrefix(raw: string): boolean {
+  if (!raw.startsWith('/')) {
+    return false;
+  }
+  if (raw.startsWith('//') || raw.startsWith('/\\')) {
+    return false;
+  }
+  return !hasAsciiControlChar(raw);
+}
+
+function resolvesToSameOrigin(raw: string): boolean {
+  const origin = getBaseOrigin();
+  try {
+    return new URL(raw, origin).origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Sanitizes a post-login redirect target to a safe same-origin relative path.
  *
@@ -32,21 +51,8 @@ export function sanitizeRedirectPath(raw: unknown): string {
   if (typeof raw !== 'string' || raw.length === 0) {
     return '/';
   }
-  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
+  if (!isSafeRelativePrefix(raw) || !resolvesToSameOrigin(raw)) {
     return '/';
   }
-  if (hasAsciiControlChar(raw)) {
-    return '/';
-  }
-
-  const origin = getBaseOrigin();
-  try {
-    const resolved = new URL(raw, origin);
-    if (resolved.origin !== origin) {
-      return '/';
-    }
-    return raw;
-  } catch {
-    return '/';
-  }
+  return raw;
 }

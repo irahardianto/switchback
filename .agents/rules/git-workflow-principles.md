@@ -58,6 +58,7 @@ chore/update-deps
 - **Never commit broken tests** — all tests must pass before committing
 - **Don't commit debug code** — remove console.log, print statements, TODO hacks
 - **Don't commit secrets** — use `.gitignore` and environment variables
+- **Never bypass hooks with `--no-verify`** — never run `git commit --no-verify` or `git push --no-verify`; fix the underlying issue or fix the hook
 
 ### PR Size Guidelines
 

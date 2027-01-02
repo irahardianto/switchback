@@ -309,80 +309,83 @@ pub async fn send_message(
     Ok(response)
 }
 
+struct PreparedProposalTarget {
+    conversation: ConversationId,
+    proposal: ProposalId,
+    correlation_id: String,
+}
+
+impl PreparedProposalTarget {
+    fn as_target(&self) -> crate::features::coach::CoachProposalTarget<'_> {
+        crate::features::coach::CoachProposalTarget {
+            conversation_id: &self.conversation,
+            proposal_id: &self.proposal,
+            correlation_id: &self.correlation_id,
+        }
+    }
+}
+
 /// Accepts an adaptive proposal inline within a verified coach conversation.
 ///
 /// # Errors
 /// Returns [`AppError`] on missing conversation/proposal (`404`), conflict (`409`), or validation (`422`).
-#[utoipa::path(
-    post,
-    path = "/api/v1/coach/conversations/{conversation_id}/proposals/{proposal_id}/accept",
-    tag = "coach",
-    params(
-        ("conversation_id" = String, Path, description = "Conversation ID"),
-        ("proposal_id" = String, Path, description = "Proposal ID"),
-    ),
+#[utoipa::path(post, path = "/api/v1/coach/conversations/{conversation_id}/proposals/{proposal_id}/accept", tag = "coach",
+    params(("conversation_id" = String, Path, description = "Conversation ID"), ("proposal_id" = String, Path, description = "Proposal ID")),
     request_body = Option<AcceptProposalNoteRequest>,
-    responses(
-        (status = 200, description = "Proposal accepted", body = CoachAcceptProposalResponse),
-        (status = 404, description = "Conversation or proposal not found", body = ProblemDetails),
-        (status = 409, description = "Proposal already resolved", body = ProblemDetails),
-    )
+    responses((status = 200, description = "Proposal accepted", body = CoachAcceptProposalResponse), (status = 404, description = "Not found", body = ProblemDetails), (status = 409, description = "Already resolved", body = ProblemDetails))
 )]
 pub async fn accept_proposal(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     OptionalRequestMeta(meta): OptionalRequestMeta,
-    Path((conversation_id, proposal_id)): Path<(String, String)>,
+    Path(ids): Path<(String, String)>,
     OptionalValidatedJson(body): OptionalValidatedJson<AcceptProposalNoteRequest>,
 ) -> Result<Json<CoachAcceptProposalResponse>, AppError> {
-    let cid = parse_conversation_id(&conversation_id)?;
-    let pid = parse_proposal_id(&proposal_id)?;
-    let correlation_id = meta
-        .as_ref()
-        .map_or_else(|| Uuid::new_v4().to_string(), |m| m.correlation_id.clone());
-    let resp = state
+    let target = prepare_proposal_target(meta.as_ref(), &ids)?;
+    let res = state
         .coach_service
-        .accept_proposal_in_conversation(&user.uid, &cid, &pid, body, &correlation_id)
+        .accept_proposal_in_conversation(&user.uid, &target.as_target(), body)
         .await?;
-    Ok(Json(resp))
+    Ok(Json(res))
 }
 
 /// Dismisses an adaptive proposal inline within a verified coach conversation.
 ///
 /// # Errors
 /// Returns [`AppError`] on missing conversation/proposal (`404`), conflict (`409`), or validation (`422`).
-#[utoipa::path(
-    post,
-    path = "/api/v1/coach/conversations/{conversation_id}/proposals/{proposal_id}/dismiss",
-    tag = "coach",
-    params(
-        ("conversation_id" = String, Path, description = "Conversation ID"),
-        ("proposal_id" = String, Path, description = "Proposal ID"),
-    ),
+#[utoipa::path(post, path = "/api/v1/coach/conversations/{conversation_id}/proposals/{proposal_id}/dismiss", tag = "coach",
+    params(("conversation_id" = String, Path, description = "Conversation ID"), ("proposal_id" = String, Path, description = "Proposal ID")),
     request_body = Option<DismissProposalReasonRequest>,
-    responses(
-        (status = 200, description = "Proposal dismissed", body = CoachDismissProposalResponse),
-        (status = 404, description = "Conversation or proposal not found", body = ProblemDetails),
-        (status = 409, description = "Proposal already resolved", body = ProblemDetails),
-    )
+    responses((status = 200, description = "Proposal dismissed", body = CoachDismissProposalResponse), (status = 404, description = "Not found", body = ProblemDetails), (status = 409, description = "Already resolved", body = ProblemDetails))
 )]
 pub async fn dismiss_proposal(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     OptionalRequestMeta(meta): OptionalRequestMeta,
-    Path((conversation_id, proposal_id)): Path<(String, String)>,
+    Path(ids): Path<(String, String)>,
     OptionalValidatedJson(body): OptionalValidatedJson<DismissProposalReasonRequest>,
 ) -> Result<Json<CoachDismissProposalResponse>, AppError> {
-    let cid = parse_conversation_id(&conversation_id)?;
-    let pid = parse_proposal_id(&proposal_id)?;
-    let correlation_id = meta
-        .as_ref()
-        .map_or_else(|| Uuid::new_v4().to_string(), |m| m.correlation_id.clone());
-    let resp = state
+    let target = prepare_proposal_target(meta.as_ref(), &ids)?;
+    let res = state
         .coach_service
-        .dismiss_proposal_in_conversation(&user.uid, &cid, &pid, body, &correlation_id)
+        .dismiss_proposal_in_conversation(&user.uid, &target.as_target(), body)
         .await?;
-    Ok(Json(resp))
+    Ok(Json(res))
+}
+
+fn prepare_proposal_target(
+    meta: Option<&crate::middleware::RequestMeta>,
+    ids: &(String, String),
+) -> Result<PreparedProposalTarget, CoachError> {
+    let conversation = parse_conversation_id(&ids.0)?;
+    let proposal = parse_proposal_id(&ids.1)?;
+    let correlation_id =
+        meta.map_or_else(|| Uuid::new_v4().to_string(), |m| m.correlation_id.clone());
+    Ok(PreparedProposalTarget {
+        conversation,
+        proposal,
+        correlation_id,
+    })
 }
 
 fn parse_conversation_id(raw: &str) -> Result<ConversationId, CoachError> {

@@ -91,11 +91,13 @@ export interface ZoneRowDescriptor {
   readonly colorVar: string;
 }
 
-const HR_ZONE_DEFS: readonly {
+interface ZoneDef {
   readonly code: string;
   readonly label: string;
   readonly colorVar: string;
-}[] = [
+}
+
+const HR_ZONE_DEFS: readonly ZoneDef[] = [
   { code: 'Z1', label: 'Recovery', colorVar: 'var(--zone-1)' },
   { code: 'Z2', label: 'Aerobic', colorVar: 'var(--zone-2)' },
   { code: 'Z3', label: 'Tempo', colorVar: 'var(--zone-3)' },
@@ -103,11 +105,7 @@ const HR_ZONE_DEFS: readonly {
   { code: 'Z5', label: 'VO2 Max', colorVar: 'var(--zone-5)' },
 ];
 
-const POWER_ZONE_DEFS: readonly {
-  readonly code: string;
-  readonly label: string;
-  readonly colorVar: string;
-}[] = [
+const POWER_ZONE_DEFS: readonly ZoneDef[] = [
   { code: 'Z1', label: 'Active Recovery', colorVar: 'var(--zone-1)' },
   { code: 'Z2', label: 'Endurance', colorVar: 'var(--zone-2)' },
   { code: 'Z3', label: 'Tempo', colorVar: 'var(--zone-3)' },
@@ -117,53 +115,41 @@ const POWER_ZONE_DEFS: readonly {
   { code: 'Z7', label: 'Neuromuscular', colorVar: 'var(--signal-rest)' },
 ];
 
-/** Builds normalized 5-zone HR distribution rows from `hr_zone_seconds`. */
-export function buildHrZoneRows(
+function buildZoneRows(
+  defs: readonly ZoneDef[],
   secondsByZone: readonly number[] | null | undefined,
 ): ZoneRowDescriptor[] {
   if (!secondsByZone || secondsByZone.length === 0) {
     return [];
   }
   const total = secondsByZone.reduce((acc, sec) => acc + Math.max(0, sec), 0);
-  return HR_ZONE_DEFS.map((def, idx) => {
+  return defs.map((def, idx) => {
     const sec = Math.max(0, secondsByZone[idx] ?? 0);
-    const percent = total > 0 ? (sec / total) * 100 : 0;
     return {
       code: def.code,
       label: def.label,
       seconds: sec,
-      percent,
+      percent: total > 0 ? (sec / total) * 100 : 0,
       colorVar: def.colorVar,
     };
   });
+}
+
+/** Builds normalized 5-zone HR distribution rows from `hr_zone_seconds`. */
+export function buildHrZoneRows(
+  secondsByZone: readonly number[] | null | undefined,
+): ZoneRowDescriptor[] {
+  return buildZoneRows(HR_ZONE_DEFS, secondsByZone);
 }
 
 /** Builds normalized 7-zone Power distribution rows from `power_zone_seconds`. */
 export function buildPowerZoneRows(
   secondsByZone: readonly number[] | null | undefined,
 ): ZoneRowDescriptor[] {
-  if (!secondsByZone || secondsByZone.length === 0) {
-    return [];
-  }
-  const total = secondsByZone.reduce((acc, sec) => acc + Math.max(0, sec), 0);
-  return POWER_ZONE_DEFS.map((def, idx) => {
-    const sec = Math.max(0, secondsByZone[idx] ?? 0);
-    const percent = total > 0 ? (sec / total) * 100 : 0;
-    return {
-      code: def.code,
-      label: def.label,
-      seconds: sec,
-      percent,
-      colorVar: def.colorVar,
-    };
-  });
+  return buildZoneRows(POWER_ZONE_DEFS, secondsByZone);
 }
 
-/** Formats the primary intensity metric (pace, power, or HR) for an activity row. */
-export function formatActivityIntensityMetric(
-  activity: ActivitySummary,
-  units: UnitSystem = 'metric',
-): string {
+function formatSportSpecificIntensity(activity: ActivitySummary, units: UnitSystem): string | null {
   if (activity.sport === 'cycling' && activity.avg_power_watts !== null) {
     return formatWatts(activity.avg_power_watts);
   }
@@ -175,6 +161,18 @@ export function formatActivityIntensityMetric(
     activity.avg_pace_sec_per_km !== null
   ) {
     return formatPace(activity.avg_pace_sec_per_km, units);
+  }
+  return null;
+}
+
+/** Formats the primary intensity metric (pace, power, or HR) for an activity row. */
+export function formatActivityIntensityMetric(
+  activity: ActivitySummary,
+  units: UnitSystem = 'metric',
+): string {
+  const sportMetric = formatSportSpecificIntensity(activity, units);
+  if (sportMetric !== null) {
+    return sportMetric;
   }
   if (activity.avg_power_watts !== null) {
     return formatWatts(activity.avg_power_watts);

@@ -4,6 +4,7 @@ pub mod gemini;
 pub mod openrouter;
 pub mod prompt;
 pub mod provider;
+mod sse;
 pub mod tools;
 pub mod types;
 

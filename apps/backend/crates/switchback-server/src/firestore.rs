@@ -236,89 +236,13 @@ impl FsValue {
         let obj = value.as_object().ok_or_else(|| {
             FirestoreError::Codec("Firestore value must be a JSON object".to_owned())
         })?;
-        if let Some(s) = obj.get("stringValue") {
-            return s
-                .as_str()
-                .map(|v| Self::String(v.to_owned()))
-                .ok_or_else(|| FirestoreError::Codec("stringValue must be string".to_owned()));
-        }
-        if let Some(i) = obj.get("integerValue") {
-            let parsed = match i {
-                Value::String(s) => s
-                    .parse::<i64>()
-                    .map_err(|_| FirestoreError::Codec(format!("invalid integerValue '{s}'")))?,
-                Value::Number(n) => n.as_i64().ok_or_else(|| {
-                    FirestoreError::Codec("integerValue out of i64 range".to_owned())
-                })?,
-                _ => {
-                    return Err(FirestoreError::Codec(
-                        "integerValue must be string".to_owned(),
-                    ));
-                }
-            };
-            return Ok(Self::Integer(parsed));
-        }
-        if let Some(d) = obj.get("doubleValue") {
-            let num = d.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
-                FirestoreError::Codec("doubleValue must be finite number".to_owned())
-            })?;
-            return Ok(Self::Double(num));
-        }
-        if let Some(b) = obj.get("booleanValue") {
-            return b
-                .as_bool()
-                .map(Self::Boolean)
-                .ok_or_else(|| FirestoreError::Codec("booleanValue must be bool".to_owned()));
-        }
-        if obj.contains_key("nullValue") {
-            return Ok(Self::Null);
-        }
-        if let Some(ts) = obj.get("timestampValue") {
-            let raw = ts
-                .as_str()
-                .ok_or_else(|| FirestoreError::Codec("timestampValue must be string".to_owned()))?;
-            let parsed = DateTime::parse_from_rfc3339(raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|_| FirestoreError::Codec(format!("invalid timestampValue '{raw}'")))?;
-            return Ok(Self::Timestamp(parsed));
-        }
-        if let Some(arr) = obj.get("arrayValue") {
-            let values = arr
-                .as_object()
-                .and_then(|m| m.get("values"))
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let mut out = Vec::with_capacity(values.len());
-            for item in values {
-                out.push(Self::from_json(item)?);
-            }
-            return Ok(Self::Array(out));
-        }
-        if let Some(map_val) = obj.get("mapValue") {
-            let fields = map_val
-                .as_object()
-                .and_then(|m| m.get("fields"))
-                .and_then(Value::as_object);
-            let mut out = BTreeMap::new();
-            if let Some(fields_obj) = fields {
-                for (k, v) in fields_obj {
-                    out.insert(k.clone(), Self::from_json(v)?);
-                }
-            }
-            return Ok(Self::Map(out));
-        }
-        if let Some(bytes_val) = obj.get("bytesValue") {
-            let raw = bytes_val
-                .as_str()
-                .ok_or_else(|| FirestoreError::Codec("bytesValue must be string".to_owned()))?;
-            let decoded = BASE64_STANDARD
-                .decode(raw.as_bytes())
-                .map_err(|_| FirestoreError::Codec("invalid base64 in bytesValue".to_owned()))?;
-            return Ok(Self::Bytes(decoded));
-        }
-        Err(FirestoreError::Codec(
-            "unrecognized Firestore value tag".to_owned(),
-        ))
+        decode_scalar_value(obj)
+            .or_else(|| decode_compound_value(obj))
+            .unwrap_or_else(|| {
+                Err(FirestoreError::Codec(
+                    "unrecognized Firestore value tag".to_owned(),
+                ))
+            })
     }
 
     /// Borrows string value if this is [`FsValue::String`].
@@ -385,6 +309,117 @@ impl FsValue {
             _ => None,
         }
     }
+}
+
+fn decode_scalar_value(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Result<FsValue, FirestoreError>> {
+    if let Some(s) = obj.get("stringValue") {
+        return Some(
+            s.as_str()
+                .map(|v| FsValue::String(v.to_owned()))
+                .ok_or_else(|| FirestoreError::Codec("stringValue must be string".to_owned())),
+        );
+    }
+    if let Some(i) = obj.get("integerValue") {
+        return Some(decode_integer_value(i));
+    }
+    if let Some(d) = obj.get("doubleValue") {
+        return Some(
+            d.as_f64()
+                .filter(|v| v.is_finite())
+                .map(FsValue::Double)
+                .ok_or_else(|| {
+                    FirestoreError::Codec("doubleValue must be finite number".to_owned())
+                }),
+        );
+    }
+    if let Some(b) = obj.get("booleanValue") {
+        return Some(
+            b.as_bool()
+                .map(FsValue::Boolean)
+                .ok_or_else(|| FirestoreError::Codec("booleanValue must be bool".to_owned())),
+        );
+    }
+    obj.contains_key("nullValue").then_some(Ok(FsValue::Null))
+}
+
+fn decode_compound_value(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Result<FsValue, FirestoreError>> {
+    if let Some(ts) = obj.get("timestampValue") {
+        return Some(decode_timestamp_value(ts));
+    }
+    if let Some(arr) = obj.get("arrayValue") {
+        return Some(decode_array_value(arr));
+    }
+    if let Some(map_val) = obj.get("mapValue") {
+        return Some(decode_map_value(map_val));
+    }
+    obj.get("bytesValue").map(decode_bytes_value)
+}
+
+fn decode_integer_value(i: &Value) -> Result<FsValue, FirestoreError> {
+    let parsed = match i {
+        Value::String(s) => s
+            .parse::<i64>()
+            .map_err(|_| FirestoreError::Codec(format!("invalid integerValue '{s}'")))?,
+        Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| FirestoreError::Codec("integerValue out of i64 range".to_owned()))?,
+        _ => {
+            return Err(FirestoreError::Codec(
+                "integerValue must be string".to_owned(),
+            ));
+        }
+    };
+    Ok(FsValue::Integer(parsed))
+}
+
+fn decode_timestamp_value(ts: &Value) -> Result<FsValue, FirestoreError> {
+    let raw = ts
+        .as_str()
+        .ok_or_else(|| FirestoreError::Codec("timestampValue must be string".to_owned()))?;
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| FsValue::Timestamp(dt.with_timezone(&Utc)))
+        .map_err(|_| FirestoreError::Codec(format!("invalid timestampValue '{raw}'")))
+}
+
+fn decode_array_value(arr: &Value) -> Result<FsValue, FirestoreError> {
+    let values = arr
+        .as_object()
+        .and_then(|m| m.get("values"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    values
+        .iter()
+        .map(FsValue::from_json)
+        .collect::<Result<Vec<_>, _>>()
+        .map(FsValue::Array)
+}
+
+fn decode_map_value(map_val: &Value) -> Result<FsValue, FirestoreError> {
+    let mut out = BTreeMap::new();
+    if let Some(fields_obj) = map_val
+        .as_object()
+        .and_then(|m| m.get("fields"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in fields_obj {
+            out.insert(k.clone(), FsValue::from_json(v)?);
+        }
+    }
+    Ok(FsValue::Map(out))
+}
+
+fn decode_bytes_value(bytes_val: &Value) -> Result<FsValue, FirestoreError> {
+    let raw = bytes_val
+        .as_str()
+        .ok_or_else(|| FirestoreError::Codec("bytesValue must be string".to_owned()))?;
+    BASE64_STANDARD
+        .decode(raw.as_bytes())
+        .map(FsValue::Bytes)
+        .map_err(|_| FirestoreError::Codec("invalid base64 in bytesValue".to_owned()))
 }
 
 /// Decoded Firestore document representation.
@@ -674,6 +709,13 @@ impl FirestoreClient {
         &self,
         doc_path: &str,
     ) -> Result<Option<FirestoreDocument>, FirestoreError> {
+        let Some(body) = self.fetch_document_json(doc_path).await? else {
+            return Ok(None);
+        };
+        decode_document(&body).map(Some)
+    }
+
+    async fn fetch_document_json(&self, doc_path: &str) -> Result<Option<Value>, FirestoreError> {
         validate_document_path(doc_path)?;
         let url = format!("{}/{doc_path}", self.docs_base_url);
         let token = self.token_provider.bearer_token().await?;
@@ -688,8 +730,7 @@ impl FirestoreClient {
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let body = check_json_response(resp).await?;
-        decode_document(&body).map(Some)
+        check_json_response(resp).await.map(Some)
     }
 
     /// Upserts a document via `PATCH`, optionally applying `updateMask.fieldPaths`.
@@ -895,21 +936,9 @@ impl FirestoreClient {
         &self,
         doc_path: &str,
     ) -> Result<Option<FirestoreDocMeta>, FirestoreError> {
-        validate_document_path(doc_path)?;
-        let url = format!("{}/{doc_path}", self.docs_base_url);
-        let token = self.token_provider.bearer_token().await?;
-        let resp = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| map_reqwest_err(&err))?;
-
-        if resp.status() == StatusCode::NOT_FOUND {
+        let Some(body) = self.fetch_document_json(doc_path).await? else {
             return Ok(None);
-        }
-        let body = check_json_response(resp).await?;
+        };
         decode_document_with_meta(&body).map(Some)
     }
 
@@ -1304,3 +1333,7 @@ mod tests {
         handle.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_test.rs"]
+mod extra_tests;

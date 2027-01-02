@@ -633,40 +633,8 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut content_length = 0usize;
-            let mut header_end = None;
-            loop {
-                let n = stream.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    header_end = Some(pos + 4);
-                    let headers = String::from_utf8_lossy(&raw[..pos]);
-                    for line in headers.lines() {
-                        if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            content_length = val.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(end) = header_end
-                    && raw.len() >= end + content_length
-                {
-                    let req_line = String::from_utf8_lossy(&raw[..end])
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let body = raw[end..end + content_length].to_vec();
-                    captured.lock().unwrap().push((req_line, body));
-                    break;
-                }
+            if let Some(req) = read_single_http_request(&mut stream).await {
+                captured.lock().unwrap().push(req);
             }
             let _ = stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -715,5 +683,48 @@ mod tests {
             !requests[0].1.is_empty(),
             "expected non-empty OTLP protobuf trace payload"
         );
+    }
+
+    async fn read_single_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_length = 0usize;
+        let mut header_end = None;
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                content_length = parse_content_length(&raw[..pos]);
+            }
+            if let Some(end) = header_end
+                && raw.len() >= end + content_length
+            {
+                let req_line = String::from_utf8_lossy(&raw[..end])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                return Some((req_line, raw[end..end + content_length].to_vec()));
+            }
+        }
+    }
+
+    fn parse_content_length(header_bytes: &[u8]) -> usize {
+        String::from_utf8_lossy(header_bytes)
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|val| val.trim().parse().ok())
+            })
+            .unwrap_or(0)
     }
 }

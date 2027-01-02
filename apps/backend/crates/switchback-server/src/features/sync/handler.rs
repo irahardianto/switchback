@@ -289,21 +289,31 @@ mod tests {
         ));
         let ks = InMemoryKeySource::single("kek-v1", Zeroizing::new([9u8; KEY_LEN]));
         let crypto = Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(ks)));
-        let auth_service = Arc::new(AuthService::new(
-            Arc::new(MockAuthRepo::new()),
-            crypto.clone(),
-            clock.clone(),
-            true,
-            None,
-            ProviderMode::Mock,
-            AiMode::Mock,
-        ));
+        let auth_service = Arc::new(AuthService::new(crate::features::auth::AuthServiceDeps {
+            repo: Arc::new(MockAuthRepo::new()),
+            crypto: crypto.clone(),
+            clock: clock.clone(),
+            dev_bypass_enabled: true,
+            firebase_project_id: None,
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+        }));
+        build_sync_test_router(config, &clock, crypto, auth_service, Arc::new(EmptyUserDir))
+    }
+
+    fn build_sync_test_router(
+        config: Arc<AppConfig>,
+        clock: &Arc<FixedClock>,
+        crypto: Arc<AesGcmEnvelopeCrypto>,
+        auth_service: Arc<AuthService>,
+        user_dir: Arc<dyn SyncUserDirectory>,
+    ) -> Router {
         let tel_repo = Arc::new(MockTelemetryRepo::new());
         let telemetry_service = Arc::new(TelemetryService::new(tel_repo.clone(), clock.clone()));
         let sync_service = Arc::new(SyncService::new(crate::features::sync::SyncServiceDeps {
             repo: Arc::new(MockSyncRepo::new()),
             telemetry_repo: tel_repo,
-            user_dir: Arc::new(EmptyUserDir),
+            user_dir,
             provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
                 MockHealthDataProvider::new(clock.clone()),
             ))),
@@ -364,57 +374,47 @@ mod tests {
             .with_state(state)
     }
 
+    async fn post_cron_sync(
+        app: &Router,
+        auth_header: Option<&str>,
+        body: &'static str,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/internal/cron/sync")
+            .header("content-type", "application/json");
+        if let Some(auth) = auth_header {
+            req = req.header("authorization", auth);
+        }
+        app.clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_sync_routes_and_cron_oidc_never_uses_dev_bypass() {
         let app = test_app();
 
         // Missing OIDC token fails 401 even when DEV_AUTH_BYPASS=true.
-        let cron_unauth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/cron/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"slot":"morning","triggered_at":"2026-12-31T11:00:00Z","target_uids":null}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cron_unauth = post_cron_sync(
+            &app,
+            None,
+            r#"{"slot":"morning","triggered_at":"2026-12-31T11:00:00Z","target_uids":null}"#,
+        )
+        .await;
         assert_eq!(cron_unauth.status(), StatusCode::UNAUTHORIZED);
 
         // Unauthenticated malformed JSON must still return 401 (never 400/422 from body parsing).
-        let cron_unauth_bad_json = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/cron/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{not-valid-json"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cron_unauth_bad_json = post_cron_sync(&app, None, "{not-valid-json").await;
         assert_eq!(cron_unauth_bad_json.status(), StatusCode::UNAUTHORIZED);
 
-        let cron_ok = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/cron/sync")
-                    .header("authorization", "Bearer valid-cron-oidc")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        r#"{"slot":"morning","triggered_at":"2026-12-31T11:00:00Z","target_uids":null}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cron_ok = post_cron_sync(
+            &app,
+            Some("Bearer valid-cron-oidc"),
+            r#"{"slot":"morning","triggered_at":"2026-12-31T11:00:00Z","target_uids":null}"#,
+        )
+        .await;
         assert_eq!(cron_ok.status(), StatusCode::OK);
 
         let manual = app
@@ -502,79 +502,22 @@ mod tests {
         let clock = Arc::new(FixedClock::new(now));
         let ks = InMemoryKeySource::single("kek-v1", Zeroizing::new([9u8; KEY_LEN]));
         let crypto = Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(ks)));
-        let auth_service = Arc::new(AuthService::new(
-            Arc::new(MockAuthRepo::new()),
-            crypto.clone(),
-            clock.clone(),
-            true,
-            None,
-            ProviderMode::Mock,
-            AiMode::Mock,
-        ));
-        let tel_repo = Arc::new(MockTelemetryRepo::new());
-        let telemetry_service = Arc::new(TelemetryService::new(tel_repo.clone(), clock.clone()));
-        let sync_service = Arc::new(SyncService::new(crate::features::sync::SyncServiceDeps {
-            repo: Arc::new(MockSyncRepo::new()),
-            telemetry_repo: tel_repo,
-            user_dir: Arc::new(StaticUsersDir { users }),
-            provider_factory: Arc::new(MockProviderFactory::new(Arc::new(
-                MockHealthDataProvider::new(clock.clone()),
-            ))),
+        let auth_service = Arc::new(AuthService::new(crate::features::auth::AuthServiceDeps {
+            repo: Arc::new(MockAuthRepo::new()),
+            crypto: crypto.clone(),
+            clock: clock.clone(),
+            dev_bypass_enabled: true,
+            firebase_project_id: None,
             provider_mode: ProviderMode::Mock,
             ai_mode: AiMode::Mock,
-            system_one: Some(Arc::new(MockSystemOneClient::new())),
-            clock: clock.clone(),
         }));
-        let plans_repo = Arc::new(crate::features::plans::MockPlansRepo::new());
-        let state = Arc::new(AppState {
-            rate_limiter: Arc::new(RateLimiter::new(
-                RateLimitConfig::from(config.as_ref()),
-                clock.clone(),
-            )),
+        build_sync_test_router(
             config,
-            clock: clock.clone(),
-            started_at: Instant::now(),
-            shutdown: CancellationToken::new(),
-            token_verifier: Arc::new(DevBypassVerifier::new(AppEnv::Local, true).unwrap()),
-            cron_oidc_verifier: Arc::new(StrictCronVerifier),
+            &clock,
             crypto,
             auth_service,
-            sync_service,
-            telemetry_service,
-            readiness_service: Arc::new(ReadinessService::new(
-                Arc::new(crate::features::readiness::MockReadinessRepo::new()),
-                Arc::new(crate::features::readiness::EmptyReadinessTelemetryPort),
-                Arc::new(crate::features::readiness::NoopTriagePort),
-                clock.clone(),
-            )),
-            plans_service: Arc::new(PlansService::new(
-                plans_repo.clone(),
-                Arc::new(crate::features::plans::EmptyPlansTelemetryPort),
-                Arc::new(crate::features::plans::DeterministicPlanGeneratorPort),
-                clock.clone(),
-            )),
-            proposals_service: Arc::new(ProposalsService::new(
-                Arc::new(crate::features::proposals::MockProposalsRepo::new(
-                    plans_repo,
-                )),
-                Arc::new(crate::features::proposals::UuidEscalationPort),
-                clock.clone(),
-            )),
-            coach_service: Arc::new(CoachService::new(
-                Arc::new(crate::features::coach::MockCoachRepo::new()),
-                Arc::new(crate::features::coach::MockCoachToolsPort::new(
-                    clock.clone(),
-                )),
-                Arc::new(crate::features::coach::MockCoachAiResolver::new()),
-                clock.clone(),
-            )),
-            readiness_probe: Arc::new(DefaultReadinessCheck::new()),
-        });
-        Router::new()
-            .nest("/api/v1", routes())
-            .merge(cron_routes())
-            .layer(middleware::from_fn(trace_and_log_middleware))
-            .with_state(state)
+            Arc::new(StaticUsersDir { users }),
+        )
     }
 
     #[tokio::test]
@@ -599,19 +542,12 @@ mod tests {
 
         let app = test_app_with_users(now, vec![due_user, skipped_user]);
 
-        let morning_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/internal/cron/sync")
-                    .header("authorization", "Bearer valid-cron-oidc")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"slot":"morning"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let morning_resp = post_cron_sync(
+            &app,
+            Some("Bearer valid-cron-oidc"),
+            r#"{"slot":"morning"}"#,
+        )
+        .await;
         assert_eq!(morning_resp.status(), StatusCode::OK);
         let morning_bytes = axum::body::to_bytes(morning_resp.into_body(), 1024 * 64)
             .await

@@ -24,12 +24,13 @@ pub use models::{
     AcceptProposalOutcome, CoachAcceptProposalResponse, CoachDismissProposalResponse,
     CoachIntentWire, CoachUserContext, CreateProposalToolInput, NewPlanProposalInput,
     ProposalCardDto, ProposalDiffDto, ProposalDiffInput, ProposalRiskScoresDto, UsageDelta,
+    proposal_card_from_domain,
 };
 pub use repo::{
     CoachAiResolver, CoachRepo, CoachToolsPort, ConversationPage, MockCoachAiResolver,
     MockCoachToolsPort, ResolvedCoachAi,
 };
-pub use service::CoachService;
+pub use service::{CoachProposalTarget, CoachService, EscalatedConversationInput};
 
 /// Registers all 8 `/coach/**` routes (mounted under `/api/v1` in `router.rs`).
 pub fn routes() -> Router<Arc<AppState>> {

@@ -18,7 +18,7 @@ use crate::features::plans::{
     decode_workout, encode_plan, encode_workout, validate_proposal_diffs,
 };
 use crate::features::proposals::error::ProposalsError;
-use crate::features::proposals::logic::{self, AcceptDecision, ProposalCursor};
+use crate::features::proposals::logic::{self, AcceptDecision};
 use crate::features::proposals::models::enum_to_wire;
 use crate::features::proposals::repo::{AcceptRepoResult, ProposalListPage, ProposalsRepo};
 use crate::firestore::{
@@ -28,6 +28,15 @@ use crate::firestore::{
 
 const MAX_TX_RETRIES: usize = 3;
 const TX_BACKOFF_MS: [u64; MAX_TX_RETRIES] = [50, 150, 350];
+
+struct AcceptTxParams<'a> {
+    tx: &'a str,
+    uid: &'a UserId,
+    proposal_id: &'a ProposalId,
+    note: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
+    now: DateTime<Utc>,
+}
 
 /// Firestore-backed repository implementing transactional proposal accept with optimistic retries.
 #[derive(Clone)]
@@ -45,18 +54,28 @@ impl FirestoreProposalsRepo {
     async fn try_accept_tx(
         &self,
         uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<&str>,
-        idempotency_key: Option<&str>,
-        now: DateTime<Utc>,
+        params: &crate::features::proposals::repo::AcceptProposalParams<'_>,
     ) -> Result<AcceptRepoResult, TxOutcomeError> {
+        let crate::features::proposals::repo::AcceptProposalParams {
+            proposal_id,
+            ref note,
+            ref idempotency_key,
+            now,
+        } = *params;
         let tx = self
             .client
             .begin_transaction()
             .await
             .map_err(TxOutcomeError::from)?;
         let result = self
-            .execute_accept_inside_tx(&tx, uid, proposal_id, note, idempotency_key, now)
+            .execute_accept_inside_tx(&AcceptTxParams {
+                tx: &tx,
+                uid,
+                proposal_id,
+                note: note.as_deref(),
+                idempotency_key: idempotency_key.as_deref(),
+                now,
+            })
             .await;
         if result.is_err() {
             let _ = self.client.rollback_transaction(&tx).await;
@@ -66,13 +85,16 @@ impl FirestoreProposalsRepo {
 
     async fn execute_accept_inside_tx(
         &self,
-        tx: &str,
-        uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<&str>,
-        idempotency_key: Option<&str>,
-        now: DateTime<Utc>,
+        params: &AcceptTxParams<'_>,
     ) -> Result<AcceptRepoResult, TxOutcomeError> {
+        let AcceptTxParams {
+            tx,
+            uid,
+            proposal_id,
+            note,
+            idempotency_key,
+            now,
+        } = *params;
         let prop_path = format!("users/{uid}/proposals/{proposal_id}");
         let prop_meta = self
             .client
@@ -223,11 +245,14 @@ impl ProposalsRepo for FirestoreProposalsRepo {
     async fn list_proposals(
         &self,
         uid: &UserId,
-        status: Option<ProposalStatus>,
-        plan_id: Option<&PlanId>,
-        limit: u32,
-        cursor: Option<&ProposalCursor>,
+        params: &crate::features::proposals::repo::ListProposalsParams<'_>,
     ) -> Result<ProposalListPage, ProposalsError> {
+        let crate::features::proposals::repo::ListProposalsParams {
+            status,
+            plan_id,
+            limit,
+            cursor,
+        } = *params;
         let parent = format!("users/{uid}");
         let mut query = json!({
             "from": [{ "collectionId": "proposals" }],
@@ -318,26 +343,14 @@ impl ProposalsRepo for FirestoreProposalsRepo {
     async fn accept_proposal(
         &self,
         uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<String>,
-        idempotency_key: Option<String>,
-        now: DateTime<Utc>,
+        params: &crate::features::proposals::repo::AcceptProposalParams<'_>,
     ) -> Result<AcceptRepoResult, ProposalsError> {
         for delay_ms in TX_BACKOFF_MS
             .into_iter()
             .map(Some)
             .chain(std::iter::once(None))
         {
-            match self
-                .try_accept_tx(
-                    uid,
-                    proposal_id,
-                    note.as_deref(),
-                    idempotency_key.as_deref(),
-                    now,
-                )
-                .await
-            {
+            match self.try_accept_tx(uid, params).await {
                 Ok(res) => return Ok(res),
                 Err(TxOutcomeError::Fatal(err)) => return Err(err),
                 Err(TxOutcomeError::Contention) => {
@@ -495,21 +508,21 @@ fn collect_validated_target_paths(
     for diff in diffs {
         let plan_path = format!("{plans_prefix}{}", diff.plan_id);
         if !plan_path.starts_with(&plans_prefix) {
-            return Err(ProposalsError::Validation {
-                field: "diffs.plan_id".to_owned(),
-                code: "disallowed_path".to_owned(),
-                message: "target plan path violates tenant allowlist".to_owned(),
-            });
+            return Err(ProposalsError::validation(
+                "diffs.plan_id",
+                "disallowed_path",
+                "target plan path violates tenant allowlist",
+            ));
         }
         paths.insert(plan_path);
         if let Some(sid) = &diff.session_id {
             let workout_path = format!("{workouts_prefix}{sid}");
             if !workout_path.starts_with(&workouts_prefix) {
-                return Err(ProposalsError::Validation {
-                    field: "diffs.session_id".to_owned(),
-                    code: "disallowed_path".to_owned(),
-                    message: "target workout path violates tenant allowlist".to_owned(),
-                });
+                return Err(ProposalsError::validation(
+                    "diffs.session_id",
+                    "disallowed_path",
+                    "target workout path violates tenant allowlist",
+                ));
             }
             paths.insert(workout_path);
         }
@@ -577,14 +590,13 @@ impl DiffTxAccumulator<'_> {
             ProposalDiffOp::ModifySession
             | ProposalDiffOp::MoveSession
             | ProposalDiffOp::SkipSession => {
-                let sid = diff
-                    .session_id
-                    .as_ref()
-                    .ok_or_else(|| ProposalsError::Validation {
-                        field: "diffs.session_id".to_owned(),
-                        code: "required".to_owned(),
-                        message: "session_id is required for session diff".to_owned(),
-                    })?;
+                let sid = diff.session_id.as_ref().ok_or_else(|| {
+                    ProposalsError::validation(
+                        "diffs.session_id",
+                        "required",
+                        "session_id is required for session diff",
+                    )
+                })?;
                 self.touched_plans.insert(diff.plan_id.clone());
                 self.stage_workout_diff(sid, diff)?;
             }
@@ -1150,10 +1162,12 @@ mod tests {
         let res = repo
             .accept_proposal(
                 &uid,
-                &prop_id,
-                Some("ok".to_owned()),
-                Some("idem-1".to_owned()),
-                now,
+                &crate::features::proposals::repo::AcceptProposalParams {
+                    proposal_id: &prop_id,
+                    note: Some("ok".to_owned()),
+                    idempotency_key: Some("idem-1".to_owned()),
+                    now,
+                },
             )
             .await
             .unwrap();
@@ -1163,3 +1177,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo_test.rs"]
+mod extra_tests;

@@ -267,94 +267,11 @@ impl LlmProvider for MockLlmProvider {
 }
 
 fn evaluate_deterministically(request: &SystemOneRequest, model: &str) -> SystemOneResponse {
-    let fatigued = is_fatigued_state(&request.state);
-    let volume_spike = is_volume_spike_state(&request.state);
-    let back_to_back = has_back_to_back_hard_sessions(&request.state);
-    let has_severe_event = has_recovery_life_event(&request.state);
-
-    let mut answers = BTreeMap::new();
-    for (id, question) in &request.questions {
-        let answer = match question {
-            Question::Noul { .. } => {
-                let prob = match id.as_str() {
-                    "overtraining_risk" => {
-                        if fatigued {
-                            0.78
-                        } else {
-                            0.22
-                        }
-                    }
-                    "missed_key_session" => {
-                        if has_missed_key_session(&request.state) {
-                            0.74
-                        } else {
-                            0.12
-                        }
-                    }
-                    "schedule_conflict" => {
-                        if fatigued || has_severe_event {
-                            0.68
-                        } else {
-                            0.18
-                        }
-                    }
-                    "dangerous_volume_spike" => {
-                        if volume_spike {
-                            0.84
-                        } else {
-                            0.11
-                        }
-                    }
-                    "unsafe_back_to_back_intensity" => {
-                        if back_to_back {
-                            0.82
-                        } else {
-                            0.09
-                        }
-                    }
-                    "ignores_recovery_constraints" => {
-                        if has_severe_event {
-                            0.76
-                        } else {
-                            0.08
-                        }
-                    }
-                    _ => 0.25,
-                };
-                Answer::Noul { noul: prob }
-            }
-            Question::Choice { criteria, .. } => {
-                build_mock_choice(id, criteria, &request.state, fatigued, has_severe_event)
-            }
-            Question::Score { criteria, .. } => {
-                let score: f64 = if fatigued { 1.4 } else { 3.3 };
-                let max_idx = criteria.len().saturating_sub(1);
-                let clamped = score.min(f64::from(u32::try_from(max_idx).unwrap_or(4)));
-                let mut legend = BTreeMap::new();
-                let mut probabilities = BTreeMap::new();
-                let target_idx = if fatigued { 1 } else { 3.min(max_idx) };
-                for (idx, desc) in criteria.iter().enumerate() {
-                    let key = idx.to_string();
-                    legend.insert(key.clone(), desc.clone());
-                    let prob = if idx == target_idx {
-                        0.68
-                    } else if idx.abs_diff(target_idx) == 1 {
-                        0.16
-                    } else {
-                        0.0
-                    };
-                    probabilities.insert(key, prob);
-                }
-                Answer::Score {
-                    score: clamped,
-                    confidence: 0.76,
-                    legend,
-                    probabilities,
-                }
-            }
-        };
-        answers.insert(id.clone(), answer);
-    }
+    let answers = request
+        .questions
+        .iter()
+        .map(|(id, q)| (id.clone(), evaluate_question(id, q, &request.state)))
+        .collect();
 
     SystemOneResponse {
         model: model.to_owned(),
@@ -363,6 +280,71 @@ fn evaluate_deterministically(request: &SystemOneRequest, model: &str) -> System
             input_tokens: 180,
             output_tokens: 42,
         },
+    }
+}
+
+fn evaluate_question(id: &str, question: &Question, state: &Value) -> Answer {
+    match question {
+        Question::Noul { .. } => Answer::Noul {
+            noul: mock_noul_probability(id, state),
+        },
+        Question::Choice { criteria, .. } => build_mock_choice(
+            id,
+            criteria,
+            state,
+            is_fatigued_state(state),
+            has_recovery_life_event(state),
+        ),
+        Question::Score { criteria, .. } => build_mock_score(criteria, is_fatigued_state(state)),
+    }
+}
+
+fn mock_noul_probability(id: &str, state: &Value) -> f64 {
+    match id {
+        "overtraining_risk" => bool_prob(is_fatigued_state(state), 0.78, 0.22),
+        "missed_key_session" => bool_prob(has_missed_key_session(state), 0.74, 0.12),
+        "schedule_conflict" => bool_prob(
+            is_fatigued_state(state) || has_recovery_life_event(state),
+            0.68,
+            0.18,
+        ),
+        "dangerous_volume_spike" => bool_prob(is_volume_spike_state(state), 0.84, 0.11),
+        "unsafe_back_to_back_intensity" => {
+            bool_prob(has_back_to_back_hard_sessions(state), 0.82, 0.09)
+        }
+        "ignores_recovery_constraints" => bool_prob(has_recovery_life_event(state), 0.76, 0.08),
+        _ => 0.25,
+    }
+}
+
+const fn bool_prob(active: bool, when_true: f64, when_false: f64) -> f64 {
+    if active { when_true } else { when_false }
+}
+
+fn build_mock_score(criteria: &[Value], fatigued: bool) -> Answer {
+    let score: f64 = if fatigued { 1.4 } else { 3.3 };
+    let max_idx = criteria.len().saturating_sub(1);
+    let clamped = score.min(f64::from(u32::try_from(max_idx).unwrap_or(4)));
+    let target_idx = if fatigued { 1 } else { 3.min(max_idx) };
+    let mut legend = BTreeMap::new();
+    let mut probabilities = BTreeMap::new();
+    for (idx, desc) in criteria.iter().enumerate() {
+        let key = idx.to_string();
+        legend.insert(key.clone(), desc.clone());
+        let prob = if idx == target_idx {
+            0.68
+        } else if idx.abs_diff(target_idx) == 1 {
+            0.16
+        } else {
+            0.0
+        };
+        probabilities.insert(key, prob);
+    }
+    Answer::Score {
+        score: clamped,
+        confidence: 0.76,
+        legend,
+        probabilities,
     }
 }
 
@@ -416,44 +398,32 @@ fn build_mock_choice(
     }
 }
 
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
 fn classify_message_keyword(message: &str) -> &'static str {
+    const RULES: &[(&[&str], &str)] = &[
+        (&["form", "drill", "glute", "mobility", "video"], "form_cue"),
+        (
+            &["swap", "move", "downgrade", "skip", "adjust"],
+            "adjust_plan",
+        ),
+        (&["new plan", "create plan", "build"], "create_plan"),
+        (
+            &["sick", "flight", "travel", "injured", "sleep"],
+            "log_event",
+        ),
+        (&["why", "explain", "threshold"], "explain_workout"),
+        (&["hrv", "acwr", "ctl", "vo2", "pace"], "qa_metrics"),
+    ];
     let lower = message.to_ascii_lowercase();
-    if lower.contains("form")
-        || lower.contains("drill")
-        || lower.contains("glute")
-        || lower.contains("mobility")
-        || lower.contains("video")
-    {
-        "form_cue"
-    } else if lower.contains("swap")
-        || lower.contains("move")
-        || lower.contains("downgrade")
-        || lower.contains("skip")
-        || lower.contains("adjust")
-    {
-        "adjust_plan"
-    } else if lower.contains("new plan") || lower.contains("create plan") || lower.contains("build")
-    {
-        "create_plan"
-    } else if lower.contains("sick")
-        || lower.contains("flight")
-        || lower.contains("travel")
-        || lower.contains("injured")
-        || lower.contains("sleep")
-    {
-        "log_event"
-    } else if lower.contains("why") || lower.contains("explain") || lower.contains("threshold") {
-        "explain_workout"
-    } else if lower.contains("hrv")
-        || lower.contains("acwr")
-        || lower.contains("ctl")
-        || lower.contains("vo2")
-        || lower.contains("pace")
-    {
-        "qa_metrics"
-    } else {
-        "general"
+    for &(keywords, intent) in RULES {
+        if contains_any(&lower, keywords) {
+            return intent;
+        }
     }
+    "general"
 }
 
 fn is_fatigued_state(state: &Value) -> bool {
@@ -541,37 +511,15 @@ fn synthesize_system_one_json(user_json: &str) -> String {
 }
 
 fn build_mock_reply(user_text: &str, tools_enabled: bool) -> (String, Vec<ToolCall>) {
+    const ADJUST_KEYWORDS: &[&str] = &["swap", "downgrade", "adjust", "threshold"];
+    const FORM_KEYWORDS: &[&str] = &["glute", "drill", "form", "mobility"];
+
     let lower = user_text.to_ascii_lowercase();
     let mut tool_calls = Vec::new();
     let mut parts = Vec::new();
 
-    if tools_enabled
-        && (lower.contains("swap")
-            || lower.contains("downgrade")
-            || lower.contains("adjust")
-            || lower.contains("threshold"))
-    {
-        tool_calls.push(ToolCall {
-            id: "tc-adjust-1".to_owned(),
-            name: tool_names::PROPOSE_SCHEDULE_ADJUSTMENT.to_owned(),
-            arguments: json!({
-                "title": "Swap today's threshold run for Easy Zone 2",
-                "rationale": "Protects your primary Half Marathon plan while HRV is suppressed and ACWR is elevated.",
-                "recommended_action": "downgrade_today",
-                "diffs": [
-                    {
-                        "operation": "modify_session",
-                        "plan_id": "plan-hm-2027",
-                        "session_id": "sess-045",
-                        "title": "Easy Aerobic Zone 2",
-                        "intensity": "easy",
-                        "planned_duration_min": 35,
-                        "planned_load": 26.0,
-                        "summary": "Reduce 55m Threshold Intervals (62 TSS) to 35m Easy Z2 (26 TSS)."
-                    }
-                ]
-            }),
-        });
+    if tools_enabled && contains_any(&lower, ADJUST_KEYWORDS) {
+        tool_calls.push(mock_adjust_tool_call());
         parts.push(
             "Based on your recent fatigue signals and elevated ACWR, I drafted a proposal card \
              swapping today's threshold session for a 35-minute Easy Zone 2 run so your primary \
@@ -580,25 +528,8 @@ fn build_mock_reply(user_text: &str, tools_enabled: bool) -> (String, Vec<ToolCa
         );
     }
 
-    if tools_enabled
-        && (lower.contains("glute")
-            || lower.contains("drill")
-            || lower.contains("form")
-            || lower.contains("mobility"))
-    {
-        tool_calls.push(ToolCall {
-            id: "tc-form-1".to_owned(),
-            name: tool_names::LOOKUP_FORM_CUES.to_owned(),
-            arguments: json!({
-                "exercise": "Single-Leg Glute Bridge",
-                "cues": [
-                    "Press through full heel without arching lower back",
-                    "Hold level pelvis for 2 seconds at top",
-                    "Complete 2 sets x 10 reps per side before easy running"
-                ],
-                "search_query": "single leg glute bridge running form"
-            }),
-        });
+    if tools_enabled && contains_any(&lower, FORM_KEYWORDS) {
+        tool_calls.push(mock_form_tool_call());
         parts.push(
             "Before you head out, add two controlled sets of Single-Leg Glute Bridges focusing on \
              a level pelvis and zero lumbar arch."
@@ -616,6 +547,46 @@ fn build_mock_reply(user_text: &str, tools_enabled: bool) -> (String, Vec<ToolCa
     }
 
     (parts.join(" "), tool_calls)
+}
+
+fn mock_adjust_tool_call() -> ToolCall {
+    ToolCall {
+        id: "tc-adjust-1".to_owned(),
+        name: tool_names::PROPOSE_SCHEDULE_ADJUSTMENT.to_owned(),
+        arguments: json!({
+            "title": "Swap today's threshold run for Easy Zone 2",
+            "rationale": "Protects your primary Half Marathon plan while HRV is suppressed and ACWR is elevated.",
+            "recommended_action": "downgrade_today",
+            "diffs": [
+                {
+                    "operation": "modify_session",
+                    "plan_id": "plan-hm-2027",
+                    "session_id": "sess-045",
+                    "title": "Easy Aerobic Zone 2",
+                    "intensity": "easy",
+                    "planned_duration_min": 35,
+                    "planned_load": 26.0,
+                    "summary": "Reduce 55m Threshold Intervals (62 TSS) to 35m Easy Z2 (26 TSS)."
+                }
+            ]
+        }),
+    }
+}
+
+fn mock_form_tool_call() -> ToolCall {
+    ToolCall {
+        id: "tc-form-1".to_owned(),
+        name: tool_names::LOOKUP_FORM_CUES.to_owned(),
+        arguments: json!({
+            "exercise": "Single-Leg Glute Bridge",
+            "cues": [
+                "Press through full heel without arching lower back",
+                "Hold level pelvis for 2 seconds at top",
+                "Complete 2 sets x 10 reps per side before easy running"
+            ],
+            "search_query": "single leg glute bridge running form"
+        }),
+    }
 }
 
 fn latest_user_text(messages: &[crate::llm::types::LlmMessage]) -> String {
@@ -648,172 +619,5 @@ fn split_into_deltas(text: &str, words_per_chunk: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use switchback_domain::{RecommendedAction, RecoverySensitivity, WorkoutIntensity};
-
-    use super::*;
-    use crate::jev::fallback::LlmFallbackSystemOne;
-    use crate::jev::triage::{
-        ChatIntent, ChatIntentInput, LifeEventSummary, PlanSafetyInput, ProposedSessionCheck,
-        SyncTriageInput, classify_chat_intent, evaluate_sync_triage, verify_generated_plan_safety,
-    };
-    use crate::llm::tools::coach_tool_definitions;
-    use crate::llm::types::LlmMessage;
-
-    fn sample_triage_input(hrv_delta: f64, acwr: f64) -> SyncTriageInput {
-        SyncTriageInput {
-            date: "2026-12-31".to_owned(),
-            readiness_score: 52.0,
-            hrv_ms: Some(47.2),
-            hrv_delta_pct: Some(hrv_delta),
-            resting_hr_bpm: Some(55.0),
-            resting_hr_delta_bpm: Some(4.8),
-            sleep_duration_min: Some(318.0),
-            sleep_debt_hours_7d: Some(4.6),
-            ctl: 58.4,
-            atl: 82.9,
-            tsb: -24.5,
-            acwr: Some(acwr),
-            stress_avg: Some(42),
-            body_battery_morning: Some(58),
-            recovery_sensitivity: RecoverySensitivity::Balanced,
-            missed_key_sessions_7d: 1,
-            planned_sessions_today: Vec::new(),
-            active_life_events: Vec::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mock_system_one_sync_triage_and_plan_safety() {
-        let client = MockSystemOneClient::new();
-        let triage =
-            evaluate_sync_triage(&client, MOCK_JEV_MODEL, &sample_triage_input(-19.2, 1.42))
-                .await
-                .unwrap();
-        assert_eq!(triage.decision_layer, DecisionLayer::Mock);
-        assert!(triage.is_overtraining_flagged());
-        assert_eq!(triage.recommended_action, RecommendedAction::DowngradeToday);
-
-        let unsafe_plan = PlanSafetyInput {
-            athlete_ctl: 50.0,
-            athlete_atl: 60.0,
-            prior_weekly_load: 300.0,
-            proposed_weekly_load: 450.0,
-            proposed_sessions: vec![
-                ProposedSessionCheck {
-                    date: "2027-01-01".to_owned(),
-                    sport: "running".to_owned(),
-                    intensity: WorkoutIntensity::Threshold,
-                    duration_min: 60,
-                    planned_load: 75.0,
-                },
-                ProposedSessionCheck {
-                    date: "2027-01-02".to_owned(),
-                    sport: "running".to_owned(),
-                    intensity: WorkoutIntensity::Vo2Max,
-                    duration_min: 55,
-                    planned_load: 82.0,
-                },
-            ],
-            active_life_events: vec![LifeEventSummary {
-                kind: "illness".to_owned(),
-                severity: "high".to_owned(),
-                title: "Fever".to_owned(),
-                notes: "Resting today".to_owned(),
-            }],
-        };
-        let safety = verify_generated_plan_safety(&client, MOCK_JEV_MODEL, &unsafe_plan)
-            .await
-            .unwrap();
-        assert!(!safety.is_safe);
-        assert!(safety.needs_human_review);
-        assert!(safety.dangerous_volume_spike >= 0.7);
-        assert!(safety.unsafe_back_to_back_intensity >= 0.7);
-    }
-
-    #[tokio::test]
-    async fn test_mock_system_one_classifies_all_chat_intents() {
-        let client = MockSystemOneClient::new();
-        let cases = [
-            ("What is my HRV and ACWR today?", ChatIntent::QaMetrics),
-            ("Why did you suggest easy pace?", ChatIntent::ExplainWorkout),
-            ("Can you swap today's session?", ChatIntent::AdjustPlan),
-            (
-                "Help me build a new plan for a marathon",
-                ChatIntent::CreatePlan,
-            ),
-            ("Show me a glute activation drill", ChatIntent::FormCue),
-            ("I caught a cold and had a flight", ChatIntent::LogEvent),
-            ("Hey coach, good morning!", ChatIntent::General),
-        ];
-        for (text, expected) in cases {
-            let res = classify_chat_intent(
-                &client,
-                MOCK_JEV_MODEL,
-                &ChatIntentInput {
-                    user_message: text.to_owned(),
-                    has_active_proposal: false,
-                    has_active_plan: true,
-                    recent_assistant_topic: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(res.intent, expected, "unexpected intent for '{text}'");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_mock_llm_stream_emits_tool_calls_deltas_usage_and_done() {
-        let llm = MockLlmProvider::new();
-        let req = LlmRequest {
-            model: None,
-            system_prompt: None,
-            messages: vec![LlmMessage::user(
-                "Please swap today's threshold run and give me a glute drill.",
-            )],
-            tools: coach_tool_definitions(),
-            temperature: Some(0.3),
-            max_output_tokens: Some(512),
-        };
-        let mut rx = llm.stream_chat(req).await.unwrap();
-        let mut tool_names_seen = Vec::new();
-        let mut text = String::new();
-        let mut saw_usage = false;
-        let mut saw_done = false;
-        while let Some(ev) = rx.recv().await {
-            match ev.unwrap() {
-                LlmStreamEvent::ToolCall(tc) => tool_names_seen.push(tc.name),
-                LlmStreamEvent::Delta { text: chunk } => text.push_str(&chunk),
-                LlmStreamEvent::Usage(_) => saw_usage = true,
-                LlmStreamEvent::Done { .. } => saw_done = true,
-            }
-        }
-        assert_eq!(
-            tool_names_seen,
-            vec![
-                tool_names::PROPOSE_SCHEDULE_ADJUSTMENT,
-                tool_names::LOOKUP_FORM_CUES
-            ]
-        );
-        assert!(text.contains("Easy Zone 2"));
-        assert!(saw_usage);
-        assert!(saw_done);
-    }
-
-    #[tokio::test]
-    async fn test_llm_fallback_system_one_uses_mock_llm_json_mode() {
-        let llm: Arc<dyn LlmProvider> = Arc::new(MockLlmProvider::new());
-        let fallback = LlmFallbackSystemOne::new(llm);
-        assert_eq!(fallback.decision_layer(), DecisionLayer::LlmFallback);
-
-        let triage = evaluate_sync_triage(&fallback, "ignored", &sample_triage_input(-18.0, 1.4))
-            .await
-            .unwrap();
-        assert_eq!(triage.decision_layer, DecisionLayer::LlmFallback);
-        assert_eq!(triage.recommended_action, RecommendedAction::DowngradeToday);
-        assert!(triage.overtraining_risk >= 0.7);
-    }
-}
+#[path = "mock_test.rs"]
+mod tests;

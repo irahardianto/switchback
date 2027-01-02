@@ -13,9 +13,9 @@ pub mod readiness;
 pub mod zones;
 
 pub use benchmarks::{
-    CyclingBenchmarks, GeneralHealthBenchmarks, POWER_CURVE_DURATIONS, PowerCurvePoint,
-    RACE_DISTANCES, RacePrediction, RunningBenchmarks, SwimmingBenchmarks, Vo2MaxTrend,
-    build_benchmark_snapshots, compute_css_sec_per_100m, compute_hrv_stability_index,
+    BenchmarkSnapshotInput, CyclingBenchmarks, GeneralHealthBenchmarks, POWER_CURVE_DURATIONS,
+    PowerCurvePoint, RACE_DISTANCES, RacePrediction, RunningBenchmarks, SwimmingBenchmarks,
+    Vo2MaxTrend, build_benchmark_snapshots, compute_css_sec_per_100m, compute_hrv_stability_index,
     compute_power_duration_curve, compute_vdot, compute_vo2_max_trend_slope,
     derive_cycling_benchmarks, derive_general_health_benchmarks, derive_running_benchmarks,
     derive_swimming_benchmarks, estimate_ftp_watts, project_race_times,
@@ -25,7 +25,8 @@ pub use fit::{
     FitImportContext, MAX_COMPRESSED_BYTES, MAX_COMPRESSION_RATIO, MAX_LAPS,
     MAX_STREAM_CHUNK_BYTES, MAX_STREAM_CHUNK_SAMPLES, MAX_UNCOMPRESSED_BYTES, MAX_ZIP_ENTRIES,
     ParsedFitActivity, chunk_stream_series, compute_dedup_fingerprint, extract_single_fit_from_zip,
-    is_fit_magic, is_zip_magic, parse_fit_bytes, parse_fit_or_zip,
+    fit_crc16, infer_sample_interval_sec, is_fit_magic, is_zip_magic, parse_fit_bytes,
+    parse_fit_or_zip,
 };
 pub use load::{
     ACWR_ACUTE_DAYS, ACWR_CAUTION_MAX, ACWR_CHRONIC_DAYS, ACWR_SWEET_SPOT_MAX, ACWR_UNDERLOAD_MAX,

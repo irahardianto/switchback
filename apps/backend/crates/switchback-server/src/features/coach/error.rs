@@ -221,3 +221,7 @@ mod tests {
         assert!(rl_sse.retryable);
     }
 }
+
+#[cfg(test)]
+#[path = "error_test.rs"]
+mod extra_tests;

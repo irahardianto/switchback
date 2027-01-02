@@ -397,60 +397,7 @@ pub(crate) fn sanitize_body_snippet(bytes: &[u8]) -> String {
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>();
-    scrub_secret_patterns(single_line.trim())
-}
-
-/// Scrubs known credential prefixes (`Bearer `, `AIza`, `sk-`, `x-goog-api-key`) before debug logging.
-pub(crate) fn scrub_secret_patterns(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    while idx < input.len() {
-        let rest = &input[idx..];
-        if let Some(after_len) = match_prefix_ci(rest, "bearer ") {
-            out.push_str(&rest[..after_len]);
-            out.push_str("[REDACTED]");
-            idx += after_len + token_span_len(&rest[after_len..]);
-        } else if let Some(after_len) = match_prefix_ci(rest, "x-goog-api-key") {
-            out.push_str(&rest[..after_len]);
-            let tail = &rest[after_len..];
-            let sep_len = tail
-                .bytes()
-                .take_while(|b| matches!(*b, b':' | b'=' | b' ' | b'\t' | b'"' | b'\''))
-                .count();
-            out.push_str(&tail[..sep_len]);
-            if sep_len > 0 {
-                out.push_str("[REDACTED]");
-                idx += after_len + sep_len + token_span_len(&tail[sep_len..]);
-            } else {
-                idx += after_len;
-            }
-        } else if rest.starts_with("AIza") || rest.starts_with("sk-") {
-            out.push_str("[REDACTED]");
-            idx += token_span_len(rest);
-        } else if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            idx += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn match_prefix_ci(s: &str, prefix_lower: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let p_bytes = prefix_lower.as_bytes();
-    if bytes.len() >= p_bytes.len() && bytes[..p_bytes.len()].eq_ignore_ascii_case(p_bytes) {
-        Some(p_bytes.len())
-    } else {
-        None
-    }
-}
-
-fn token_span_len(s: &str) -> usize {
-    s.bytes()
-        .take_while(|b| !matches!(*b, b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'}' | b')'))
-        .count()
+    switchback_domain::scrub_secret_patterns(single_line.trim())
 }
 
 pub(crate) fn elapsed_ms(started: Instant) -> u64 {

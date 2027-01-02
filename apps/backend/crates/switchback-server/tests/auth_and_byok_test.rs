@@ -192,11 +192,13 @@ async fn test_byok_zero_leakage_upsert_list_verify_and_delete() {
 
     let (put_status, _, put_bytes) = common::send_json_with_headers(
         &app,
-        Method::PUT,
-        "/api/v1/auth/api-keys/gemini",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &json!({ "api_key": secret, "label": "Primary Gemini" }),
+        &common::JsonRequest {
+            method: Method::PUT,
+            uri: "/api/v1/auth/api-keys/gemini",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "api_key": secret, "label": "Primary Gemini" }),
+        },
     )
     .await;
     assert_eq!(put_status, StatusCode::OK);

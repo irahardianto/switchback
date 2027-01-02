@@ -138,9 +138,9 @@ pub struct UpdateProfileRequest {
     pub primary_sports: Option<Vec<SportCategory>>,
 }
 
-/// User application settings response for `GET`/`PATCH /api/v1/auth/settings`.
+/// Sync schedule fields flattened into [`UserSettingsResponse`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct UserSettingsResponse {
+pub struct SyncScheduleSettingsDto {
     /// Morning sync local time (`HH:MM`).
     pub morning_sync_time: String,
     /// Evening sync local time (`HH:MM`).
@@ -149,6 +149,14 @@ pub struct UserSettingsResponse {
     pub auto_sync_enabled: bool,
     /// Garmin Personal API region (`"global"` or `"china"`).
     pub garmin_region: String,
+}
+
+/// User application settings response for `GET`/`PATCH /api/v1/auth/settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UserSettingsResponse {
+    /// Sync schedule settings flattened at the top level for wire compatibility.
+    #[serde(flatten)]
+    pub sync: SyncScheduleSettingsDto,
     /// Preferred LLM provider (`"auto"`, `"gemini"`, or `"openrouter"`).
     pub llm_provider_preference: String,
     /// Optional explicit LLM model override.
@@ -166,10 +174,12 @@ pub struct UserSettingsResponse {
 impl From<&UserSettings> for UserSettingsResponse {
     fn from(s: &UserSettings) -> Self {
         Self {
-            morning_sync_time: s.morning_sync_time.clone(),
-            evening_sync_time: s.evening_sync_time.clone(),
-            auto_sync_enabled: s.auto_sync_enabled,
-            garmin_region: s.garmin_region.as_str().to_owned(),
+            sync: SyncScheduleSettingsDto {
+                morning_sync_time: s.morning_sync_time.clone(),
+                evening_sync_time: s.evening_sync_time.clone(),
+                auto_sync_enabled: s.auto_sync_enabled,
+                garmin_region: s.garmin_region.as_str().to_owned(),
+            },
             llm_provider_preference: enum_to_wire(&s.llm_provider_preference),
             llm_model: s.llm_model.clone(),
             theme_preference: enum_to_wire(&s.theme_preference),
@@ -368,3 +378,7 @@ pub const fn auth_mode_wire(mode: AuthMode) -> &'static str {
         AuthMode::DevBypass => "dev_bypass",
     }
 }
+
+#[cfg(test)]
+#[path = "models_test.rs"]
+mod tests;

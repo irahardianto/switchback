@@ -3,6 +3,8 @@
 pub mod auth;
 pub mod client;
 pub mod dto;
+mod ssrf;
+mod wellness;
 
 pub use auth::{GarminJwtCache, JWT_REFRESH_WINDOW_SECS};
 pub use client::{

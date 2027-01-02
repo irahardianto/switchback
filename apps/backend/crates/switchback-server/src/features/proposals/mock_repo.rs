@@ -5,12 +5,12 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use switchback_domain::{ConversationId, PlanId, Proposal, ProposalId, ProposalStatus, UserId};
+use switchback_domain::{ConversationId, Proposal, ProposalId, ProposalStatus, UserId};
 use tokio::sync::Mutex;
 
 use crate::features::plans::PlansRepo;
 use crate::features::proposals::error::ProposalsError;
-use crate::features::proposals::logic::{self, AcceptDecision, ProposalCursor};
+use crate::features::proposals::logic::{self, AcceptDecision};
 use crate::features::proposals::repo::{AcceptRepoResult, ProposalListPage, ProposalsRepo};
 
 #[derive(Clone)]
@@ -67,11 +67,14 @@ impl ProposalsRepo for MockProposalsRepo {
     async fn list_proposals(
         &self,
         uid: &UserId,
-        status: Option<ProposalStatus>,
-        plan_id: Option<&PlanId>,
-        limit: u32,
-        cursor: Option<&ProposalCursor>,
+        params: &crate::features::proposals::repo::ListProposalsParams<'_>,
     ) -> Result<ProposalListPage, ProposalsError> {
+        let crate::features::proposals::repo::ListProposalsParams {
+            status,
+            plan_id,
+            limit,
+            cursor,
+        } = *params;
         let guard = self.state.read().map_err(|_| {
             ProposalsError::Internal(anyhow::anyhow!("mock proposals lock poisoned"))
         })?;
@@ -149,11 +152,14 @@ impl ProposalsRepo for MockProposalsRepo {
     async fn accept_proposal(
         &self,
         uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<String>,
-        idempotency_key: Option<String>,
-        now: DateTime<Utc>,
+        params: &crate::features::proposals::repo::AcceptProposalParams<'_>,
     ) -> Result<AcceptRepoResult, ProposalsError> {
+        let crate::features::proposals::repo::AcceptProposalParams {
+            proposal_id,
+            ref note,
+            ref idempotency_key,
+            now,
+        } = *params;
         // Serialize check -> diff application -> status transition across concurrent callers.
         let _tx_guard = self.tx_lock.lock().await;
         let snapshot = {
@@ -198,7 +204,8 @@ impl ProposalsRepo for MockProposalsRepo {
 
         let mut updated = snapshot.proposal;
         updated.status = ProposalStatus::Accepted;
-        updated.decision_note = note.or(updated.decision_note);
+        // CLONE: retaining optional decision note inside mock proposal record
+        updated.decision_note = note.clone().or(updated.decision_note);
         updated.decided_at = Some(now);
         updated.version = updated.version.saturating_add(1);
         updated.updated_at = now;
@@ -211,7 +218,8 @@ impl ProposalsRepo for MockProposalsRepo {
                 (uid.clone(), proposal_id.clone()),
                 StoredProposal {
                     proposal: updated.clone(),
-                    accepted_request_id: idempotency_key,
+                    // CLONE: retaining optional idempotency key inside mock store entry
+                    accepted_request_id: idempotency_key.clone(),
                 },
             );
         }

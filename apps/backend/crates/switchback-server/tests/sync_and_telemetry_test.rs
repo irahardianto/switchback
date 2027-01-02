@@ -78,9 +78,17 @@ async fn test_internal_cron_sync_requires_oidc_and_rejects_dev_token() {
         "target_uids": null
     });
 
-    let (missing_status, missing_headers, missing_bytes) =
-        common::send_json_with_headers(&app, Method::POST, "/internal/cron/sync", None, &[], &body)
-            .await;
+    let (missing_status, missing_headers, missing_bytes) = common::send_json_with_headers(
+        &app,
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/internal/cron/sync",
+            bearer_token: None,
+            extra_headers: &[],
+            body: &body,
+        },
+    )
+    .await;
     common::assert_problem_json(
         missing_status,
         &missing_headers,
@@ -90,11 +98,13 @@ async fn test_internal_cron_sync_requires_oidc_and_rejects_dev_token() {
 
     let (dev_status, dev_headers, dev_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/internal/cron/sync",
-        Some(DEV_LOCAL_TOKEN),
-        &[],
-        &body,
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/internal/cron/sync",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &body,
+        },
     )
     .await;
     common::assert_problem_json(
@@ -106,11 +116,13 @@ async fn test_internal_cron_sync_requires_oidc_and_rejects_dev_token() {
 
     let (ok_status, _, ok_bytes) = common::send_json_with_headers(
         &app,
-        Method::POST,
-        "/internal/cron/sync",
-        Some(common::VALID_CRON_OIDC_TOKEN),
-        &[],
-        &body,
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/internal/cron/sync",
+            bearer_token: Some(common::VALID_CRON_OIDC_TOKEN),
+            extra_headers: &[],
+            body: &body,
+        },
     )
     .await;
     assert_eq!(ok_status, StatusCode::OK);

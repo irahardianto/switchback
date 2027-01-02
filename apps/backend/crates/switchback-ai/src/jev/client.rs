@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::error::AiError;
 use crate::http::{
     build_http_client, join_url_path, map_reqwest_error, parse_retry_after_secs,
-    read_bounded_bytes, sanitize_error_snippet, validate_api_key, validate_base_url,
+    read_bounded_bytes, validate_api_key, validate_base_url,
 };
 use crate::jev::types::{
     DEFAULT_JEV_BASE_URL, DEFAULT_JEV_MODEL, JevModelsResponse, SystemOneRequest,
@@ -186,6 +186,19 @@ impl JevClient {
         )
     }
 
+    fn next_retry_wait(
+        &self,
+        status: StatusCode,
+        attempt: u32,
+        retry_after_secs: Option<u64>,
+    ) -> Option<Duration> {
+        let retryable_status = status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 529;
+        if !retryable_status || attempt >= self.max_retries {
+            return None;
+        }
+        self.compute_retry_delay(attempt, retry_after_secs)
+    }
+
     async fn execute_with_retry<T>(
         &self,
         operation: &'static str,
@@ -194,7 +207,7 @@ impl JevClient {
     ) -> Result<T, AiError> {
         let headers = self.auth_headers()?;
         let started = Instant::now();
-        debug!(provider = "jev", operation, "ai request started");
+        log_jev_start(operation);
 
         let mut attempt = 0_u32;
         loop {
@@ -206,49 +219,65 @@ impl JevClient {
             if status.is_success() {
                 let body = read_bounded_bytes(response, MAX_JEV_RESPONSE_BYTES).await?;
                 let decoded = decode(&body)?;
-                info!(
-                    provider = "jev",
-                    operation,
-                    attempts = attempt + 1,
-                    duration_ms = started.elapsed().as_millis(),
-                    "ai request succeeded"
-                );
+                log_jev_success(operation, attempt + 1, started);
                 return Ok(decoded);
             }
 
             let retry_after_secs = parse_retry_after_secs(response.headers());
             let err = map_jev_http_error(status, retry_after_secs, response).await;
-            let retryable_status =
-                status == StatusCode::TOO_MANY_REQUESTS || status.as_u16() == 529;
-            if retryable_status
-                && attempt < self.max_retries
-                && let Some(wait) = self.compute_retry_delay(attempt, retry_after_secs)
-            {
-                warn!(
-                    provider = "jev",
-                    operation,
-                    status = status.as_u16(),
-                    attempt = attempt + 1,
-                    wait_ms = wait.as_millis(),
-                    "jev transient response; retrying"
-                );
+            if let Some(wait) = self.next_retry_wait(status, attempt, retry_after_secs) {
+                log_jev_retry(operation, status, attempt + 1, wait);
                 tokio::time::sleep(wait).await;
                 attempt += 1;
                 continue;
             }
-
-            warn!(
-                provider = "jev",
-                operation,
-                status = status.as_u16(),
-                attempts = attempt + 1,
-                duration_ms = started.elapsed().as_millis(),
-                error = %err,
-                "ai request failed"
-            );
+            log_jev_failure(operation, status, attempt + 1, started, &err);
             return Err(err);
         }
     }
+}
+
+fn log_jev_start(operation: &'static str) {
+    debug!(provider = "jev", operation, "ai request started");
+}
+
+fn log_jev_success(operation: &'static str, attempts: u32, started: Instant) {
+    info!(
+        provider = "jev",
+        operation,
+        attempts,
+        duration_ms = started.elapsed().as_millis(),
+        "ai request succeeded"
+    );
+}
+
+fn log_jev_retry(operation: &'static str, status: StatusCode, attempt: u32, wait: Duration) {
+    warn!(
+        provider = "jev",
+        operation,
+        status = status.as_u16(),
+        attempt,
+        wait_ms = wait.as_millis(),
+        "jev transient response; retrying"
+    );
+}
+
+fn log_jev_failure(
+    operation: &'static str,
+    status: StatusCode,
+    attempts: u32,
+    started: Instant,
+    err: &AiError,
+) {
+    warn!(
+        provider = "jev",
+        operation,
+        status = status.as_u16(),
+        attempts,
+        duration_ms = started.elapsed().as_millis(),
+        error = %err,
+        "ai request failed"
+    );
 }
 
 #[async_trait]
@@ -303,39 +332,5 @@ async fn map_jev_http_error(
     retry_after_secs: Option<u64>,
     response: reqwest::Response,
 ) -> AiError {
-    let snippet = read_bounded_bytes(response, 16 * 1024)
-        .await
-        .map(|bytes| sanitize_error_snippet(&bytes))
-        .unwrap_or_default();
-    tracing::debug!(
-        provider = "jev",
-        status = status.as_u16(),
-        snippet = %snippet,
-        "upstream AI error response body"
-    );
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AiError::Unauthorized(format!(
-            "Upstream rejected the API key (HTTP {}).",
-            status.as_u16()
-        )),
-        StatusCode::TOO_MANY_REQUESTS => AiError::RateLimited { retry_after_secs },
-        StatusCode::SERVICE_UNAVAILABLE => AiError::Overloaded(format!(
-            "Upstream service overloaded (HTTP {}).",
-            status.as_u16()
-        )),
-        s if s.as_u16() == 529 => {
-            AiError::Overloaded("Upstream service overloaded (HTTP 529).".to_owned())
-        }
-        StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        | StatusCode::UNPROCESSABLE_ENTITY => AiError::BadRequest(format!(
-            "Upstream rejected the request (HTTP {}).",
-            status.as_u16()
-        )),
-        _ => AiError::InvalidResponse(format!(
-            "Upstream returned an unexpected error (HTTP {}).",
-            status.as_u16()
-        )),
-    }
+    crate::http::map_upstream_http_error("jev", status, retry_after_secs, response).await
 }

@@ -103,3 +103,7 @@ impl From<SyncError> for AppError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_test.rs"]
+mod tests;

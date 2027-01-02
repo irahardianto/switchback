@@ -147,91 +147,109 @@ function handleKindChange(nextKind: string): void {
   }
 }
 
-function handleSubmit(): void {
-  const hours = Number.parseFloat(form.weekly_target_hours);
-  const load = Number.parseFloat(form.weekly_target_load);
+function collectIssueErrors(
+  issues: readonly { readonly path: PropertyKey[]; readonly message: string }[],
+): Map<string, string> {
+  const nextErrors = new Map<string, string>();
+  for (const issue of issues) {
+    const key = String(issue.path[0] ?? 'form');
+    if (!nextErrors.has(key)) {
+      nextErrors.set(key, issue.message);
+    }
+  }
+  return nextErrors;
+}
+
+function parseFormNumbers(): {
+  hours: number;
+  load: number;
+  notes: string | null;
+  targetDate: string | null;
+} {
+  const rawHours = Number.parseFloat(form.weekly_target_hours);
+  const rawLoad = Number.parseFloat(form.weekly_target_load);
   const trimmedNotes = form.notes.trim();
-  const nextTargetDate = form.kind === 'date_bound' ? form.target_date.trim() || null : null;
+  const targetDate = form.kind === 'date_bound' ? form.target_date.trim() || null : null;
+  return {
+    hours: Number.isFinite(rawHours) ? rawHours : -1,
+    load: Number.isFinite(rawLoad) ? rawLoad : -1,
+    notes: trimmedNotes ? trimmedNotes : null,
+    targetDate,
+  };
+}
 
-  if (isEditing.value && props.plan) {
-    const candidate: UpdatePlanRequest = {
-      title: form.title.trim(),
-      priority: form.priority,
-      target_date: nextTargetDate,
-      weekly_target_hours: Number.isFinite(hours) ? hours : -1,
-      weekly_target_load: Number.isFinite(load) ? load : -1,
-      notes: trimmedNotes ? trimmedNotes : null,
-    };
+function resolveDateBoundError(targetDate: string | null): string | null {
+  if (form.kind !== 'date_bound') return null;
+  if (!targetDate) return 'Target date is required for date-bound plans.';
+  if (targetDate < form.start_date) return 'Target date must be on or after the start date.';
+  return null;
+}
 
-    const parsed = UpdatePlanRequestSchema.safeParse(candidate);
-    if (!parsed.success) {
-      const nextErrors = new Map<string, string>();
-      for (const issue of parsed.error.issues) {
-        const key = String(issue.path[0] ?? 'form');
-        if (!nextErrors.has(key)) {
-          nextErrors.set(key, issue.message);
-        }
-      }
-      fieldErrors.value = nextErrors;
-      return;
-    }
-
-    if (form.kind === 'date_bound' && (!nextTargetDate || nextTargetDate < form.start_date)) {
-      const nextErrors = new Map<string, string>();
-      nextErrors.set(
-        'target_date',
-        !nextTargetDate
-          ? 'Target date is required for date-bound plans.'
-          : 'Target date must be on or after the start date.',
-      );
-      fieldErrors.value = nextErrors;
-      return;
-    }
-
-    fieldErrors.value = new Map();
-    emit('saveEdit', props.plan.plan_id, parsed.data);
+function submitEditPlan(planId: string): void {
+  const { hours, load, notes, targetDate } = parseFormNumbers();
+  const candidate: UpdatePlanRequest = {
+    title: form.title.trim(),
+    priority: form.priority,
+    target_date: targetDate,
+    weekly_target_hours: hours,
+    weekly_target_load: load,
+    notes,
+  };
+  const parsed = UpdatePlanRequestSchema.safeParse(candidate);
+  if (!parsed.success) {
+    fieldErrors.value = collectIssueErrors(parsed.error.issues);
     return;
   }
+  const dateError = resolveDateBoundError(targetDate);
+  if (dateError) {
+    fieldErrors.value = new Map([['target_date', dateError]]);
+    return;
+  }
+  fieldErrors.value = new Map();
+  emit('saveEdit', planId, parsed.data);
+}
 
-  const trimmedGoal = form.goal_label.trim();
-  const createCandidate: CreatePlanRequest = {
+function buildGoalMetric(trimmedGoal: string, load: number): CreatePlanRequest['goal_metric'] {
+  if (!trimmedGoal) return undefined;
+  return {
+    metric_type: form.kind === 'date_bound' ? 'race_goal' : 'weekly_volume',
+    distance_label: trimmedGoal,
+    target_value: load >= 0 ? load : 200,
+    unit: form.kind === 'date_bound' ? 'target' : 'TSS',
+  };
+}
+
+function submitCreatePlan(): void {
+  const { hours, load, notes, targetDate } = parseFormNumbers();
+  const goalMetric = buildGoalMetric(form.goal_label.trim(), load);
+  const candidate: CreatePlanRequest = {
     title: form.title.trim(),
     kind: form.kind,
     priority: form.priority,
     sports: [...form.sports],
     start_date: form.start_date.trim(),
-    target_date: nextTargetDate,
-    ...(trimmedGoal
-      ? {
-          goal_metric: {
-            metric_type: form.kind === 'date_bound' ? 'race_goal' : 'weekly_volume',
-            distance_label: trimmedGoal,
-            target_value: Number.isFinite(load) ? load : 200,
-            unit: form.kind === 'date_bound' ? 'target' : 'TSS',
-          },
-        }
-      : {}),
-    weekly_target_hours: Number.isFinite(hours) ? hours : -1,
-    weekly_target_load: Number.isFinite(load) ? load : -1,
-    notes: trimmedNotes ? trimmedNotes : null,
+    target_date: targetDate,
+    ...(goalMetric ? { goal_metric: goalMetric } : {}),
+    weekly_target_hours: hours,
+    weekly_target_load: load,
+    notes,
     generate_with_ai: false,
   };
-
-  const parsed = CreatePlanRequestSchema.safeParse(createCandidate);
+  const parsed = CreatePlanRequestSchema.safeParse(candidate);
   if (!parsed.success) {
-    const nextErrors = new Map<string, string>();
-    for (const issue of parsed.error.issues) {
-      const key = String(issue.path[0] ?? 'form');
-      if (!nextErrors.has(key)) {
-        nextErrors.set(key, issue.message);
-      }
-    }
-    fieldErrors.value = nextErrors;
+    fieldErrors.value = collectIssueErrors(parsed.error.issues);
     return;
   }
-
   fieldErrors.value = new Map();
   emit('saveCreate', parsed.data);
+}
+
+function handleSubmit(): void {
+  if (isEditing.value && props.plan) {
+    submitEditPlan(props.plan.plan_id);
+    return;
+  }
+  submitCreatePlan();
 }
 
 function handleClose(): void {

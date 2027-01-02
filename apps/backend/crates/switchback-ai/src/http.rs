@@ -25,6 +25,21 @@ const MAX_MODEL_ID_LEN: usize = 128;
 /// Plain `http://` is permitted only for loopback literals (`127.0.0.1`, `::1`, `localhost`)
 /// when `allow_loopback_http` is explicitly enabled for local tests/emulators.
 pub(crate) fn validate_base_url(url: &Url, allow_loopback_http: bool) -> Result<(), AiError> {
+    validate_url_components(url)?;
+    let Some(host) = url.host() else {
+        return Err(AiError::SsrfRejected(
+            "base URL is missing a host".to_owned(),
+        ));
+    };
+    let is_loopback = is_loopback_host(&host);
+    validate_scheme_and_loopback(url.scheme(), is_loopback, allow_loopback_http)?;
+    if !is_loopback {
+        validate_public_host(&host)?;
+    }
+    Ok(())
+}
+
+fn validate_url_components(url: &Url) -> Result<(), AiError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(AiError::SsrfRejected(
             "base URL must not contain userinfo credentials".to_owned(),
@@ -35,35 +50,27 @@ pub(crate) fn validate_base_url(url: &Url, allow_loopback_http: bool) -> Result<
             "base URL must not contain query parameters or fragments".to_owned(),
         ));
     }
-    let Some(host) = url.host() else {
-        return Err(AiError::SsrfRejected(
-            "base URL is missing a host".to_owned(),
-        ));
-    };
-    let is_loopback = is_loopback_host(&host);
-    match url.scheme() {
-        "https" => {}
-        "http" if allow_loopback_http && is_loopback => {}
-        "http" => {
-            return Err(AiError::SsrfRejected(
-                "http scheme is forbidden for non-loopback or production AI endpoints".to_owned(),
-            ));
-        }
-        other => {
-            return Err(AiError::SsrfRejected(format!(
-                "unsupported URL scheme '{other}'"
-            )));
-        }
-    }
-    if is_loopback && !allow_loopback_http {
-        return Err(AiError::SsrfRejected(
-            "loopback AI endpoints are disallowed unless explicitly enabled".to_owned(),
-        ));
-    }
-    if !is_loopback {
-        validate_public_host(&host)?;
-    }
     Ok(())
+}
+
+fn validate_scheme_and_loopback(
+    scheme: &str,
+    is_loopback: bool,
+    allow_loopback_http: bool,
+) -> Result<(), AiError> {
+    match scheme {
+        "https" if is_loopback && !allow_loopback_http => Err(AiError::SsrfRejected(
+            "loopback AI endpoints are disallowed unless explicitly enabled".to_owned(),
+        )),
+        "https" => Ok(()),
+        "http" if allow_loopback_http && is_loopback => Ok(()),
+        "http" => Err(AiError::SsrfRejected(
+            "http scheme is forbidden for non-loopback or production AI endpoints".to_owned(),
+        )),
+        other => Err(AiError::SsrfRejected(format!(
+            "unsupported URL scheme '{other}'"
+        ))),
+    }
 }
 
 fn is_loopback_host(host: &Host<&str>) -> bool {
@@ -112,16 +119,18 @@ fn validate_public_host(host: &Host<&str>) -> Result<(), AiError> {
     }
 }
 
-const fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+const fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+const fn is_routable_block_disallowed(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+}
+
+const fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let reserved = ip.is_multicast() || ip.is_broadcast() || ip.is_documentation();
+    is_routable_block_disallowed(ip) || reserved || is_cgnat_ipv4(ip)
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
@@ -129,11 +138,9 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         return is_disallowed_ipv4(mapped);
     }
     let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
+    let is_ula_or_link_local = (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80;
+    let is_special = ip.is_loopback() || ip.is_unspecified() || ip.is_multicast();
+    is_special || is_ula_or_link_local
 }
 
 /// Validates an API key is non-empty after trimming and free of header-injection characters.
@@ -265,60 +272,101 @@ pub(crate) fn sanitize_error_snippet(bytes: &[u8]) -> String {
             out.push(ch);
         }
     }
-    scrub_secret_patterns(out.trim())
+    switchback_domain::scrub_secret_patterns(out.trim())
 }
 
-/// Scrubs known credential prefixes (`Bearer `, `AIza`, `sk-`, `x-goog-api-key`) before debug logging.
-pub(crate) fn scrub_secret_patterns(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut idx = 0;
-    while idx < input.len() {
-        let rest = &input[idx..];
-        if let Some(after_len) = match_prefix_ci(rest, "bearer ") {
-            out.push_str(&rest[..after_len]);
-            out.push_str("[REDACTED]");
-            idx += after_len + token_span_len(&rest[after_len..]);
-        } else if let Some(after_len) = match_prefix_ci(rest, "x-goog-api-key") {
-            out.push_str(&rest[..after_len]);
-            let tail = &rest[after_len..];
-            let sep_len = tail
-                .bytes()
-                .take_while(|b| matches!(*b, b':' | b'=' | b' ' | b'\t' | b'"' | b'\''))
-                .count();
-            out.push_str(&tail[..sep_len]);
-            if sep_len > 0 {
-                out.push_str("[REDACTED]");
-                idx += after_len + sep_len + token_span_len(&tail[sep_len..]);
-            } else {
-                idx += after_len;
-            }
-        } else if rest.starts_with("AIza") || rest.starts_with("sk-") {
-            out.push_str("[REDACTED]");
-            idx += token_span_len(rest);
-        } else if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            idx += ch.len_utf8();
-        } else {
-            break;
+/// Maps a non-success upstream AI HTTP response into a typed [`AiError`] with redacted debug logging.
+pub(crate) async fn map_upstream_http_error(
+    provider: &'static str,
+    status: reqwest::StatusCode,
+    retry_after_secs: Option<u64>,
+    response: reqwest::Response,
+) -> AiError {
+    let snippet = read_bounded_bytes(response, 16 * 1024)
+        .await
+        .map(|bytes| sanitize_error_snippet(&bytes))
+        .unwrap_or_default();
+    tracing::debug!(
+        provider,
+        status = status.as_u16(),
+        snippet = %snippet,
+        "upstream AI error response body"
+    );
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            AiError::Unauthorized(format!(
+                "Upstream rejected the API key (HTTP {}).",
+                status.as_u16()
+            ))
         }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => AiError::RateLimited { retry_after_secs },
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => AiError::Overloaded(format!(
+            "Upstream service overloaded (HTTP {}).",
+            status.as_u16()
+        )),
+        s if s.as_u16() == 529 => {
+            AiError::Overloaded("Upstream service overloaded (HTTP 529).".to_owned())
+        }
+        reqwest::StatusCode::BAD_REQUEST
+        | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        | reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+        | reqwest::StatusCode::UNPROCESSABLE_ENTITY => AiError::BadRequest(format!(
+            "Upstream rejected the request (HTTP {}).",
+            status.as_u16()
+        )),
+        _ => AiError::InvalidResponse(format!(
+            "Upstream returned an unexpected error (HTTP {}).",
+            status.as_u16()
+        )),
     }
-    out
 }
 
-fn match_prefix_ci(s: &str, prefix_lower: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let p_bytes = prefix_lower.as_bytes();
-    if bytes.len() >= p_bytes.len() && bytes[..p_bytes.len()].eq_ignore_ascii_case(p_bytes) {
-        Some(p_bytes.len())
-    } else {
-        None
-    }
+/// Metadata identifying a non-streaming upstream LLM call for structured logs.
+pub(crate) struct AiCallMeta<'a> {
+    pub(crate) provider: &'static str,
+    pub(crate) model: &'a str,
+    pub(crate) operation: &'static str,
+    pub(crate) started: std::time::Instant,
 }
 
-fn token_span_len(s: &str) -> usize {
-    s.bytes()
-        .take_while(|b| !matches!(*b, b' ' | b'\t' | b',' | b';' | b'"' | b'\'' | b'}' | b')'))
-        .count()
+/// Emits a structured debug log at the start of an LLM request.
+pub(crate) fn log_ai_request_start(meta: &AiCallMeta<'_>) {
+    tracing::debug!(
+        provider = meta.provider,
+        model = meta.model,
+        operation = meta.operation,
+        "ai request started"
+    );
+}
+
+/// Emits a structured info log upon successful completion of an LLM request.
+pub(crate) fn log_ai_request_success(meta: &AiCallMeta<'_>, usage: &crate::usage::TokenUsage) {
+    tracing::info!(
+        provider = meta.provider,
+        model = meta.model,
+        operation = meta.operation,
+        duration_ms = meta.started.elapsed().as_millis(),
+        input_tokens = usage.input_tokens,
+        output_tokens = usage.output_tokens,
+        "ai request succeeded"
+    );
+}
+
+/// Emits a structured warn log when an upstream LLM request fails with a non-success HTTP status.
+pub(crate) fn log_ai_request_failure(
+    meta: &AiCallMeta<'_>,
+    status: reqwest::StatusCode,
+    err: &AiError,
+) {
+    tracing::warn!(
+        provider = meta.provider,
+        model = meta.model,
+        operation = meta.operation,
+        status = status.as_u16(),
+        duration_ms = meta.started.elapsed().as_millis(),
+        error = %err,
+        "ai request failed"
+    );
 }
 
 /// Joins a base URL and relative path segments cleanly without losing existing path prefixes.

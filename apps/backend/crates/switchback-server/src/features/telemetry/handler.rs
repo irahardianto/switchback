@@ -439,15 +439,15 @@ mod tests {
         ));
         let ks = InMemoryKeySource::single("kek-v1", Zeroizing::new([7u8; KEY_LEN]));
         let crypto = Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(ks)));
-        let auth_service = Arc::new(AuthService::new(
-            Arc::new(MockAuthRepo::new()),
-            crypto.clone(),
-            clock.clone(),
-            true,
-            None,
-            ProviderMode::Mock,
-            AiMode::Mock,
-        ));
+        let auth_service = Arc::new(AuthService::new(crate::features::auth::AuthServiceDeps {
+            repo: Arc::new(MockAuthRepo::new()),
+            crypto: crypto.clone(),
+            clock: clock.clone(),
+            dev_bypass_enabled: true,
+            firebase_project_id: None,
+            provider_mode: ProviderMode::Mock,
+            ai_mode: AiMode::Mock,
+        }));
         let tel_repo = Arc::new(MockTelemetryRepo::new());
         let telemetry_service = Arc::new(
             TelemetryService::new(tel_repo.clone(), clock.clone())

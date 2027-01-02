@@ -39,65 +39,14 @@ impl ReadinessRepo for FirestoreReadinessRepo {
         active_only: bool,
     ) -> Result<Vec<LifeEvent>, ReadinessError> {
         let parent = format!("users/{uid}");
-        let mut query = json!({
-            "from": [{ "collectionId": "life_events" }],
-            "orderBy": [{ "field": { "fieldPath": "end_date" }, "direction": "ASCENDING" }]
-        });
-
-        let mut filters = Vec::new();
-        if active_only {
-            filters.push(json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "active" },
-                    "op": "EQUAL",
-                    "value": { "booleanValue": true }
-                }
-            }));
-        }
-        if let Some(q_start) = start_date {
-            filters.push(json!({
-                "fieldFilter": {
-                    "field": { "fieldPath": "end_date" },
-                    "op": "GREATER_THAN_OR_EQUAL",
-                    "value": { "stringValue": q_start.format("%Y-%m-%d").to_string() }
-                }
-            }));
-        }
-        match filters.len() {
-            1 => {
-                if let Some(only) = filters.pop() {
-                    query["where"] = only;
-                }
-            }
-            2.. => {
-                query["where"] = json!({
-                    "compositeFilter": {
-                        "op": "AND",
-                        "filters": filters
-                    }
-                });
-            }
-            _ => {}
-        }
-
+        let query = build_life_events_query(start_date, active_only);
         let docs = self.client.run_query(Some(&parent), &query).await?;
         let mut events = Vec::with_capacity(docs.len());
         for doc in &docs {
             let event = decode_life_event(doc)?;
-            if active_only && !event.active {
-                continue;
+            if matches_life_event_filter(&event, start_date, end_date, active_only) {
+                events.push(event);
             }
-            if let Some(q_start) = start_date
-                && event.end_date < q_start
-            {
-                continue;
-            }
-            if let Some(q_end) = end_date
-                && event.start_date > q_end
-            {
-                continue;
-            }
-            events.push(event);
         }
         Ok(events)
     }
@@ -268,6 +217,72 @@ fn from_wire<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).ok()
 }
 
+fn build_life_events_query(start_date: Option<NaiveDate>, active_only: bool) -> serde_json::Value {
+    let mut query = json!({
+        "from": [{ "collectionId": "life_events" }],
+        "orderBy": [{ "field": { "fieldPath": "end_date" }, "direction": "ASCENDING" }]
+    });
+
+    let mut filters = Vec::new();
+    if active_only {
+        filters.push(json!({
+            "fieldFilter": {
+                "field": { "fieldPath": "active" },
+                "op": "EQUAL",
+                "value": { "booleanValue": true }
+            }
+        }));
+    }
+    if let Some(q_start) = start_date {
+        filters.push(json!({
+            "fieldFilter": {
+                "field": { "fieldPath": "end_date" },
+                "op": "GREATER_THAN_OR_EQUAL",
+                "value": { "stringValue": q_start.format("%Y-%m-%d").to_string() }
+            }
+        }));
+    }
+    match filters.len() {
+        1 => {
+            if let Some(only) = filters.pop() {
+                query["where"] = only;
+            }
+        }
+        2.. => {
+            query["where"] = json!({
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": filters
+                }
+            });
+        }
+        _ => {}
+    }
+    query
+}
+
+fn matches_life_event_filter(
+    event: &LifeEvent,
+    start_date: Option<NaiveDate>,
+    end_date: Option<NaiveDate>,
+    active_only: bool,
+) -> bool {
+    if active_only && !event.active {
+        return false;
+    }
+    if let Some(q_start) = start_date
+        && event.end_date < q_start
+    {
+        return false;
+    }
+    if let Some(q_end) = end_date
+        && event.start_date > q_end
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,3 +314,7 @@ mod tests {
         assert_eq!(decoded, event);
     }
 }
+
+#[cfg(test)]
+#[path = "firestore_repo_test.rs"]
+mod extra_tests;

@@ -205,39 +205,177 @@ async function toProblemError(
   });
 }
 
-function parseSseBlock(block: string): SseEvent | null {
-  const lines = block.split(/\r?\n/);
-  let event = 'message';
-  let id: string | undefined;
-  const dataLines: string[] = [];
+interface SseAccumulator {
+  event: string;
+  id: string | undefined;
+  dataLines: string[];
+}
 
-  for (const line of lines) {
-    if (!line || line.startsWith(':')) {
-      continue;
-    }
-    const colonIndex = line.indexOf(':');
-    const field = colonIndex === -1 ? line : line.slice(0, colonIndex);
-    const rawValue = colonIndex === -1 ? '' : line.slice(colonIndex + 1);
-    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+interface ExecuteRequestParams {
+  readonly method: string;
+  readonly path: string;
+  readonly body: unknown;
+  readonly options: RequestOptions | undefined;
+  readonly accept: string;
+  readonly baseUrlOverride?: string;
+}
 
-    if (field === 'event') {
-      event = value;
-    } else if (field === 'data') {
-      dataLines.push(value);
-    } else if (field === 'id') {
-      id = value;
-    }
-  }
-
-  if (dataLines.length === 0) {
+function parseSseField(line: string): { field: string; value: string } | null {
+  if (!line || line.startsWith(':')) {
     return null;
   }
-
+  const colonIndex = line.indexOf(':');
+  if (colonIndex === -1) {
+    return { field: line, value: '' };
+  }
+  const rawValue = line.slice(colonIndex + 1);
   return {
-    event,
-    data: dataLines.join('\n'),
-    ...(id !== undefined ? { id } : {}),
+    field: line.slice(0, colonIndex),
+    value: rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue,
   };
+}
+
+function applySseField(state: SseAccumulator, entry: { field: string; value: string }): void {
+  switch (entry.field) {
+    case 'event':
+      state.event = entry.value;
+      return;
+    case 'data':
+      state.dataLines.push(entry.value);
+      return;
+    case 'id':
+      state.id = entry.value;
+      return;
+    default:
+      return;
+  }
+}
+
+function parseSseBlock(block: string): SseEvent | null {
+  const state: SseAccumulator = { event: 'message', id: undefined, dataLines: [] };
+  for (const line of block.split(/\r?\n/)) {
+    const entry = parseSseField(line);
+    if (entry) {
+      applySseField(state, entry);
+    }
+  }
+  if (state.dataLines.length === 0) {
+    return null;
+  }
+  return {
+    event: state.event,
+    data: state.dataLines.join('\n'),
+    ...(state.id !== undefined ? { id: state.id } : {}),
+  };
+}
+
+function extractSseEvents(parts: readonly string[]): SseEvent[] {
+  const events: SseEvent[] = [];
+  for (const part of parts) {
+    const parsed = parseSseBlock(part);
+    if (parsed) {
+      events.push(parsed);
+    }
+  }
+  return events;
+}
+
+function splitSseBuffer(buffer: string): { parts: string[]; remainder: string } {
+  const parts = buffer.split(/\r?\n\r?\n/);
+  const remainder = parts.pop() ?? '';
+  return { parts, remainder };
+}
+
+async function bindStreamAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  callerSignal?: AbortSignal,
+): Promise<(() => void) | null> {
+  const onCallerAbort = (): void => {
+    void reader.cancel();
+  };
+  if (!callerSignal) {
+    return null;
+  }
+  if (callerSignal.aborted) {
+    await reader.cancel();
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  return () => {
+    callerSignal.removeEventListener('abort', onCallerAbort);
+  };
+}
+
+function serializeRequestBody(body: unknown, headers: Headers): BodyInit | undefined {
+  if (body === undefined) {
+    return undefined;
+  }
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+  if (isFormData) {
+    return body;
+  }
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return JSON.stringify(body);
+}
+
+function mapFetchError(
+  err: unknown,
+  path: string,
+  correlationId: string,
+  isTimeout: boolean,
+): Error {
+  if (isTimeout) {
+    return new ApiProblemError({
+      status: 504,
+      problemType: 'urn:switchback:problem:timeout',
+      title: 'Request Timed Out',
+      detail: 'The server did not respond in time. Please try again.',
+      instance: path,
+      correlationId,
+    });
+  }
+  if (err instanceof DOMException && err.name === 'AbortError') {
+    return err;
+  }
+  const message = err instanceof Error ? err.message : 'Network error while contacting the server.';
+  return new ApiProblemError({
+    status: 0,
+    problemType: 'urn:switchback:problem:network-error',
+    title: 'Network Error',
+    detail: message,
+    instance: path,
+    correlationId,
+  });
+}
+
+async function assertResponseOk(response: Response, path: string): Promise<void> {
+  if (!response.ok) {
+    throw await toProblemError(
+      response,
+      path,
+      response.headers.get('x-correlation-id') ?? generateCorrelationId(),
+    );
+  }
+}
+
+async function requireStreamBody(
+  response: Response,
+  path: string,
+): Promise<ReadableStream<Uint8Array>> {
+  await assertResponseOk(response, path);
+  if (!response.body) {
+    throw new ApiProblemError({
+      status: 502,
+      problemType: 'urn:switchback:problem:empty-stream',
+      title: 'Stream Unavailable',
+      detail: 'Response did not include a readable event stream.',
+      instance: path,
+      correlationId: response.headers.get('x-correlation-id') ?? generateCorrelationId(),
+    });
+  }
+  return response.body;
 }
 
 /** Default `fetch`-based `ApiClient` enforcing W3C tracing and RFC 7807 error parsing. */
@@ -275,25 +413,25 @@ export class FetchApiClient implements ApiClient {
   }
 
   async delete(path: string, options?: RequestOptions): Promise<void> {
-    const response = await this.execute('DELETE', path, undefined, options, 'application/json');
-    if (!response.ok) {
-      throw await toProblemError(
-        response,
-        path,
-        response.headers.get('x-correlation-id') ?? generateCorrelationId(),
-      );
-    }
+    const response = await this.execute({
+      method: 'DELETE',
+      path,
+      body: undefined,
+      options,
+      accept: 'application/json',
+    });
+    await assertResponseOk(response, path);
   }
 
   async postForm<T>(path: string, formData: FormData, options?: RequestOptions): Promise<T> {
-    const response = await this.execute('POST', path, formData, options, 'application/json');
-    if (!response.ok) {
-      throw await toProblemError(
-        response,
-        path,
-        response.headers.get('x-correlation-id') ?? generateCorrelationId(),
-      );
-    }
+    const response = await this.execute({
+      method: 'POST',
+      path,
+      body: formData,
+      options,
+      accept: 'application/json',
+    });
+    await assertResponseOk(response, path);
     return (await response.json()) as T;
   }
 
@@ -302,45 +440,19 @@ export class FetchApiClient implements ApiClient {
     body: unknown,
     options?: RequestOptions,
   ): AsyncGenerator<SseEvent> {
-    const response = await this.execute(
-      'POST',
+    const response = await this.execute({
+      method: 'POST',
       path,
       body,
       options,
-      'text/event-stream',
-      this.streamBaseUrl,
-    );
-    if (!response.ok) {
-      throw await toProblemError(
-        response,
-        path,
-        response.headers.get('x-correlation-id') ?? generateCorrelationId(),
-      );
-    }
-    if (!response.body) {
-      throw new ApiProblemError({
-        status: 502,
-        problemType: 'urn:switchback:problem:empty-stream',
-        title: 'Stream Unavailable',
-        detail: 'Response did not include a readable event stream.',
-        instance: path,
-        correlationId: response.headers.get('x-correlation-id') ?? generateCorrelationId(),
-      });
-    }
-
-    const reader = response.body.getReader();
+      accept: 'text/event-stream',
+      baseUrlOverride: this.streamBaseUrl,
+    });
+    const streamBody = await requireStreamBody(response, path);
+    const reader = streamBody.getReader();
     const decoder = new TextDecoder();
     const callerSignal = options?.signal;
-    const onCallerAbort = (): void => {
-      void reader.cancel();
-    };
-    if (callerSignal) {
-      if (callerSignal.aborted) {
-        await reader.cancel();
-        throw new DOMException('Aborted', 'AbortError');
-      }
-      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-    }
+    const detachAbort = await bindStreamAbort(reader, callerSignal);
     let buffer = '';
 
     try {
@@ -353,23 +465,18 @@ export class FetchApiClient implements ApiClient {
           break;
         }
         buffer += decoder.decode(chunk.value, { stream: true });
-        const parts = buffer.split(/\r?\n\r?\n/);
-        buffer = parts.pop() ?? '';
-        for (const part of parts) {
-          const parsed = parseSseBlock(part);
-          if (parsed) {
-            yield parsed;
-          }
+        const split = splitSseBuffer(buffer);
+        buffer = split.remainder;
+        for (const event of extractSseEvents(split.parts)) {
+          yield event;
         }
       }
-      if (buffer.trim().length > 0) {
-        const trailing = parseSseBlock(buffer);
-        if (trailing) {
-          yield trailing;
-        }
+      const trailing = buffer.trim().length > 0 ? parseSseBlock(buffer) : null;
+      if (trailing) {
+        yield trailing;
       }
     } finally {
-      callerSignal?.removeEventListener('abort', onCallerAbort);
+      detachAbort?.();
       reader.releaseLock();
     }
   }
@@ -380,14 +487,14 @@ export class FetchApiClient implements ApiClient {
     body: unknown,
     options?: RequestOptions,
   ): Promise<T> {
-    const response = await this.execute(method, path, body, options, 'application/json');
-    if (!response.ok) {
-      throw await toProblemError(
-        response,
-        path,
-        response.headers.get('x-correlation-id') ?? generateCorrelationId(),
-      );
-    }
+    const response = await this.execute({
+      method,
+      path,
+      body,
+      options,
+      accept: 'application/json',
+    });
+    await assertResponseOk(response, path);
     if (response.status === 204) {
       return undefined as T;
     }
@@ -398,84 +505,63 @@ export class FetchApiClient implements ApiClient {
     return JSON.parse(text) as T;
   }
 
-  private async execute(
-    method: string,
-    path: string,
-    body: unknown,
-    options: RequestOptions | undefined,
-    accept: string,
-    baseUrlOverride?: string,
-  ): Promise<Response> {
-    const correlationId = generateCorrelationId();
+  private buildHeaders(accept: string, correlationId: string, options?: RequestOptions): Headers {
     const headers = new Headers(options?.headers);
     headers.set('Accept', accept);
     headers.set('traceparent', generateTraceparent());
     headers.set('x-correlation-id', correlationId);
-
     if (!options?.skipAuth) {
       const token = this.getAccessToken();
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }
     }
+    return headers;
+  }
 
-    const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
-    const serializedBody =
-      body === undefined ? undefined : isFormData ? body : JSON.stringify(body);
-    if (body !== undefined && !isFormData && !headers.has('Content-Type')) {
-      headers.set('Content-Type', 'application/json');
+  private async sendWithAuthRetry(
+    url: string,
+    init: RequestInit,
+    headers: Headers,
+    skipAuth: boolean,
+  ): Promise<Response> {
+    const firstResponse = await this.fetchImpl(url, init);
+    if (firstResponse.status !== 401 || skipAuth || !this.onUnauthorized) {
+      return firstResponse;
     }
+    const refreshedToken = await this.onUnauthorized();
+    if (!refreshedToken) {
+      return firstResponse;
+    }
+    const retryHeaders = new Headers(headers);
+    retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
+    return this.fetchImpl(url, { ...init, headers: retryHeaders });
+  }
 
-    const url = buildUrl(baseUrlOverride ?? this.baseUrl, path, options?.query);
+  private async execute(params: ExecuteRequestParams): Promise<Response> {
+    const correlationId = generateCorrelationId();
+    const headers = this.buildHeaders(params.accept, correlationId, params.options);
+    const serializedBody = serializeRequestBody(params.body, headers);
+    const url = buildUrl(
+      params.baseUrlOverride ?? this.baseUrl,
+      params.path,
+      params.options?.query,
+    );
     const { signal, cleanup, timedOut } = composeAbortSignal(
-      options?.timeoutMs ?? this.defaultTimeoutMs,
-      options?.signal,
+      params.options?.timeoutMs ?? this.defaultTimeoutMs,
+      params.options?.signal,
     );
 
     try {
       const init: RequestInit = {
-        method,
+        method: params.method,
         headers,
         signal,
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       };
-      const firstResponse = await this.fetchImpl(url, init);
-      if (firstResponse.status === 401 && !options?.skipAuth && this.onUnauthorized) {
-        const refreshedToken = await this.onUnauthorized();
-        if (refreshedToken) {
-          const retryHeaders = new Headers(headers);
-          retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
-          return await this.fetchImpl(url, {
-            ...init,
-            headers: retryHeaders,
-          });
-        }
-      }
-      return firstResponse;
+      return await this.sendWithAuthRetry(url, init, headers, Boolean(params.options?.skipAuth));
     } catch (err: unknown) {
-      if (timedOut()) {
-        throw new ApiProblemError({
-          status: 504,
-          problemType: 'urn:switchback:problem:timeout',
-          title: 'Request Timed Out',
-          detail: 'The server did not respond in time. Please try again.',
-          instance: path,
-          correlationId,
-        });
-      }
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err;
-      }
-      const message =
-        err instanceof Error ? err.message : 'Network error while contacting the server.';
-      throw new ApiProblemError({
-        status: 0,
-        problemType: 'urn:switchback:problem:network-error',
-        title: 'Network Error',
-        detail: message,
-        instance: path,
-        correlationId,
-      });
+      throw mapFetchError(err, params.path, correlationId, timedOut());
     } finally {
       cleanup();
     }

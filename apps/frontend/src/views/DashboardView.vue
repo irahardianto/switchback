@@ -60,13 +60,15 @@ const primaryPlanAdherence = computed<number | undefined>(() => {
   return primary?.adherence_pct;
 });
 
+const hasBlockingEmptyError = computed<boolean>(() =>
+  Boolean(
+    dashboardStore.errorReadiness || dashboardStore.errorPlans || dashboardStore.errorSchedule,
+  ),
+);
+
 const showGlobalEmpty = computed<boolean>(
   () =>
-    !dashboardStore.isInitialLoading &&
-    !dashboardStore.hasAnyData &&
-    !dashboardStore.errorReadiness &&
-    !dashboardStore.errorPlans &&
-    !dashboardStore.errorSchedule,
+    !dashboardStore.isInitialLoading && !dashboardStore.hasAnyData && !hasBlockingEmptyError.value,
 );
 
 async function handleSync(): Promise<void> {

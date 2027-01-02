@@ -73,3 +73,7 @@ impl From<TelemetryError> for AppError {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "error_test.rs"]
+mod tests;

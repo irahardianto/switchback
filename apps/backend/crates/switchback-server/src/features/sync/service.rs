@@ -91,6 +91,61 @@ struct SyncPipelineContext {
     triage: Option<SyncTriageSummaryDto>,
 }
 
+struct CronOutcomeParams<'a> {
+    resp: &'a mut CronSyncResponse,
+    uid: &'a UserId,
+    tz: chrono_tz::Tz,
+    triggered_at: DateTime<Utc>,
+    correlation_id: &'a str,
+    outcome: Result<SyncJobResponse, SyncError>,
+}
+
+struct IngestActivitiesInput<'a> {
+    provider: &'a dyn HealthDataProvider,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    zones: Option<&'a PhysioZones>,
+}
+
+struct TriageEmitInput<'a> {
+    end_date: NaiveDate,
+    eval: &'a ReadinessEvaluation,
+    event_penalty: f64,
+    today_workouts: &'a [PlannedWorkout],
+}
+
+struct TriageCallParams<'a> {
+    system_one: &'a dyn SystemOneClient,
+    model: &'a str,
+    triage_in: &'a switchback_ai::SyncTriageInput,
+    eval: &'a ReadinessEvaluation,
+}
+
+struct MatchWorkoutsParams<'a> {
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    activities_hist: &'a [switchback_domain::Activity],
+    now: DateTime<Utc>,
+}
+
+fn record_sync_jev_usage(ctx: &mut SyncPipelineContext, res: &switchback_ai::SyncTriageResult) {
+    ctx.usage.jev_requests += 1;
+    ctx.usage.jev_input_tokens += i64::try_from(res.usage.input_tokens).unwrap_or(0);
+    ctx.usage.jev_output_tokens += i64::try_from(res.usage.output_tokens).unwrap_or(0);
+    let pricing = switchback_ai::pricing_for_model(&res.usage.provider, &res.model);
+    ctx.usage.jev_cost_micro_usd += switchback_ai::estimate_cost_micro_usd(
+        res.usage.input_tokens,
+        res.usage.output_tokens,
+        pricing,
+    );
+    crate::telemetry::record_llm_tokens(
+        &res.usage.provider,
+        &res.model,
+        res.usage.input_tokens,
+        res.usage.output_tokens,
+    );
+}
+
 struct PersistZonesInput<'a> {
     end_date: NaiveDate,
     now: DateTime<Utc>,
@@ -320,29 +375,29 @@ impl SyncService {
             let outcome = self
                 .run_sync_internal(&user.uid, trigger, &sync_req, correlation_id)
                 .await;
-            self.record_cron_user_outcome(
-                &mut resp,
-                &user.uid,
+            self.record_cron_user_outcome(CronOutcomeParams {
+                resp: &mut resp,
+                uid: &user.uid,
                 tz,
                 triggered_at,
                 correlation_id,
                 outcome,
-            )
+            })
             .await;
         }
         resp.duration_ms = i64::try_from(batch_start.elapsed().as_millis()).unwrap_or(i64::MAX);
         Ok(resp)
     }
 
-    async fn record_cron_user_outcome(
-        &self,
-        resp: &mut CronSyncResponse,
-        uid: &UserId,
-        tz: chrono_tz::Tz,
-        triggered_at: DateTime<Utc>,
-        correlation_id: &str,
-        outcome: Result<SyncJobResponse, SyncError>,
-    ) {
+    async fn record_cron_user_outcome(&self, params: CronOutcomeParams<'_>) {
+        let CronOutcomeParams {
+            resp,
+            uid,
+            tz,
+            triggered_at,
+            correlation_id,
+            outcome,
+        } = params;
         match outcome {
             Ok(job_resp) => {
                 let local_slot = logic::compute_local_cron_slot(triggered_at, tz);
@@ -615,18 +670,28 @@ impl SyncService {
             .await;
         self.ingest_activities_and_streams(
             ctx,
-            provider.as_ref(),
-            start_date,
-            end_date,
-            bio_zones.as_ref(),
+            &IngestActivitiesInput {
+                provider: provider.as_ref(),
+                start_date,
+                end_date,
+                zones: bio_zones.as_ref(),
+            },
         )
         .await?;
 
         let (eval, event_penalty, today_workouts) = self
             .recompute_engine_and_match(ctx, start_date, end_date, bio_zones)
             .await?;
-        self.run_triage_and_emit_proposal(ctx, end_date, &eval, event_penalty, &today_workouts)
-            .await;
+        self.run_triage_and_emit_proposal(
+            ctx,
+            &TriageEmitInput {
+                end_date,
+                eval: &eval,
+                event_penalty,
+                today_workouts: &today_workouts,
+            },
+        )
+        .await;
         Ok(())
     }
 
@@ -740,11 +805,14 @@ impl SyncService {
     async fn ingest_activities_and_streams(
         &self,
         ctx: &mut SyncPipelineContext,
-        provider: &dyn HealthDataProvider,
-        start_date: NaiveDate,
-        end_date: NaiveDate,
-        zones: Option<&PhysioZones>,
+        input: &IngestActivitiesInput<'_>,
     ) -> Result<(), SyncError> {
+        let IngestActivitiesInput {
+            provider,
+            start_date,
+            end_date,
+            zones,
+        } = *input;
         let mut all_activities = Vec::new();
         let mut start = 0u32;
         while all_activities.len() < MAX_SYNC_ACTIVITIES {
@@ -933,7 +1001,15 @@ impl SyncService {
         let snapshot = build_readiness_snapshot(&eval, now);
         let total_today_tss = daily_tss.get(&end_date).copied().unwrap_or(0.0);
         self.telemetry_repo
-            .update_wellness_readiness(&ctx.uid, end_date, total_today_tss, &snapshot, now)
+            .update_wellness_readiness(
+                &ctx.uid,
+                &crate::features::telemetry::UpdateWellnessReadinessInput {
+                    date: end_date,
+                    total_daily_tss: total_today_tss,
+                    readiness: &snapshot,
+                    updated_at: now,
+                },
+            )
             .await
             .map_err(|e| SyncError::Internal(anyhow::anyhow!("readiness update failed: {e}")))?;
 
@@ -948,17 +1024,36 @@ impl SyncService {
         };
         self.persist_zones_and_benchmarks(ctx, zones_input).await?;
 
+        let today_workouts = self
+            .match_and_apply_workouts(
+                ctx,
+                &MatchWorkoutsParams {
+                    start_date,
+                    end_date,
+                    activities_hist: &activities_hist,
+                    now,
+                },
+            )
+            .await;
+        Ok((eval, event_penalty, today_workouts))
+    }
+
+    async fn match_and_apply_workouts(
+        &self,
+        ctx: &SyncPipelineContext,
+        params: &MatchWorkoutsParams<'_>,
+    ) -> Vec<PlannedWorkout> {
         let workouts = self
             .workouts_port
             .list_workouts_in_range(
                 &ctx.uid,
-                start_date - Duration::days(2),
-                end_date + Duration::days(2),
+                params.start_date - Duration::days(2),
+                params.end_date + Duration::days(2),
             )
             .await
             .unwrap_or_default();
         let matches =
-            match_activities_to_workouts(&activities_hist, &workouts, MatchConfig::default());
+            match_activities_to_workouts(params.activities_hist, &workouts, MatchConfig::default());
         if !matches.is_empty() {
             for m in &matches {
                 let update = crate::features::telemetry::ActivityMatchUpdate {
@@ -967,7 +1062,7 @@ impl SyncService {
                     workout_id: m.workout_id.clone(),
                     status: m.status,
                     score: m.score,
-                    updated_at: now,
+                    updated_at: params.now,
                 };
                 let _ = self
                     .telemetry_repo
@@ -977,11 +1072,10 @@ impl SyncService {
             let _ = self.workouts_port.apply_matches(&ctx.uid, &matches).await;
         }
 
-        let today_workouts: Vec<PlannedWorkout> = workouts
+        workouts
             .into_iter()
-            .filter(|w| w.date == end_date)
-            .collect();
-        Ok((eval, event_penalty, today_workouts))
+            .filter(|w| w.date == params.end_date)
+            .collect()
     }
 
     async fn persist_zones_and_benchmarks(
@@ -1066,14 +1160,14 @@ impl SyncService {
             .upsert_physio_zones(&ctx.uid, &zones)
             .await;
 
-        let snapshots = build_benchmark_snapshots(
-            end_date,
-            running.as_ref(),
-            &cycling,
-            &swimming,
-            &health,
-            now,
-        );
+        let snapshots = build_benchmark_snapshots(&switchback_engine::BenchmarkSnapshotInput {
+            recorded_date: end_date,
+            running: running.as_ref(),
+            cycling: &cycling,
+            swimming: &swimming,
+            health: &health,
+            computed_at: now,
+        });
         if !snapshots.is_empty() {
             let count = i64::try_from(snapshots.len()).unwrap_or(0);
             self.telemetry_repo
@@ -1137,48 +1231,26 @@ impl SyncService {
     async fn run_triage_and_emit_proposal(
         &self,
         ctx: &mut SyncPipelineContext,
-        end_date: NaiveDate,
-        eval: &ReadinessEvaluation,
-        event_penalty: f64,
-        today_workouts: &[PlannedWorkout],
+        input: &TriageEmitInput<'_>,
     ) {
         let now = self.clock.now_utc();
         let Some((system_one, model)) = self.resolve_sync_system_one(ctx).await else {
             return;
         };
 
-        let input = logic::build_sync_triage_input(end_date, eval, ctx.sensitivity, today_workouts);
-        let result = match evaluate_sync_triage(system_one.as_ref(), &model, &input).await {
-            Ok(mut res) => {
-                if self.ai_mode == AiMode::Mock {
-                    res.decision_layer = switchback_domain::DecisionLayer::Mock;
-                }
-                ctx.usage.jev_requests += 1;
-                ctx.usage.jev_input_tokens += i64::try_from(res.usage.input_tokens).unwrap_or(0);
-                ctx.usage.jev_output_tokens += i64::try_from(res.usage.output_tokens).unwrap_or(0);
-                let pricing = switchback_ai::pricing_for_model(&res.usage.provider, &res.model);
-                ctx.usage.jev_cost_micro_usd += switchback_ai::estimate_cost_micro_usd(
-                    res.usage.input_tokens,
-                    res.usage.output_tokens,
-                    pricing,
-                );
-                crate::telemetry::record_llm_tokens(
-                    &res.usage.provider,
-                    &res.model,
-                    res.usage.input_tokens,
-                    res.usage.output_tokens,
-                );
-                res
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "Layer 2 triage fell back to deterministic rules");
-                ctx.warnings.push(format!(
-                    "Layer 2 triage fell back to deterministic rules: {}",
-                    sanitize_ai_warning(&err)
-                ));
-                logic::deterministic_triage_fallback(eval)
-            }
+        let triage_in = logic::build_sync_triage_input(
+            input.end_date,
+            input.eval,
+            ctx.sensitivity,
+            input.today_workouts,
+        );
+        let call = TriageCallParams {
+            system_one: system_one.as_ref(),
+            model: &model,
+            triage_in: &triage_in,
+            eval: input.eval,
         };
+        let result = self.execute_triage_call(ctx, &call).await;
 
         let summary = SyncTriageSummaryDto::from_domain(
             result.decision_layer,
@@ -1192,31 +1264,68 @@ impl SyncService {
         );
         ctx.triage = Some(summary);
 
-        if result.recommended_action != RecommendedAction::KeepPlan
-            && let Some(proposal) = logic::build_proposal_from_triage(
-                &ctx.job.id,
-                end_date,
-                now,
-                eval,
-                event_penalty,
-                &result,
-                today_workouts,
-            )
+        self.maybe_emit_triage_proposal(ctx, input, &result, now)
+            .await;
+    }
+
+    async fn execute_triage_call(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        params: &TriageCallParams<'_>,
+    ) -> switchback_ai::SyncTriageResult {
+        match evaluate_sync_triage(params.system_one, params.model, params.triage_in).await {
+            Ok(mut res) => {
+                if self.ai_mode == AiMode::Mock {
+                    res.decision_layer = switchback_domain::DecisionLayer::Mock;
+                }
+                record_sync_jev_usage(ctx, &res);
+                res
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Layer 2 triage fell back to deterministic rules");
+                ctx.warnings.push(format!(
+                    "Layer 2 triage fell back to deterministic rules: {}",
+                    sanitize_ai_warning(&err)
+                ));
+                logic::deterministic_triage_fallback(params.eval)
+            }
+        }
+    }
+
+    async fn maybe_emit_triage_proposal(
+        &self,
+        ctx: &mut SyncPipelineContext,
+        input: &TriageEmitInput<'_>,
+        result: &switchback_ai::SyncTriageResult,
+        now: DateTime<Utc>,
+    ) {
+        if result.recommended_action == RecommendedAction::KeepPlan {
+            return;
+        }
+        let Some(proposal) = logic::build_proposal_from_triage(&logic::TriageProposalInput {
+            job_id: &ctx.job.id,
+            end_date: input.end_date,
+            now,
+            eval: input.eval,
+            event_penalty: input.event_penalty,
+            triage: result,
+            today_workouts: input.today_workouts,
+        }) else {
+            return;
+        };
+        match self
+            .proposal_sink
+            .create_proposal(&ctx.uid, &proposal)
+            .await
         {
-            match self
-                .proposal_sink
-                .create_proposal(&ctx.uid, &proposal)
-                .await
-            {
-                Ok(()) => {
-                    ctx.job.counts.proposals_created += 1;
-                    ctx.usage.proposals_generated += 1;
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to persist adaptive proposal during sync");
-                    ctx.warnings
-                        .push("Failed to persist adaptive proposal.".to_owned());
-                }
+            Ok(()) => {
+                ctx.job.counts.proposals_created += 1;
+                ctx.usage.proposals_generated += 1;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist adaptive proposal during sync");
+                ctx.warnings
+                    .push("Failed to persist adaptive proposal.".to_owned());
             }
         }
     }

@@ -103,40 +103,125 @@ async function getFirebaseAuthInstance(): Promise<Auth> {
   return cachedAuthPromise;
 }
 
-function createDefaultFirebaseGateway(): FirebaseAuthGateway {
-  return {
-    async signInWithGoogle(): Promise<string> {
-      const [auth, { GoogleAuthProvider, signInWithPopup }] = await Promise.all([
-        getFirebaseAuthInstance(),
-        import('firebase/auth'),
-      ]);
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-      const credential = await signInWithPopup(auth, provider);
-      return credential.user.getIdToken();
-    },
-    async getFreshIdToken(forceRefresh = false): Promise<string | null> {
-      if (!env.VITE_FIREBASE_API_KEY) {
-        return null;
-      }
-      const auth = await getFirebaseAuthInstance();
-      await auth.authStateReady();
-      if (!auth.currentUser) {
-        return null;
-      }
-      return auth.currentUser.getIdToken(forceRefresh);
-    },
-    async signOut(): Promise<void> {
-      if (!env.VITE_FIREBASE_API_KEY) {
-        return;
-      }
-      const [auth, { signOut }] = await Promise.all([
-        getFirebaseAuthInstance(),
-        import('firebase/auth'),
-      ]);
-      await signOut(auth);
-    },
-  };
+class DefaultFirebaseAuthGateway implements FirebaseAuthGateway {
+  async signInWithGoogle(): Promise<string> {
+    const [auth, { GoogleAuthProvider, signInWithPopup }] = await Promise.all([
+      getFirebaseAuthInstance(),
+      import('firebase/auth'),
+    ]);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const credential = await signInWithPopup(auth, provider);
+    return credential.user.getIdToken();
+  }
+
+  async getFreshIdToken(forceRefresh = false): Promise<string | null> {
+    if (!env.VITE_FIREBASE_API_KEY) {
+      return null;
+    }
+    const auth = await getFirebaseAuthInstance();
+    await auth.authStateReady();
+    if (!auth.currentUser) {
+      return null;
+    }
+    return auth.currentUser.getIdToken(forceRefresh);
+  }
+
+  async signOut(): Promise<void> {
+    if (!env.VITE_FIREBASE_API_KEY) {
+      return;
+    }
+    const [auth, { signOut }] = await Promise.all([
+      getFirebaseAuthInstance(),
+      import('firebase/auth'),
+    ]);
+    await signOut(auth);
+  }
+}
+
+class BackendAuthApi implements AuthApi {
+  constructor(
+    private readonly client: ApiClient,
+    private readonly firebaseGateway: FirebaseAuthGateway,
+  ) {}
+
+  async getAuthConfig(): Promise<AuthConfig> {
+    const data: unknown = await this.client.get('/api/v1/auth/config', { skipAuth: true });
+    return AuthConfigSchema.parse(data);
+  }
+
+  async devLogin(): Promise<DevLoginResponse> {
+    const data: unknown = await this.client.post('/api/v1/auth/dev-login', {}, { skipAuth: true });
+    return DevLoginResponseSchema.parse(data);
+  }
+
+  async signInWithGoogle(): Promise<string> {
+    return this.firebaseGateway.signInWithGoogle();
+  }
+
+  async getFreshIdToken(forceRefresh = false): Promise<string | null> {
+    if (!this.firebaseGateway.getFreshIdToken) {
+      return null;
+    }
+    return this.firebaseGateway.getFreshIdToken(forceRefresh);
+  }
+
+  async signOutExternal(): Promise<void> {
+    await this.firebaseGateway.signOut();
+  }
+
+  async getMe(): Promise<AuthMeResponse> {
+    const data: unknown = await this.client.get('/api/v1/auth/me');
+    return AuthMeResponseSchema.parse(data);
+  }
+
+  async updateProfile(payload: UpdateProfileRequest): Promise<AuthMeResponse> {
+    const validated = UpdateProfileRequestSchema.parse(payload);
+    const data: unknown = await this.client.patch('/api/v1/auth/profile', validated);
+    return AuthMeResponseSchema.parse(data);
+  }
+
+  async getSettings(): Promise<UserSettings> {
+    const data: unknown = await this.client.get('/api/v1/auth/settings');
+    return UserSettingsSchema.parse(data);
+  }
+
+  async updateSettings(payload: UpdateSettingsRequest): Promise<UserSettings> {
+    const validated = UpdateSettingsRequestSchema.parse(payload);
+    const data: unknown = await this.client.patch('/api/v1/auth/settings', validated);
+    return UserSettingsSchema.parse(data);
+  }
+
+  async getToggles(): Promise<UserToggles> {
+    const data: unknown = await this.client.get('/api/v1/auth/toggles');
+    return UserTogglesSchema.parse(data);
+  }
+
+  async updateToggles(payload: UpdateTogglesRequest): Promise<UserToggles> {
+    const validated = UpdateTogglesRequestSchema.parse(payload);
+    const data: unknown = await this.client.put('/api/v1/auth/toggles', validated);
+    return UserTogglesSchema.parse(data);
+  }
+
+  async listApiKeys(): Promise<ApiKeysResponse> {
+    const data: unknown = await this.client.get('/api/v1/auth/api-keys');
+    return ApiKeysResponseSchema.parse(data);
+  }
+
+  async upsertApiKey(provider: ProviderId, payload: UpsertApiKeyRequest): Promise<ApiKeyStatus> {
+    const validated = UpsertApiKeyRequestSchema.parse(payload);
+    const data: unknown = await this.client.put(`/api/v1/auth/api-keys/${provider}`, validated);
+    return ApiKeyStatusSchema.parse(data);
+  }
+
+  async deleteApiKey(provider: ProviderId): Promise<void> {
+    await this.client.delete(`/api/v1/auth/api-keys/${provider}`);
+  }
+
+  async verifyApiKey(provider: ProviderId): Promise<VerifyApiKeyResponse> {
+    const data: unknown = await this.client.post(`/api/v1/auth/api-keys/${provider}/verify`, {});
+    return VerifyApiKeyResponseSchema.parse(data);
+  }
 }
 
 /**
@@ -145,85 +230,7 @@ function createDefaultFirebaseGateway(): FirebaseAuthGateway {
  */
 export function createBackendAuthApi(
   client: ApiClient,
-  firebaseGateway: FirebaseAuthGateway = createDefaultFirebaseGateway(),
+  firebaseGateway: FirebaseAuthGateway = new DefaultFirebaseAuthGateway(),
 ): AuthApi {
-  return {
-    async getAuthConfig(): Promise<AuthConfig> {
-      const data: unknown = await client.get('/api/v1/auth/config', { skipAuth: true });
-      return AuthConfigSchema.parse(data);
-    },
-
-    async devLogin(): Promise<DevLoginResponse> {
-      const data: unknown = await client.post('/api/v1/auth/dev-login', {}, { skipAuth: true });
-      return DevLoginResponseSchema.parse(data);
-    },
-
-    async signInWithGoogle(): Promise<string> {
-      return firebaseGateway.signInWithGoogle();
-    },
-
-    async getFreshIdToken(forceRefresh = false): Promise<string | null> {
-      if (!firebaseGateway.getFreshIdToken) {
-        return null;
-      }
-      return firebaseGateway.getFreshIdToken(forceRefresh);
-    },
-
-    async signOutExternal(): Promise<void> {
-      await firebaseGateway.signOut();
-    },
-
-    async getMe(): Promise<AuthMeResponse> {
-      const data: unknown = await client.get('/api/v1/auth/me');
-      return AuthMeResponseSchema.parse(data);
-    },
-
-    async updateProfile(payload: UpdateProfileRequest): Promise<AuthMeResponse> {
-      const validated = UpdateProfileRequestSchema.parse(payload);
-      const data: unknown = await client.patch('/api/v1/auth/profile', validated);
-      return AuthMeResponseSchema.parse(data);
-    },
-
-    async getSettings(): Promise<UserSettings> {
-      const data: unknown = await client.get('/api/v1/auth/settings');
-      return UserSettingsSchema.parse(data);
-    },
-
-    async updateSettings(payload: UpdateSettingsRequest): Promise<UserSettings> {
-      const validated = UpdateSettingsRequestSchema.parse(payload);
-      const data: unknown = await client.patch('/api/v1/auth/settings', validated);
-      return UserSettingsSchema.parse(data);
-    },
-
-    async getToggles(): Promise<UserToggles> {
-      const data: unknown = await client.get('/api/v1/auth/toggles');
-      return UserTogglesSchema.parse(data);
-    },
-
-    async updateToggles(payload: UpdateTogglesRequest): Promise<UserToggles> {
-      const validated = UpdateTogglesRequestSchema.parse(payload);
-      const data: unknown = await client.put('/api/v1/auth/toggles', validated);
-      return UserTogglesSchema.parse(data);
-    },
-
-    async listApiKeys(): Promise<ApiKeysResponse> {
-      const data: unknown = await client.get('/api/v1/auth/api-keys');
-      return ApiKeysResponseSchema.parse(data);
-    },
-
-    async upsertApiKey(provider: ProviderId, payload: UpsertApiKeyRequest): Promise<ApiKeyStatus> {
-      const validated = UpsertApiKeyRequestSchema.parse(payload);
-      const data: unknown = await client.put(`/api/v1/auth/api-keys/${provider}`, validated);
-      return ApiKeyStatusSchema.parse(data);
-    },
-
-    async deleteApiKey(provider: ProviderId): Promise<void> {
-      await client.delete(`/api/v1/auth/api-keys/${provider}`);
-    },
-
-    async verifyApiKey(provider: ProviderId): Promise<VerifyApiKeyResponse> {
-      const data: unknown = await client.post(`/api/v1/auth/api-keys/${provider}/verify`, {});
-      return VerifyApiKeyResponseSchema.parse(data);
-    },
-  };
+  return new BackendAuthApi(client, firebaseGateway);
 }

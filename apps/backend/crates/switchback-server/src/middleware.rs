@@ -377,6 +377,17 @@ fn log_http_completion(ctx: &HttpLogContext<'_>) {
         ctx.duration_ms_f64,
     );
     if ctx.status.is_server_error() {
+        log_http_error(ctx, status_code, true);
+    } else if ctx.status.is_client_error() {
+        log_http_error(ctx, status_code, false);
+    } else {
+        log_http_success(ctx, status_code);
+    }
+}
+
+fn log_http_error(ctx: &HttpLogContext<'_>, status_code: u16, is_server: bool) {
+    let err_label = format!("HTTP {status_code}");
+    if is_server {
         tracing::error!(
             correlationId = %ctx.correlation_id,
             operation = %ctx.operation,
@@ -385,10 +396,10 @@ fn log_http_completion(ctx: &HttpLogContext<'_>) {
             durationMs = ctx.duration_ms,
             status = status_code,
             userId = ctx.user_id,
-            error = %format!("HTTP {status_code}"),
+            error = %err_label,
             "operation failed"
         );
-    } else if ctx.status.is_client_error() {
+    } else {
         tracing::warn!(
             correlationId = %ctx.correlation_id,
             operation = %ctx.operation,
@@ -397,21 +408,23 @@ fn log_http_completion(ctx: &HttpLogContext<'_>) {
             durationMs = ctx.duration_ms,
             status = status_code,
             userId = ctx.user_id,
-            error = %format!("HTTP {status_code}"),
+            error = %err_label,
             "operation failed"
         );
-    } else {
-        tracing::info!(
-            correlationId = %ctx.correlation_id,
-            operation = %ctx.operation,
-            traceId = %ctx.trace_ctx.trace_id,
-            spanId = %ctx.trace_ctx.span_id,
-            durationMs = ctx.duration_ms,
-            status = status_code,
-            userId = ctx.user_id,
-            "operation succeeded"
-        );
     }
+}
+
+fn log_http_success(ctx: &HttpLogContext<'_>, status_code: u16) {
+    tracing::info!(
+        correlationId = %ctx.correlation_id,
+        operation = %ctx.operation,
+        traceId = %ctx.trace_ctx.trace_id,
+        spanId = %ctx.trace_ctx.span_id,
+        durationMs = ctx.duration_ms,
+        status = status_code,
+        userId = ctx.user_id,
+        "operation succeeded"
+    );
 }
 
 fn sanitize_logged_path(path: &str) -> String {

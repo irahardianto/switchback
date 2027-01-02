@@ -26,6 +26,22 @@ pub struct FieldError {
     pub message: String,
 }
 
+impl FieldError {
+    /// Creates a new [`FieldError`] from string-like values.
+    #[must_use]
+    pub fn new(
+        field: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            field: field.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// RFC 7807 Problem Details payload returned for every `4xx` and `5xx` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct ProblemDetails {
@@ -119,6 +135,15 @@ impl AppError {
                 errors,
             },
         )
+    }
+
+    /// Constructs a single-field RFC 7807 validation error (`422`).
+    #[must_use]
+    pub fn validation_error(err: FieldError) -> Self {
+        Self::Validation {
+            detail: "One or more request fields failed validation.".to_owned(),
+            errors: vec![err],
+        }
     }
 
     /// Maps an [`AppError`] into `(status, type_urn, title, safe_detail, field_errors)`.
@@ -414,6 +439,65 @@ fn collect_list_errors(
     }
 }
 
+/// Generates a slice error enum with shared `Validation`, `NotFound`, `Storage`, and `Internal`
+/// variants plus one slice-specific `String` variant mapped into [`AppError`].
+macro_rules! define_slice_error {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident {
+            $(#[doc = $extra_doc:literal])*
+            #[error($extra_fmt:literal)]
+            $extra_variant:ident(String) => $app_variant:ident,
+        }
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Debug, thiserror::Error)]
+        pub enum $name {
+            /// A request field, header, or query parameter failed validation (`422`).
+            #[error("validation error on '{}': {}", .0.field, .0.message)]
+            Validation($crate::error::FieldError),
+            /// Requested resource was not found or belongs to another user (`404`).
+            #[error("not found: {0}")]
+            NotFound(String),
+            $(#[doc = $extra_doc])*
+            #[error($extra_fmt)]
+            $extra_variant(String),
+            /// Firestore or persistence failure.
+            #[error("storage error: {0}")]
+            Storage(#[from] $crate::firestore::FirestoreError),
+            /// Unexpected internal error.
+            #[error(transparent)]
+            Internal(#[from] anyhow::Error),
+        }
+
+        impl $name {
+            /// Builds a single-field validation error (`422`).
+            #[must_use]
+            pub fn validation(
+                field: impl Into<String>,
+                code: impl Into<String>,
+                message: impl Into<String>,
+            ) -> Self {
+                Self::Validation($crate::error::FieldError::new(field, code, message))
+            }
+        }
+
+        impl From<$name> for $crate::error::AppError {
+            fn from(err: $name) -> Self {
+                match err {
+                    $name::Validation(fe) => Self::validation_error(fe),
+                    $name::NotFound(msg) => Self::NotFound(msg),
+                    $name::$extra_variant(msg) => Self::$app_variant(msg),
+                    $name::Storage(e) => Self::Internal(anyhow::anyhow!("storage failure: {e}")),
+                    $name::Internal(e) => Self::Internal(e),
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use define_slice_error;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,3 +582,7 @@ mod tests {
         assert_eq!(wrong_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }
+
+#[cfg(test)]
+#[path = "error_test.rs"]
+mod extra_tests;

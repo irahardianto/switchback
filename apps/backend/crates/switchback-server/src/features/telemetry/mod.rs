@@ -21,7 +21,7 @@ pub use error::TelemetryError;
 pub use handler::TelemetryApiDoc;
 pub use repo::{
     ActivityCursor, ActivityMatchUpdate, ActivityPage, ActivityQueryFilter, DefaultUtcTzPort,
-    TelemetryRepo, TelemetryUserTzPort,
+    TelemetryRepo, TelemetryUserTzPort, UpdateWellnessReadinessInput,
 };
 pub use service::TelemetryService;
 

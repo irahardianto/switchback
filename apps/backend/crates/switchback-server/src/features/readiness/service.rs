@@ -456,19 +456,29 @@ mod tests {
         let no_prop = svc_noop
             .create_life_event(
                 &uid,
-                CreateLifeEventRequest {
-                    kind: "note".to_owned(),
-                    title: "Mild soreness".to_owned(),
-                    start_date: "2026-12-31".to_owned(),
-                    end_date: None,
-                    severity: "low".to_owned(),
-                    notes: None,
-                    evaluate_proposals: true,
-                },
+                sample_life_event_req("note", "Mild soreness", "2026-12-31", "low", true),
             )
             .await
             .unwrap();
         assert!(no_prop.proposal_id.is_none());
+    }
+
+    fn sample_life_event_req(
+        kind: &str,
+        title: &str,
+        start_date: &str,
+        severity: &str,
+        evaluate_proposals: bool,
+    ) -> CreateLifeEventRequest {
+        CreateLifeEventRequest {
+            kind: kind.to_owned(),
+            title: title.to_owned(),
+            start_date: start_date.to_owned(),
+            end_date: None,
+            severity: severity.to_owned(),
+            notes: None,
+            evaluate_proposals,
+        }
     }
 
     #[tokio::test]
@@ -485,15 +495,7 @@ mod tests {
         let created = service
             .create_life_event(
                 &uid,
-                CreateLifeEventRequest {
-                    kind: "travel".to_owned(),
-                    title: "Red-eye flight".to_owned(),
-                    start_date: "2027-01-02".to_owned(),
-                    end_date: None,
-                    severity: "moderate".to_owned(),
-                    notes: None,
-                    evaluate_proposals: false,
-                },
+                sample_life_event_req("travel", "Red-eye flight", "2027-01-02", "moderate", false),
             )
             .await
             .unwrap();

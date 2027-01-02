@@ -29,19 +29,11 @@ pub use service::ProposalsService;
 
 /// Registers `/proposals/**` routes (mounted under `/api/v1` in `router.rs`).
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/proposals", get(handler::list_proposals))
-        .route("/proposals/{proposal_id}", get(handler::get_proposal))
-        .route(
-            "/proposals/{proposal_id}/accept",
-            post(handler::accept_proposal),
-        )
-        .route(
-            "/proposals/{proposal_id}/dismiss",
-            post(handler::dismiss_proposal),
-        )
-        .route(
-            "/proposals/{proposal_id}/escalate",
-            post(handler::escalate_proposal),
-        )
+    let nested = Router::new()
+        .route("/", get(handler::list_proposals))
+        .route("/{proposal_id}", get(handler::get_proposal))
+        .route("/{proposal_id}/accept", post(handler::accept_proposal))
+        .route("/{proposal_id}/dismiss", post(handler::dismiss_proposal))
+        .route("/{proposal_id}/escalate", post(handler::escalate_proposal));
+    Router::new().nest("/proposals", nested)
 }

@@ -102,3 +102,22 @@ unsafe_code = "deny"
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
+# Structural lints at deny level — fail the build for any unattributed violation.
+# Why deny and not forbid: forbid conflicts with proc-macros (axum/utoipa/
+# validator/async_trait) that emit group-level #[allow(clippy::pedantic/
+# clippy::complexity)] in their macro expansions, causing E0453 workspace-wide.
+# Defense-in-depth: deny here + pre-commit structural guard (Layer 1 staged diff
+# + Layer 2 full-codebase scan) + git-workflow-principles.md --no-verify ban.
+# See rust-idioms/SKILL.md and code-idioms-and-conventions.md.
+too_many_lines = { level = "deny", priority = 1 }
+too_many_arguments = { level = "deny", priority = 1 }
+cognitive_complexity = { level = "deny", priority = 1 }
+type_complexity = { level = "deny", priority = 1 }
+struct_excessive_bools = { level = "deny", priority = 1 }
+large_enum_variant = { level = "deny", priority = 1 }
+# Hygiene lints — prevent debug leftovers and abrupt process exits in library/server code.
+dbg_macro = { level = "deny", priority = 1 }
+todo = { level = "deny", priority = 1 }
+unimplemented = { level = "deny", priority = 1 }
+print_stdout = { level = "deny", priority = 1 }
+exit = { level = "deny", priority = 1 }

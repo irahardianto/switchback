@@ -296,6 +296,19 @@ pub struct ActivitiesPageResponse {
     pub total_count: Option<u64>,
 }
 
+/// Average biometric and output metrics flattened into [`LapDto`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct LapMetricsDto {
+    /// Average heart rate (bpm).
+    pub avg_hr_bpm: Option<i64>,
+    /// Average power (watts).
+    pub avg_power_watts: Option<i64>,
+    /// Average pace (seconds per km).
+    pub avg_pace_sec_per_km: Option<f64>,
+    /// Average cadence (spm or rpm).
+    pub avg_cadence: Option<f64>,
+}
+
 /// Per-lap summary returned inside [`ActivityDetailResponse`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct LapDto {
@@ -307,14 +320,9 @@ pub struct LapDto {
     pub duration_sec: i64,
     /// Lap distance (meters).
     pub distance_m: Option<f64>,
-    /// Average heart rate (bpm).
-    pub avg_hr_bpm: Option<i64>,
-    /// Average power (watts).
-    pub avg_power_watts: Option<i64>,
-    /// Average pace (seconds per km).
-    pub avg_pace_sec_per_km: Option<f64>,
-    /// Average cadence (spm or rpm).
-    pub avg_cadence: Option<f64>,
+    /// Per-lap averages flattened at the top level for wire compatibility.
+    #[serde(flatten)]
+    pub metrics: LapMetricsDto,
 }
 
 impl From<&LapSummary> for LapDto {
@@ -324,10 +332,12 @@ impl From<&LapSummary> for LapDto {
             start_offset_sec: l.start_offset_sec,
             duration_sec: l.duration_sec,
             distance_m: l.distance_m,
-            avg_hr_bpm: l.avg_hr_bpm,
-            avg_power_watts: l.avg_power_w,
-            avg_pace_sec_per_km: l.avg_pace_sec_per_km,
-            avg_cadence: l.avg_cadence,
+            metrics: LapMetricsDto {
+                avg_hr_bpm: l.avg_hr_bpm,
+                avg_power_watts: l.avg_power_w,
+                avg_pace_sec_per_km: l.avg_pace_sec_per_km,
+                avg_cadence: l.avg_cadence,
+            },
         }
     }
 }
@@ -432,6 +442,17 @@ pub struct RunningBenchmarksDto {
     pub predictions: Vec<RacePredictionDto>,
 }
 
+impl From<switchback_engine::RacePrediction> for RacePredictionDto {
+    fn from(p: switchback_engine::RacePrediction) -> Self {
+        Self {
+            distance_label: p.distance_label,
+            distance_m: p.distance_m,
+            projected_time_sec: p.projected_time_sec,
+            pace_sec_per_km: p.pace_sec_per_km,
+        }
+    }
+}
+
 impl From<RunningBenchmarks> for RunningBenchmarksDto {
     fn from(r: RunningBenchmarks) -> Self {
         Self {
@@ -440,12 +461,7 @@ impl From<RunningBenchmarks> for RunningBenchmarksDto {
             predictions: r
                 .predictions
                 .into_iter()
-                .map(|p| RacePredictionDto {
-                    distance_label: p.distance_label,
-                    distance_m: p.distance_m,
-                    projected_time_sec: p.projected_time_sec,
-                    pace_sec_per_km: p.pace_sec_per_km,
-                })
+                .map(RacePredictionDto::from)
                 .collect(),
         }
     }
@@ -462,6 +478,17 @@ pub struct PowerCurvePointDto {
     pub watts: i64,
     /// Peak watts per kilogram when weight is known.
     pub w_per_kg: Option<f64>,
+}
+
+impl From<switchback_engine::PowerCurvePoint> for PowerCurvePointDto {
+    fn from(p: switchback_engine::PowerCurvePoint) -> Self {
+        Self {
+            duration_sec: p.duration_sec,
+            label: p.label,
+            watts: p.watts,
+            w_per_kg: p.w_per_kg,
+        }
+    }
 }
 
 /// Cycling benchmarks block returned by `GET /api/v1/telemetry/benchmarks`.
@@ -483,12 +510,7 @@ impl From<CyclingBenchmarks> for CyclingBenchmarksDto {
             power_curve: c
                 .power_curve
                 .into_iter()
-                .map(|p| PowerCurvePointDto {
-                    duration_sec: p.duration_sec,
-                    label: p.label,
-                    watts: p.watts,
-                    w_per_kg: p.w_per_kg,
-                })
+                .map(PowerCurvePointDto::from)
                 .collect(),
         }
     }

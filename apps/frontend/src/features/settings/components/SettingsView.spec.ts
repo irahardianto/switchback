@@ -194,4 +194,51 @@ describe('SettingsView', () => {
     await flushPromises();
     wrapper.unmount();
   });
+
+  it('should place Data & Sync as 2nd section, load coverage, and focus heading on #data-sync arrival', async () => {
+    const { DASHBOARD_API_KEY } = await import('@/features/dashboard');
+    const { createMockDashboardApi } = await import('@/features/dashboard/api/mock');
+    const scrollIntoView = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoView;
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/settings', component: SettingsView },
+        { path: '/readiness', component: { template: '<div />' } },
+        { path: '/coach', component: { template: '<div />' } },
+        { path: '/login', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/settings#data-sync');
+    await router.isReady();
+
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: {
+          [AUTH_API_KEY as symbol]: createMockAuthApi(),
+          [DASHBOARD_API_KEY as symbol]: createMockDashboardApi(),
+        },
+        stubs: {
+          AppShell: AppShellStub,
+          Teleport: true,
+        },
+      },
+    });
+    await useAuthStore().signInDev();
+    await flushPromises();
+
+    const navItems = wrapper.findAll('.sb-settings-nav__item').map((el) => el.text().trim());
+    expect(navItems[0]).toBe('Appearance');
+    expect(navItems[1]).toBe('Data & Sync');
+    expect(navItems[2]).toBe('Sync Schedule');
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(wrapper.find('#data-sync').classes()).toContain('sb-data-sync--highlighted');
+    expect(document.activeElement).toBe(wrapper.find('#data-sync h2').element);
+    wrapper.unmount();
+  });
 });

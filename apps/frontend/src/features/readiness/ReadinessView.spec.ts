@@ -13,6 +13,11 @@ import LifeEventsLogCard from './components/LifeEventsLogCard.vue';
 import ReadinessView from '@/views/ReadinessView.vue';
 
 vi.mock('vue-chartjs', () => ({
+  Bar: {
+    name: 'MockBar',
+    props: ['data', 'options'],
+    template: '<div class="mock-bar" />',
+  },
   Chart: {
     name: 'MockChart',
     props: ['data', 'options', 'type'],
@@ -25,7 +30,7 @@ vi.mock('vue-chartjs', () => ({
   },
 }));
 
-async function mountReadiness(api: ReadinessApi) {
+async function mountReadiness(api: ReadinessApi, initialPath = '/readiness') {
   const pinia = createPinia();
   setActivePinia(pinia);
   const router = createRouter({
@@ -42,10 +47,11 @@ async function mountReadiness(api: ReadinessApi) {
       { path: '/login', component: { template: '<div />' } },
     ],
   });
-  await router.push('/readiness');
+  await router.push(initialPath);
   await router.isReady();
 
   const wrapper = mount(ReadinessView, {
+    attachTo: document.body,
     global: {
       plugins: [pinia, router],
       provide: {
@@ -165,6 +171,53 @@ describe('ReadinessView', () => {
     modal.vm.$emit('update', 'evt-1', { title: 'Cold updated' });
     await flushPromises();
     expect(modal.props('serverError')).toBe('Update failed');
+
+    wrapper.unmount();
+  });
+
+  it('should switch to MoM & YoY tab via click and keyboard, step months, and switch year span', async () => {
+    const api = createMockReadinessApi();
+    const cmpSpy = vi.spyOn(api, 'getComparisons');
+    const wrapper = await mountReadiness(api, '/readiness?view=comparisons');
+
+    expect(cmpSpy).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Month-over-month momentum');
+    expect(wrapper.text()).toContain('Total Load & CTL');
+    expect(wrapper.text()).toContain('Multi-Year Comparison');
+    expect(wrapper.text()).toContain('Annual & Benchmark Summary');
+
+    // Month stepper moves back one month and re-enables Next month button
+    const prevBtn = wrapper.get('button[aria-label="Previous month"]');
+    const nextBtn = wrapper.get('button[aria-label="Next month"]');
+    expect(nextBtn.attributes('disabled')).toBeDefined();
+
+    await prevBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('Nov 2026');
+    expect(nextBtn.attributes('disabled')).toBeUndefined();
+
+    // Year span selector updates comparison years
+    const btn3y = wrapper.findAll('[role="radio"]').find((b) => b.text().trim() === '3y');
+    await btn3y?.trigger('click');
+    await flushPromises();
+    expect(btn3y?.attributes('aria-checked')).toBe('true');
+
+    // Keyboard navigation on tablist switches back to Recovery & Baselines and moves DOM focus
+    const tablist = wrapper.get('[role="tablist"]');
+    await tablist.trigger('keydown', { key: 'ArrowLeft' });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Physiological baselines');
+    expect(document.activeElement?.id).toBe('tab-recovery');
+
+    await tablist.trigger('keydown', { key: 'End' });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Total Load & CTL');
+    expect(document.activeElement?.id).toBe('tab-comparisons');
+
+    await tablist.trigger('keydown', { key: 'Home' });
+    await flushPromises();
+    expect(wrapper.text()).toContain('Physiological baselines');
+    expect(document.activeElement?.id).toBe('tab-recovery');
 
     wrapper.unmount();
   });

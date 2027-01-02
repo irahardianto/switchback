@@ -245,4 +245,24 @@ describe('createBackendReadinessApi', () => {
     await api.deleteLifeEvent('evt-010');
     expect(del).toHaveBeenCalledWith('/api/v1/readiness/life-events/evt-010');
   });
+
+  it('fetches and validates deterministic comparisons via Zod and rejects malformed payloads', async () => {
+    const { buildMockComparisonsResponse } = await import('./mockComparisons');
+    const sample = buildMockComparisonsResponse({ as_of_date: '2027-01-02', years: 3 });
+    const { client, get } = createStubClient();
+    get.mockResolvedValueOnce(sample).mockResolvedValueOnce({ as_of_date: '2027-01-02', years: 9 });
+
+    const api = createBackendReadinessApi(client);
+    const parsed = await api.getComparisons({
+      as_of_date: '2027-01-02',
+      years: 3,
+      sport: 'running',
+    });
+    expect(parsed.years).toBe(3);
+    expect(get).toHaveBeenCalledWith('/api/v1/telemetry/comparisons', {
+      query: { as_of_date: '2027-01-02', years: 3, sport: 'running' },
+    });
+
+    await expect(api.getComparisons({ years: 5 })).rejects.toThrow();
+  });
 });

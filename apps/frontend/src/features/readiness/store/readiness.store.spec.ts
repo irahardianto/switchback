@@ -186,4 +186,36 @@ describe('useReadinessStore', () => {
     await expect(store.deleteLifeEvent('evt-1')).rejects.toThrow('Delete failed');
     expect(store.errorLifeEvents).toBe('Delete failed');
   });
+
+  it('loads comparisons, steps reference month, switches year span with dedup, and handles error', async () => {
+    const mockApi = createMockReadinessApi();
+    const cmpSpy = vi.spyOn(mockApi, 'getComparisons');
+    const { store } = setupStore(mockApi);
+
+    const loaded = await store.loadComparisons();
+    expect(loaded?.years).toBe(5);
+    expect(store.comparisonsAsOfDate).toBe('2026-12-31');
+    expect(store.comparisons?.ytd.series).toHaveLength(5);
+
+    // Same year span skips redundant fetch
+    cmpSpy.mockClear();
+    await store.setComparisonsYears(5);
+    expect(cmpSpy).not.toHaveBeenCalled();
+
+    // Changing span triggers fetch
+    await store.setComparisonsYears(3);
+    expect(store.comparisons?.years).toBe(3);
+    expect(cmpSpy).toHaveBeenCalledWith({ years: 3, as_of_date: '2026-12-31' });
+
+    // Stepping month updates as_of_date
+    await store.setComparisonsAsOfDate('2026-11-30');
+    expect(store.comparisonsAsOfDate).toBe('2026-11-30');
+    expect(store.comparisons?.as_of_date).toBe('2026-11-30');
+
+    // Error handling isolates errorComparisons
+    cmpSpy.mockRejectedValueOnce(new Error('Comparisons unavailable'));
+    const failed = await store.loadComparisons();
+    expect(failed).toBeNull();
+    expect(store.errorComparisons).toBe('Comparisons unavailable');
+  });
 });

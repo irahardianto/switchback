@@ -16,7 +16,9 @@ import type {
   WellnessQueryParams,
   WellnessResponse,
 } from '../types';
+import type { ComparisonsQueryParams, TrainingComparisonsResponse } from '../comparisonsTypes';
 import type { ReadinessApi } from './index';
+import { buildMockComparisonsResponse } from './mockComparisons';
 
 const ANCHOR_DATE = '2026-12-31';
 const TOTAL_SEED_DAYS = 90;
@@ -427,6 +429,10 @@ class MockReadinessApi implements ReadinessApi {
         stress_avg: avg((i) => i.stress_avg),
       },
     });
+  }
+
+  getComparisons(params?: ComparisonsQueryParams): Promise<TrainingComparisonsResponse> {
+    return Promise.resolve(buildMockComparisonsResponse(params));
   }
 
   listLifeEvents(params?: ListLifeEventsParams): Promise<LifeEventListResponse> {

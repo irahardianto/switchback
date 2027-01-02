@@ -182,4 +182,124 @@ describe('Activities components', () => {
     expect(wrapper.find('table').exists()).toBe(true);
     expect(wrapper.text()).toContain('162');
   });
+
+  it('TelemetryStreamChart renders calm notice card when streams contain zero renderable channels', async () => {
+    const emptyStreams: ActivityStreamsResponse = {
+      activity_id: 'act-empty',
+      sample_count: 2,
+      original_sample_count: 120,
+      timestamps_sec: [0, 60],
+      heart_rate_bpm: [null, null],
+      power_watts: [null, null],
+      cadence: [null, null],
+      speed_mps: [null, null],
+      altitude_m: [null, null],
+      lat: [null, null],
+      lon: [null, null],
+      temperature_c: [null, null],
+    };
+
+    const wrapper = mount(TelemetryStreamChart, {
+      props: {
+        streams: emptyStreams,
+        sport: 'running',
+        allowUpload: true,
+      },
+    });
+
+    expect(wrapper.text()).toContain('no continuous telemetry channels');
+    expect(wrapper.find('[data-testid="mock-chart-line"]').exists()).toBe(false);
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Upload .fit file'))
+      ?.trigger('click');
+    expect(wrapper.emitted('uploadFit')).toHaveLength(1);
+  });
+
+  it('ActivityDetailHeader renders FIT Parsed, Loading FIT…, and Summary Only badges', async () => {
+    const { default: ActivityDetailHeader } = await import('./ActivityDetailHeader.vue');
+    const baseDetail = {
+      ...sampleActivity,
+      description: null,
+      laps: [],
+      hr_zone_seconds: null,
+      power_zone_seconds: null,
+      aerobic_te: null,
+      anaerobic_te: null,
+      raw_fit_available: false,
+      has_streams: false,
+      fit_parsed: false,
+      updated_at: '2026-12-29T15:00:00Z',
+    };
+
+    const summaryWrapper = mount(ActivityDetailHeader, {
+      props: { activity: baseDetail, fitFetchState: 'idle' },
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    });
+    expect(summaryWrapper.text()).toContain('Summary Only');
+
+    const loadingWrapper = mount(ActivityDetailHeader, {
+      props: { activity: baseDetail, fitFetchState: 'fetching' },
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    });
+    expect(loadingWrapper.text()).toContain('Loading FIT…');
+
+    const parsedWrapper = mount(ActivityDetailHeader, {
+      props: { activity: { ...baseDetail, fit_parsed: true, has_streams: true } },
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    });
+    expect(parsedWrapper.text()).toContain('FIT Parsed');
+  });
+
+  it('FitTelemetryStatusBanner renders fetching, rate_limited, unavailable, and idle states cleanly', async () => {
+    const { default: FitTelemetryStatusBanner } = await import('./FitTelemetryStatusBanner.vue');
+
+    const fetching = mount(FitTelemetryStatusBanner, {
+      props: { fitFetchState: 'fetching', providerLabel: 'Garmin' },
+    });
+    expect(fetching.text()).toContain('Fetching high-resolution FIT telemetry from Garmin');
+    expect(fetching.find('[role="status"]').attributes('aria-busy')).toBe('true');
+
+    const rl = mount(FitTelemetryStatusBanner, {
+      props: {
+        fitFetchState: 'rate_limited',
+        errorMessage: 'Too many requests.',
+        retryAfterSecs: 30,
+        canFetchFromProvider: true,
+      },
+    });
+    expect(rl.text()).toContain('Suggested wait: 30s');
+    await rl
+      .findAll('button')
+      .find((b) => b.text().includes('Fetch FIT Telemetry'))
+      ?.trigger('click');
+    expect(rl.emitted('fetchFit')).toHaveLength(1);
+
+    const idle = mount(FitTelemetryStatusBanner, {
+      props: { fitFetchState: 'idle', canFetchFromProvider: true },
+    });
+    await idle
+      .findAll('button')
+      .find((b) => b.text().includes('Upload .fit file'))
+      ?.trigger('click');
+    expect(idle.emitted('uploadFit')).toHaveLength(1);
+
+    const parsedNoChannels = mount(FitTelemetryStatusBanner, {
+      props: {
+        fitFetchState: 'idle',
+        canFetchFromProvider: false,
+        parsedNoChannels: true,
+      },
+    });
+    expect(parsedNoChannels.text()).toContain(
+      'FIT file parsed, but no continuous telemetry channels were recorded for this activity.',
+    );
+    expect(parsedNoChannels.text()).not.toContain('Fetch FIT Telemetry');
+    await parsedNoChannels
+      .findAll('button')
+      .find((b) => b.text().includes('Upload .fit file'))
+      ?.trigger('click');
+    expect(parsedNoChannels.emitted('uploadFit')).toHaveLength(1);
+  });
 });

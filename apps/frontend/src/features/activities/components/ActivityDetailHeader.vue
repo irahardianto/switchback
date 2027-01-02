@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { ArrowLeft, CheckCircle2, FileCheck2 } from 'lucide-vue-next';
+import { ArrowLeft, CheckCircle2, FileCheck2, FileClock } from 'lucide-vue-next';
 import { BaseBadge, BaseCard, MetricValue } from '@/components/ui';
 import { TermInfoPopover } from '@/features/glossary';
 import {
@@ -12,18 +12,21 @@ import {
   formatWatts,
 } from '@/lib/format';
 import type { UnitSystem } from '@/lib/format';
-import type { ActivityDetailResponse } from '../types';
+import { isActivityFitParsed } from '../types';
+import type { ActivityDetailResponse, FitFetchState } from '../types';
 import { formatActivityVolumeOrDistance, formatSubSport, getSportMeta } from './sportMeta';
 
 interface Props {
   activity: ActivityDetailResponse;
   units?: UnitSystem | undefined;
   timeZone?: string | undefined;
+  fitFetchState?: FitFetchState | undefined;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   units: 'metric',
   timeZone: undefined,
+  fitFetchState: 'idle',
 });
 
 const sportMeta = computed(() => getSportMeta(props.activity.sport));
@@ -153,6 +156,20 @@ const cadenceMetric = computed(() => {
 const sourceLabel = computed(() =>
   props.activity.source === 'fit_upload' ? 'FIT Upload' : 'Garmin Personal API',
 );
+
+const fitBadge = computed<{
+  tone: 'info' | 'neutral';
+  label: string;
+  kind: 'parsed' | 'loading' | 'summary';
+}>(() => {
+  if (isActivityFitParsed(props.activity)) {
+    return { tone: 'info', label: 'FIT Parsed', kind: 'parsed' };
+  }
+  if (props.fitFetchState === 'fetching') {
+    return { tone: 'info', label: 'Loading FIT…', kind: 'loading' };
+  }
+  return { tone: 'neutral', label: 'Summary Only', kind: 'summary' };
+});
 </script>
 
 <template>
@@ -176,9 +193,15 @@ const sourceLabel = computed(() =>
             <span>Matched to Plan</span>
           </BaseBadge>
 
-          <BaseBadge v-if="activity.raw_fit_available || activity.has_streams" tone="info">
-            <FileCheck2 :size="11" aria-hidden="true" />
-            <span>FIT Parsed</span>
+          <BaseBadge :tone="fitBadge.tone">
+            <FileCheck2 v-if="fitBadge.kind === 'parsed'" :size="11" aria-hidden="true" />
+            <span
+              v-else-if="fitBadge.kind === 'loading'"
+              class="spinner sb-act-detail-hdr__badge-spinner"
+              aria-hidden="true"
+            />
+            <FileClock v-else :size="11" aria-hidden="true" />
+            <span>{{ fitBadge.label }}</span>
           </BaseBadge>
 
           <BaseBadge tone="neutral">{{ sourceLabel }}</BaseBadge>
@@ -313,6 +336,12 @@ const sourceLabel = computed(() =>
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+}
+
+.sb-act-detail-hdr__badge-spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
 }
 
 .sb-act-detail-hdr__title {

@@ -168,6 +168,7 @@ onMounted(() => {
 
         <SyncNowControl
           :sync-status="dashboardStore.syncStatus"
+          :backfill="dashboardStore.backfillState"
           :syncing="dashboardStore.syncing"
           :cooldown-secs="dashboardStore.syncCooldownSecs"
           :error="dashboardStore.syncError"
@@ -178,7 +179,7 @@ onMounted(() => {
       <BaseCard v-if="showGlobalEmpty">
         <BaseEmptyState
           title="No telemetry synced yet"
-          description="Connect your Garmin Personal API token in Settings or trigger your first Sync Now to populate readiness, plans, and trends."
+          description="Connect Garmin in Settings to start with a 42-day sync (expandable up to 5 years anytime), or run your first Sync Now."
         >
           <template #action>
             <BaseButton variant="primary" :loading="dashboardStore.syncing" @click="handleSync">
@@ -187,7 +188,7 @@ onMounted(() => {
               </template>
               Sync Now
             </BaseButton>
-            <BaseButton variant="secondary" @click="router.push('/settings')">
+            <BaseButton variant="secondary" @click="router.push('/settings#data-sync')">
               Configure Garmin in Settings
             </BaseButton>
           </template>

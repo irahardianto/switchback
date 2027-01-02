@@ -27,9 +27,11 @@ describe('Dashboard components', () => {
   it('renders SyncNowControl and displays rate-limit cooldown state', async () => {
     const api = createMockDashboardApi();
     const syncStatus = await api.getSyncStatus();
+    const router = createTestRouter();
 
     const wrapper = mount(SyncNowControl, {
       props: { syncStatus, cooldownSecs: 45, error: 'Sync rate limit reached. Try again in 45s.' },
+      global: { plugins: [router] },
     });
 
     const btn = wrapper.get('button');
@@ -37,9 +39,44 @@ describe('Dashboard components', () => {
     expect(btn.text()).toContain('Wait 45s');
     expect(wrapper.text()).toContain('Sync rate limit reached');
 
-    const activeWrapper = mount(SyncNowControl, { props: { syncStatus } });
+    const activeWrapper = mount(SyncNowControl, {
+      props: { syncStatus },
+      global: { plugins: [router] },
+    });
     await activeWrapper.get('button').trigger('click');
     expect(activeWrapper.emitted('sync')).toHaveLength(1);
+
+    const pausedBackfill = {
+      horizon_days: 1095 as const,
+      status: 'paused' as const,
+      backfill_target_date: '2024-01-01',
+      backfill_cursor_date: '2025-04-30',
+      background_assist: true,
+      chunks_completed: 6,
+      chunks_total: 18,
+      activities_imported: 412,
+      wellness_days_imported: 780,
+      earliest_synced_date: '2025-05-01',
+      updated_at: '2027-01-02T00:00:00Z',
+    };
+    const pausedWrapper = mount(SyncNowControl, {
+      props: { syncStatus, backfill: pausedBackfill },
+      global: { plugins: [router] },
+    });
+    expect(pausedWrapper.text()).toContain('Import paused (6/18)');
+    expect(pausedWrapper.find('a[href="/settings#data-sync"]').exists()).toBe(true);
+
+    const runningWrapper = mount(SyncNowControl, {
+      props: { syncStatus, backfill: { ...pausedBackfill, status: 'in_progress' } },
+      global: { plugins: [router] },
+    });
+    expect(runningWrapper.text()).toContain('Syncing history (6/18)');
+
+    const compactWrapper = mount(SyncNowControl, {
+      props: { syncStatus, backfill: pausedBackfill, compact: true },
+      global: { plugins: [router] },
+    });
+    expect(compactWrapper.find('.sb-sync-backfill-pill').exists()).toBe(false);
   });
 
   it('renders ProactiveProposalBanner diff and emits accept, dismiss, and discuss hooks', async () => {

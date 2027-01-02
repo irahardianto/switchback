@@ -36,7 +36,7 @@ function createStubClient() {
       options !== undefined ? openStream(path, body, options) : openStream(path, body),
   };
 
-  return { client, get, postForm };
+  return { client, get, post, postForm };
 }
 
 const sampleDetail = {
@@ -137,5 +137,19 @@ describe('createBackendActivitiesApi', () => {
     expect(path).toBe('/api/v1/telemetry/activities/upload-fit');
     expect(formData).toBeInstanceOf(FormData);
     expect((formData as FormData).get('name')).toBe('Mesa Threshold');
+  });
+
+  it('posts empty body to parse-fit endpoint and parses fit_parsed response', async () => {
+    const { client, post } = createStubClient();
+    post.mockResolvedValue({ ...sampleDetail, fit_parsed: true });
+    const api = createBackendActivitiesApi(client);
+
+    const parsed = await api.parseActivityFit('act/123');
+
+    expect(parsed.fit_parsed).toBe(true);
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/telemetry/activities/act%2F123/parse-fit',
+      undefined,
+    );
   });
 });

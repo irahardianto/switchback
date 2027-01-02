@@ -12,7 +12,7 @@ import {
 } from 'chart.js';
 import type { ChartData, ChartOptions } from 'chart.js';
 import { Line } from 'vue-chartjs';
-import { Table } from 'lucide-vue-next';
+import { Info, Table, Upload } from 'lucide-vue-next';
 import { BaseButton, BaseCard } from '@/components/ui';
 import { useTheme } from '@/composables/useTheme';
 import { formatDuration } from '@/lib/format';
@@ -23,11 +23,17 @@ interface Props {
   streams: ActivityStreamsResponse;
   sport: ActivitySport;
   units?: UnitSystem | undefined;
+  allowUpload?: boolean | undefined;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   units: 'metric',
+  allowUpload: false,
 });
+
+const emit = defineEmits<{
+  uploadFit: [];
+}>();
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Tooltip, Legend, Filler);
 
@@ -317,7 +323,23 @@ const tableRows = computed<StreamTableRow[]>(() => {
 </script>
 
 <template>
-  <BaseCard>
+  <BaseCard v-if="channels.length === 0" variant="subtle" padding="sm">
+    <div class="sb-streams-empty">
+      <Info :size="16" class="sb-streams-empty__icon" aria-hidden="true" />
+      <p class="sb-streams-empty__text">
+        FIT file parsed, but no continuous telemetry channels (HR, power, speed, elevation, or
+        cadence) were recorded for this activity.
+      </p>
+      <BaseButton v-if="allowUpload" variant="secondary" size="sm" @click="emit('uploadFit')">
+        <template #leading>
+          <Upload :size="14" aria-hidden="true" />
+        </template>
+        Upload .fit file
+      </BaseButton>
+    </div>
+  </BaseCard>
+
+  <BaseCard v-else>
     <template #header>
       <div class="sb-streams-hdr">
         <div>
@@ -400,6 +422,27 @@ const tableRows = computed<StreamTableRow[]>(() => {
 </template>
 
 <style scoped>
+.sb-streams-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.sb-streams-empty__icon {
+  color: var(--signal-info);
+  flex-shrink: 0;
+}
+
+.sb-streams-empty__text {
+  flex: 1;
+  min-width: 200px;
+  margin: 0;
+  font-size: var(--text-body-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 .sb-streams-hdr {
   display: flex;
   flex-wrap: wrap;

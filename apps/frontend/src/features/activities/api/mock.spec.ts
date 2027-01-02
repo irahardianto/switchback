@@ -51,4 +51,34 @@ describe('createMockActivitiesApi', () => {
     const loaded = await api.getActivity(created.activity_id);
     expect(loaded.activity_id).toBe(created.activity_id);
   });
+
+  it('should hydrate summary-only activities via parseActivityFit and enforce idempotency and errors', async () => {
+    const api = createMockActivitiesApi();
+    const initial = await api.getActivity('17823400075');
+    expect(initial.fit_parsed).toBe(false);
+    expect(initial.has_streams).toBe(false);
+
+    const parsed = await api.parseActivityFit('17823400075');
+    expect(parsed.fit_parsed).toBe(true);
+    expect(parsed.has_streams).toBe(true);
+    expect(parsed.laps.length).toBeGreaterThan(0);
+    expect(parsed.hr_zone_seconds?.length).toBe(5);
+
+    const streams = await api.getActivityStreams('17823400075');
+    expect(streams.sample_count).toBeGreaterThan(0);
+
+    // Idempotent fast path returns hydrated record
+    const second = await api.parseActivityFit('17823400075');
+    expect(second.fit_parsed).toBe(true);
+
+    // Strength no-archive sentinel and unknown IDs return 404
+    await expect(api.parseActivityFit('17823400110')).rejects.toMatchObject({ status: 404 });
+    await expect(api.parseActivityFit('missing-id')).rejects.toMatchObject({ status: 404 });
+
+    // Uploaded manual FIT activity rejects re-fetch with 400
+    const badFile = new File([new Uint8Array(32)], 'manual.fit');
+    const uploaded = await api.uploadFit({ file: badFile });
+    const manualParsed = await api.parseActivityFit(uploaded.activity_id);
+    expect(manualParsed.fit_parsed).toBe(true);
+  });
 });

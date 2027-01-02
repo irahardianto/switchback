@@ -60,6 +60,14 @@ class BackendActivitiesApi implements ActivitiesApi {
     return ActivityStreamsResponseSchema.parse(data);
   }
 
+  async parseActivityFit(activityId: string): Promise<ActivityDetailResponse> {
+    const encodedId = encodeURIComponent(activityId);
+    const data: unknown = await this.client.post(
+      `/api/v1/telemetry/activities/${encodedId}/parse-fit`,
+    );
+    return ActivityDetailResponseSchema.parse(data);
+  }
+
   async uploadFit(payload: UploadFitParams): Promise<ActivityDetailResponse> {
     const validationError = validateFitFile(payload.file);
     if (validationError) {

@@ -12,14 +12,16 @@ import type {
   WellnessQueryParams,
   WellnessResponse,
 } from '../types';
+import type { ComparisonsQueryParams, TrainingComparisonsResponse } from '../comparisonsTypes';
 import { createBackendReadinessApi } from './backend';
 import { createMockReadinessApi } from './mock';
 
-/** Abstract readiness, physiological trends, wellness, and life-event CRUD contract. */
+/** Abstract readiness, physiological trends, wellness, comparisons, and life-event CRUD contract. */
 export interface ReadinessApi {
   getOverview(date?: string): Promise<ReadinessOverview>;
   getTrends(days?: number): Promise<ReadinessTrendsResponse>;
   getWellness(params?: WellnessQueryParams): Promise<WellnessResponse>;
+  getComparisons(params?: ComparisonsQueryParams): Promise<TrainingComparisonsResponse>;
   listLifeEvents(params?: ListLifeEventsParams): Promise<LifeEventListResponse>;
   createLifeEvent(payload: CreateLifeEventRequest): Promise<CreateLifeEventResponse>;
   updateLifeEvent(eventId: string, payload: UpdateLifeEventRequest): Promise<LifeEvent>;

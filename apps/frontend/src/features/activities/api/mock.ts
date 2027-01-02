@@ -1,6 +1,6 @@
 import { ApiProblemError } from '@/lib/apiClient';
 import { toActivitySummary } from '../summary';
-import { validateFitFile } from '../types';
+import { isActivityFitParsed, validateFitFile } from '../types';
 import type {
   ActivityDetailResponse,
   ActivityStreamsResponse,
@@ -13,6 +13,7 @@ import type { ActivitiesApi } from './index';
 import {
   createSeedRecords,
   createUploadedActivityRecord,
+  hydrateMockFitEnrichment,
   type SeedActivityRecord,
 } from './mockFixtures';
 
@@ -142,6 +143,38 @@ class MockActivitiesApi implements ActivitiesApi {
     }
     const maxPoints = params.downsample_max_points ?? 500;
     return Promise.resolve(downsampleStreams(structuredClone(found.streams), maxPoints));
+  }
+
+  parseActivityFit(activityId: string): Promise<ActivityDetailResponse> {
+    const idx = this.records.findIndex((entry) => entry.detail.activity_id === activityId);
+    const found = idx >= 0 ? this.records[idx] : undefined;
+    if (!found || activityId === '17823400110') {
+      return Promise.reject(
+        createNotFoundError(
+          `No FIT archive is available from Garmin for activity ${activityId}.`,
+          `/api/v1/telemetry/activities/${activityId}/parse-fit`,
+          'mock-parse-fit-404',
+        ),
+      );
+    }
+    if (isActivityFitParsed(found.detail)) {
+      return Promise.resolve(structuredClone(found.detail));
+    }
+    if (found.detail.source === 'manual' || found.detail.source === 'fit_upload') {
+      return Promise.reject(
+        new ApiProblemError({
+          status: 400,
+          problemType: 'urn:switchback:problem:bad-request',
+          title: 'Bad Request',
+          detail: 'Manual FIT uploads cannot be re-fetched from a health provider.',
+          instance: `/api/v1/telemetry/activities/${activityId}/parse-fit`,
+          correlationId: 'mock-parse-fit-400',
+        }),
+      );
+    }
+    const hydrated = hydrateMockFitEnrichment(found.detail);
+    this.records[idx] = hydrated;
+    return Promise.resolve(structuredClone(hydrated.detail));
   }
 
   uploadFit(payload: UploadFitParams): Promise<ActivityDetailResponse> {

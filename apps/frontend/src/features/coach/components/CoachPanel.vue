@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, useTemplateRef, watch } from 'vue';
+import { computed, inject, nextTick, onMounted, useTemplateRef, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { AlertCircle, Maximize2, MessageSquarePlus, RefreshCw } from 'lucide-vue-next';
 import { RouterLink } from 'vue-router';
 import { BaseButton, SkeletonLoader } from '@/components/ui';
 import { SwitchbackLogo } from '@/components/layout';
 import { useToast } from '@/composables/useToast';
+import { DASHBOARD_API_KEY, useDashboardStore } from '@/features/dashboard';
 import { useCoachStore } from '../store/coach.store';
 import CoachComposer from './CoachComposer.vue';
+import CoachHistoryChip from './CoachHistoryChip.vue';
+import { buildCoachQuickPrompts } from './coachHistoryHelpers';
 import CoachMessageBubble from './CoachMessageBubble.vue';
 
 interface Props {
@@ -20,8 +23,14 @@ const props = withDefaults(defineProps<Props>(), {
   autofocus: false,
 });
 
+const emit = defineEmits<{
+  close: [];
+}>();
+
 const store = useCoachStore();
 const toast = useToast();
+const hasDashboardApi = inject(DASHBOARD_API_KEY, null) !== null;
+const dashboardStore = hasDashboardApi ? useDashboardStore() : null;
 
 const {
   conversations,
@@ -50,6 +59,15 @@ const composerDraft = computed({
 });
 
 const isEmptyThread = computed(() => !loadingThread.value && messages.value.length === 0);
+const historyCoverage = computed(() => dashboardStore?.historyCoverage ?? null);
+const backfillState = computed(() => dashboardStore?.backfillState ?? null);
+const syncStatus = computed(() => dashboardStore?.syncStatus ?? null);
+const quickPrompts = computed(() =>
+  buildCoachQuickPrompts(historyCoverage.value?.years_covered.length ?? 0),
+);
+const showActiveHistoryStrip = computed(
+  () => dashboardStore !== null && !loadingThread.value && !isEmptyThread.value,
+);
 
 function isNearBottom(): boolean {
   const el = scrollEl.value;
@@ -86,7 +104,18 @@ watch(
   },
 );
 
+function ensureHistoryContext(): void {
+  if (!dashboardStore) return;
+  if (!dashboardStore.syncStatus && !dashboardStore.loadingSync) {
+    void dashboardStore.loadSyncStatus();
+  }
+  if (!dashboardStore.historyCoverage && !dashboardStore.loadingCoverage) {
+    void dashboardStore.loadHistoryCoverage();
+  }
+}
+
 onMounted(async () => {
+  ensureHistoryContext();
   if (conversations.value.length === 0 && !loadingList.value) {
     await store.loadConversations();
   }
@@ -172,6 +201,16 @@ function handleNewChat(): void {
       </div>
     </header>
 
+    <div v-if="showActiveHistoryStrip" class="sb-coach-panel__history-strip">
+      <CoachHistoryChip
+        :coverage="historyCoverage"
+        :backfill="backfillState"
+        :sync-status="syncStatus"
+        :compact-drawer="compact"
+        @close="emit('close')"
+      />
+    </div>
+
     <div ref="threadScroll" class="sb-coach-panel__scroll">
       <div :class="['sb-coach-panel__inner', { 'sb-coach-panel__inner--full': !compact }]">
         <div v-if="loadingThread" class="sb-coach-panel__loading">
@@ -186,6 +225,15 @@ function handleNewChat(): void {
             Ask about today’s readiness score, HRV trends, multi-plan adjustments, or targeted
             mobility and form cues.
           </p>
+          <div v-if="dashboardStore" class="sb-coach-panel__welcome-chip">
+            <CoachHistoryChip
+              :coverage="historyCoverage"
+              :backfill="backfillState"
+              :sync-status="syncStatus"
+              :compact-drawer="compact"
+              @close="emit('close')"
+            />
+          </div>
         </div>
 
         <div
@@ -232,6 +280,7 @@ function handleNewChat(): void {
         v-model="composerDraft"
         :streaming="streaming"
         :show-quick-prompts="isEmptyThread"
+        :quick-prompts="quickPrompts"
         :safe-bottom="compact"
         @send="handleSend"
         @stop="store.stopGenerating()"
@@ -298,6 +347,19 @@ function handleNewChat(): void {
 .sb-coach-panel__expand-link:hover {
   background-color: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.sb-coach-panel__history-strip {
+  display: flex;
+  justify-content: flex-start;
+  padding: var(--space-1-5) var(--space-3-5);
+  border-bottom: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.sb-coach-panel__welcome-chip {
+  margin-top: var(--space-1);
 }
 
 .sb-coach-panel__scroll {

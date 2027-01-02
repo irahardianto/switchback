@@ -33,6 +33,67 @@ export const SyncJobSummarySchema = z.object({
 });
 export type SyncJobSummary = z.infer<typeof SyncJobSummarySchema>;
 
+/** Canonical lookback horizon presets (inclusive days) for historical backfill. */
+export const BackfillHorizonSchema = z.union([
+  z.literal(42),
+  z.literal(90),
+  z.literal(365),
+  z.literal(1095),
+  z.literal(1825),
+]);
+export type BackfillHorizon = z.infer<typeof BackfillHorizonSchema>;
+
+/** Lifecycle status of an athlete's optional progressive multi-year backfill. */
+export const BackfillStatusSchema = z.enum([
+  'idle',
+  'in_progress',
+  'paused',
+  'completed',
+  'cancelled',
+]);
+export type BackfillStatus = z.infer<typeof BackfillStatusSchema>;
+
+/** Progressive multi-year backfill progress persisted on `/users/{uid}`. */
+export const BackfillStateSchema = z.object({
+  horizon_days: BackfillHorizonSchema,
+  status: BackfillStatusSchema,
+  backfill_target_date: z.string().min(1),
+  backfill_cursor_date: z.string().nullable(),
+  background_assist: z.boolean(),
+  chunks_completed: z.number().int().nonnegative(),
+  chunks_total: z.number().int().nonnegative(),
+  activities_imported: z.number().int().nonnegative(),
+  wellness_days_imported: z.number().int().nonnegative(),
+  earliest_synced_date: z.string().nullable(),
+  updated_at: z.string().min(1),
+});
+export type BackfillState = z.infer<typeof BackfillStateSchema>;
+
+/** Coverage metadata extracted from `GET /api/v1/telemetry/comparisons?years=5`. */
+export const HistoryCoverageSchema = z.object({
+  earliest_activity_date: z.string().nullable(),
+  earliest_wellness_date: z.string().nullable(),
+  total_activities: z.number().int().nonnegative(),
+  total_wellness_days: z.number().int().nonnegative(),
+  years_covered: z.array(z.number().int()),
+});
+export type HistoryCoverage = z.infer<typeof HistoryCoverageSchema>;
+
+/** Request payload for `POST /api/v1/sync/backfill`. */
+export interface ConfigureBackfillPayload {
+  readonly horizon_days: BackfillHorizon;
+  readonly background_assist?: boolean | undefined;
+}
+
+/** Allowed lifecycle actions for `PATCH /api/v1/sync/backfill`. */
+export type BackfillAction = 'pause' | 'resume' | 'cancel';
+
+/** Request payload for `PATCH /api/v1/sync/backfill`. */
+export interface UpdateBackfillPayload {
+  readonly action?: BackfillAction | undefined;
+  readonly background_assist?: boolean | undefined;
+}
+
 /** Current provider sync status (`GET /api/v1/sync/status`). */
 export const SyncStatusResponseSchema = z.object({
   is_running: z.boolean(),
@@ -45,6 +106,7 @@ export const SyncStatusResponseSchema = z.object({
   next_morning_sync_at: z.string().nullable(),
   next_evening_sync_at: z.string().nullable(),
   timezone: z.string().min(1),
+  backfill: BackfillStateSchema.nullable().optional(),
 });
 export type SyncStatusResponse = z.infer<typeof SyncStatusResponseSchema>;
 
@@ -80,10 +142,13 @@ export const SyncJobResponseSchema = z.object({
 });
 export type SyncJobResponse = z.infer<typeof SyncJobResponseSchema>;
 
-/** Optional payload for manual sync trigger (`POST /api/v1/sync`). */
+/** Optional payload for manual or historical chunk sync trigger (`POST /api/v1/sync`). */
 export interface TriggerSyncRequest {
+  readonly start_date?: string | undefined;
+  readonly end_date?: string | undefined;
   readonly backfill_days?: number | undefined;
   readonly include_fit_streams?: boolean | undefined;
+  readonly historical_backfill?: boolean | undefined;
 }
 
 /** Plan priority tier in Switchback multi-plan hierarchy. */

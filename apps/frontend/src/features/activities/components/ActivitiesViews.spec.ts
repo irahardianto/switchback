@@ -105,10 +105,11 @@ describe('Activities views', () => {
     expect(wrapper.text()).toContain('Time in Zones');
     expect(wrapper.text()).toContain('Laps & Splits');
 
-    // Strength activity without high-res stream data shows crisp inline notice
+    // Strength activity without FIT archive shows calm unavailable notice with upload fallback
     const noStreamWrapper = mountActivityDetailView('17823400110');
     await flushPromises();
-    expect(noStreamWrapper.text()).toContain("High-resolution stream data isn't available");
+    expect(noStreamWrapper.text()).toContain('No FIT archive is available from Garmin');
+    expect(noStreamWrapper.text()).toContain('Upload .fit file');
 
     // Non-existent activity shows 404 recovery empty state
     const notFoundWrapper = mountActivityDetailView('unknown-id-404');
@@ -199,5 +200,48 @@ describe('Activities views', () => {
     await flushPromises();
     expect(streamWrapper.text()).toContain('Telemetry Streams');
     streamWrapper.unmount();
+  });
+
+  it('ActivityDetailView auto-fetches lazy FIT, shows retry banner on error, and mounts FitUploadModal', async () => {
+    const api = createMockActivitiesApi();
+    const origParse = api.parseActivityFit.bind(api);
+    vi.spyOn(api, 'parseActivityFit')
+      .mockRejectedValueOnce(new Error('Provider temporarily unavailable'))
+      .mockImplementation((id) => origParse(id));
+
+    const wrapper = mountActivityDetailView('17823400075', api);
+    await flushPromises();
+
+    // Summary KPIs stay readable above the caution retry banner
+    expect(wrapper.text()).toContain('Cherry Creek Steady Progression');
+    expect(wrapper.text()).toContain("Couldn't fetch FIT telemetry");
+    expect(wrapper.text()).toContain('Provider temporarily unavailable');
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Fetch FIT Telemetry'))
+      ?.trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('FIT Parsed');
+    expect(wrapper.text()).toContain('Telemetry Streams');
+
+    // Open FitUploadModal via Upload .fit file on a summary-only unavailable session
+    const uploadWrapper = mountActivityDetailView('17823400110', api);
+    await flushPromises();
+    await uploadWrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Upload .fit file'))
+      ?.trigger('click');
+    await flushPromises();
+    const modal = uploadWrapper.findComponent(FitUploadModal);
+    expect(modal.props('modelValue')).toBe(true);
+    const fitFile = new File([new Uint8Array(64)], 'strength.fit', {
+      type: 'application/octet-stream',
+    });
+    modal.vm.$emit('upload', { file: fitFile, name: 'Uploaded Strength FIT' });
+    await flushPromises();
+
+    uploadWrapper.unmount();
+    wrapper.unmount();
   });
 });

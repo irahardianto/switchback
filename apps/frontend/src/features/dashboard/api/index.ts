@@ -9,7 +9,10 @@ import type {
 import type {
   AcceptProposalResponse,
   ActivitiesListResponse,
+  BackfillState,
+  ConfigureBackfillPayload,
   EscalateProposalResponse,
+  HistoryCoverage,
   PlanBenchmarksResponse,
   PlansListResponse,
   Proposal,
@@ -18,6 +21,7 @@ import type {
   SyncStatusResponse,
   TriggerSyncRequest,
   UnifiedScheduleResponse,
+  UpdateBackfillPayload,
 } from '../types';
 import { createBackendDashboardApi } from './backend';
 import { createMockDashboardApi } from './mock';
@@ -40,6 +44,9 @@ export interface DashboardApi {
   listRecentActivities(limit?: number): Promise<ActivitiesListResponse>;
   getSyncStatus(): Promise<SyncStatusResponse>;
   triggerSync(payload?: TriggerSyncRequest): Promise<SyncJobResponse>;
+  configureBackfill(payload: ConfigureBackfillPayload): Promise<BackfillState>;
+  updateBackfill(payload: UpdateBackfillPayload): Promise<BackfillState>;
+  getHistoryCoverage(): Promise<HistoryCoverage | null>;
 }
 
 /** Vue dependency injection key for `DashboardApi`. */

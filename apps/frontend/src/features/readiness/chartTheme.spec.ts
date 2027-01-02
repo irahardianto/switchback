@@ -31,7 +31,17 @@ function createMockCanvasContext() {
 describe('chartTheme', () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    document.documentElement.style.removeProperty('--series-ctl');
+    for (const token of [
+      '--series-ctl',
+      '--brand-primary',
+      '--series-run',
+      '--series-bike',
+      '--series-swim',
+      '--series-strength',
+      '--series-other',
+    ]) {
+      document.documentElement.style.removeProperty(token);
+    }
   });
 
   it('should detect reduced motion preference via matchMedia', () => {
@@ -54,8 +64,20 @@ describe('chartTheme', () => {
 
   it('should read CSS variables with sensible fallbacks', () => {
     document.documentElement.style.setProperty('--series-ctl', '#123456');
+    document.documentElement.style.setProperty('--brand-primary', '#112233');
+    document.documentElement.style.setProperty('--series-run', '#223344');
+    document.documentElement.style.setProperty('--series-bike', '#334455');
+    document.documentElement.style.setProperty('--series-swim', '#445566');
+    document.documentElement.style.setProperty('--series-strength', '#556677');
+    document.documentElement.style.setProperty('--series-other', '#667788');
     const palette = readChartThemePalette();
     expect(palette.seriesCtl).toBe('#123456');
+    expect(palette.brandPrimary).toBe('#112233');
+    expect(palette.seriesRun).toBe('#223344');
+    expect(palette.seriesBike).toBe('#334455');
+    expect(palette.seriesSwim).toBe('#445566');
+    expect(palette.seriesStrength).toBe('#556677');
+    expect(palette.seriesOther).toBe('#667788');
     expect(palette.textPrimary.length).toBeGreaterThan(0);
 
     const base = buildBaseTooltipAndScales(palette);

@@ -10,6 +10,12 @@ export interface ChartThemePalette {
   readonly borderStrong: string;
   readonly chartGrid: string;
   readonly chartAxisLine: string;
+  readonly brandPrimary: string;
+  readonly seriesRun: string;
+  readonly seriesBike: string;
+  readonly seriesSwim: string;
+  readonly seriesStrength: string;
+  readonly seriesOther: string;
   readonly seriesCtl: string;
   readonly seriesAtl: string;
   readonly seriesTsb: string;
@@ -65,6 +71,12 @@ export function readChartThemePalette(_isDark?: boolean): ChartThemePalette {
     borderStrong: readCssVar(styles, '--border-strong', '#cbd1d8'),
     chartGrid: readCssVar(styles, '--chart-grid', '#eceae4'),
     chartAxisLine: readCssVar(styles, '--chart-axis-line', '#d5d9df'),
+    brandPrimary: readCssVar(styles, '--brand-primary', '#1f5e4b'),
+    seriesRun: readCssVar(styles, '--series-run', '#1f5e4b'),
+    seriesBike: readCssVar(styles, '--series-bike', '#2b628a'),
+    seriesSwim: readCssVar(styles, '--series-swim', '#1b7a8c'),
+    seriesStrength: readCssVar(styles, '--series-strength', '#6b584a'),
+    seriesOther: readCssVar(styles, '--series-other', '#636d76'),
     seriesCtl: readCssVar(styles, '--series-ctl', '#1f5e4b'),
     seriesAtl: readCssVar(styles, '--series-atl', '#c97a16'),
     seriesTsb: readCssVar(styles, '--series-tsb', '#4a6fa5'),

@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { ApiProblemError } from '@/lib/apiClient';
 import type { ApiClient, QueryParams } from '@/lib/apiClient';
 import {
   ReadinessOverviewSchema,
@@ -13,7 +15,10 @@ import type {
 import type {
   AcceptProposalResponse,
   ActivitiesListResponse,
+  BackfillState,
+  ConfigureBackfillPayload,
   EscalateProposalResponse,
+  HistoryCoverage,
   PlanBenchmarksResponse,
   PlansListResponse,
   Proposal,
@@ -22,11 +27,14 @@ import type {
   SyncStatusResponse,
   TriggerSyncRequest,
   UnifiedScheduleResponse,
+  UpdateBackfillPayload,
 } from '../types';
 import {
   AcceptProposalResponseSchema,
   ActivitiesListResponseSchema,
+  BackfillStateSchema,
   EscalateProposalResponseSchema,
+  HistoryCoverageSchema,
   PlanBenchmarksResponseSchema,
   PlansListResponseSchema,
   ProposalSchema,
@@ -36,6 +44,10 @@ import {
   UnifiedScheduleResponseSchema,
 } from '../types';
 import type { DashboardApi } from './index';
+
+const HistoryCoverageEnvelopeSchema = z.object({
+  coverage: HistoryCoverageSchema.nullable().optional(),
+});
 
 function toQuery(entries: Record<string, string | number | boolean | undefined>): QueryParams {
   const query: Record<string, string | number | boolean> = {};
@@ -149,6 +161,32 @@ class BackendDashboardApi implements DashboardApi {
   async triggerSync(payload?: TriggerSyncRequest): Promise<SyncJobResponse> {
     const data: unknown = await this.client.post('/api/v1/sync', payload ?? {});
     return SyncJobResponseSchema.parse(data);
+  }
+
+  async configureBackfill(payload: ConfigureBackfillPayload): Promise<BackfillState> {
+    const data: unknown = await this.client.post('/api/v1/sync/backfill', payload);
+    return BackfillStateSchema.parse(data);
+  }
+
+  async updateBackfill(payload: UpdateBackfillPayload): Promise<BackfillState> {
+    const data: unknown = await this.client.patch('/api/v1/sync/backfill', payload);
+    return BackfillStateSchema.parse(data);
+  }
+
+  async getHistoryCoverage(): Promise<HistoryCoverage | null> {
+    try {
+      const data: unknown = await this.client.get('/api/v1/telemetry/comparisons', {
+        query: toQuery({ years: 5 }),
+      });
+      if (data === undefined || data === null) return null;
+      const parsed = HistoryCoverageEnvelopeSchema.safeParse(data);
+      return parsed.success ? (parsed.data.coverage ?? null) : null;
+    } catch (err: unknown) {
+      if (err instanceof ApiProblemError && err.status === 404) {
+        return null;
+      }
+      throw err;
+    }
   }
 }
 

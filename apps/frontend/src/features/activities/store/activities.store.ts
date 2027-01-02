@@ -7,6 +7,7 @@ import {
   createActivitiesStoreState,
   fetchActivityList,
   fetchActivityStreams,
+  fetchAndParseFit,
   loadActivityDetail,
   loadMoreActivities,
   uploadFitActivity,
@@ -55,6 +56,11 @@ export const useActivitiesStore = defineStore('activities', () => {
       await fetchActivityStreams(state, currentDetail.value.activity_id);
     }
   };
+  const parseCurrentFit = async (): Promise<void> => {
+    if (currentDetail.value) {
+      await fetchAndParseFit(state, currentDetail.value.activity_id);
+    }
+  };
 
   return {
     items: state.items,
@@ -76,6 +82,10 @@ export const useActivitiesStore = defineStore('activities', () => {
     streamsError: state.streamsError,
     uploadingFit: state.uploadingFit,
     uploadError: state.uploadError,
+    fitFetchState: state.fitFetchState,
+    fitFetchError: state.fitFetchError,
+    fitRetryAfterSecs: state.fitRetryAfterSecs,
+    attemptedAutoFetchIds: state.attemptedAutoFetchIds,
     hasActiveFilters,
     sortedItems,
     fetchActivities: (reset = true) => fetchActivityList(state, reset),
@@ -84,6 +94,8 @@ export const useActivitiesStore = defineStore('activities', () => {
     clearFilters,
     setSort,
     fetchActivityDetail: (activityId: string) => loadActivityDetail(state, activityId),
+    parseActivityFit: (activityId: string) => fetchAndParseFit(state, activityId),
+    parseCurrentFit,
     retryStreams,
     uploadFitFile: (payload: UploadFitParams) => uploadFitActivity(state, payload),
     clearUploadError: () => {

@@ -1,30 +1,29 @@
-import { computed, inject, ref } from 'vue';
+import { computed, inject } from 'vue';
 import { defineStore } from 'pinia';
 import { READINESS_API_KEY } from '../api';
 import type {
   CreateLifeEventRequest,
   DailyWellnessItem,
-  LifeEvent,
-  ReadinessOverview,
   ReadinessStatus,
-  ReadinessTrendPoint,
-  ReadinessWindowDays,
   UiBadgeTone,
   UpdateLifeEventRequest,
-  WellnessAverages,
 } from '../types';
+import type { ComparisonsQueryParams, YearSpanOption } from '../comparisonsTypes';
 import {
+  changeComparisonsAsOfDate,
+  changeComparisonsYears,
   changeReadinessWindowDays,
   createReadinessLifeEvent,
+  createReadinessStoreState,
   deleteReadinessLifeEvent,
   fetchAllReadinessData,
   fetchLifeEvents,
+  fetchReadinessComparisons,
   fetchReadinessOverview,
   fetchReadinessTrends,
   fetchReadinessWellness,
   updateReadinessLifeEvent,
 } from './readinessActions';
-import type { ReadinessStoreState } from './readinessActions';
 
 function collectFinite<T>(items: readonly T[], pick: (item: T) => number | null): number[] {
   return items.map(pick).filter((val): val is number => val !== null && Number.isFinite(val));
@@ -58,7 +57,7 @@ export function readinessStatusLabel(status: ReadinessStatus): string {
   }
 }
 
-/** Pinia Setup Store managing readiness overview, trend curves, wellness series, and life-event CRUD. */
+/** Pinia Setup Store managing readiness overview, trend curves, wellness series, comparisons, and life-event CRUD. */
 export const useReadinessStore = defineStore('readiness', () => {
   const api = inject(READINESS_API_KEY);
   if (!api) {
@@ -67,40 +66,16 @@ export const useReadinessStore = defineStore('readiness', () => {
     );
   }
 
-  const overview = ref<ReadinessOverview | null>(null);
-  const trendPoints = ref<ReadinessTrendPoint[]>([]);
-  const wellnessItems = ref<DailyWellnessItem[]>([]);
-  const wellnessAverages = ref<WellnessAverages | null>(null);
-  const lifeEvents = ref<LifeEvent[]>([]);
-  const selectedDays = ref<ReadinessWindowDays>(30);
-  const loadingOverview = ref(false);
-  const loadingTrends = ref(false);
-  const loadingWellness = ref(false);
-  const loadingLifeEvents = ref(false);
-  const mutatingLifeEvent = ref(false);
-  const errorOverview = ref<string | null>(null);
-  const errorTrends = ref<string | null>(null);
-  const errorWellness = ref<string | null>(null);
-  const errorLifeEvents = ref<string | null>(null);
-
-  const state: ReadinessStoreState = {
-    api,
+  const state = createReadinessStoreState(api);
+  const {
     overview,
     trendPoints,
     wellnessItems,
-    wellnessAverages,
-    lifeEvents,
-    selectedDays,
     loadingOverview,
     loadingTrends,
     loadingWellness,
     loadingLifeEvents,
-    mutatingLifeEvent,
-    errorOverview,
-    errorTrends,
-    errorWellness,
-    errorLifeEvents,
-  };
+  } = state;
 
   const isLoading = computed(
     () =>
@@ -117,21 +92,26 @@ export const useReadinessStore = defineStore('readiness', () => {
   );
 
   return {
-    overview,
-    trendPoints,
-    wellnessItems,
-    wellnessAverages,
-    lifeEvents,
-    selectedDays,
-    loadingOverview,
-    loadingTrends,
-    loadingWellness,
-    loadingLifeEvents,
-    mutatingLifeEvent,
-    errorOverview,
-    errorTrends,
-    errorWellness,
-    errorLifeEvents,
+    overview: state.overview,
+    trendPoints: state.trendPoints,
+    wellnessItems: state.wellnessItems,
+    wellnessAverages: state.wellnessAverages,
+    lifeEvents: state.lifeEvents,
+    selectedDays: state.selectedDays,
+    comparisons: state.comparisons,
+    comparisonsAsOfDate: state.comparisonsAsOfDate,
+    comparisonsYears: state.comparisonsYears,
+    loadingOverview: state.loadingOverview,
+    loadingTrends: state.loadingTrends,
+    loadingWellness: state.loadingWellness,
+    loadingLifeEvents: state.loadingLifeEvents,
+    loadingComparisons: state.loadingComparisons,
+    mutatingLifeEvent: state.mutatingLifeEvent,
+    errorOverview: state.errorOverview,
+    errorTrends: state.errorTrends,
+    errorWellness: state.errorWellness,
+    errorLifeEvents: state.errorLifeEvents,
+    errorComparisons: state.errorComparisons,
     isLoading,
     statusTone,
     latestWellness,
@@ -145,12 +125,16 @@ export const useReadinessStore = defineStore('readiness', () => {
     ),
     stressSeries: computed(() => collectFinite(wellnessItems.value, (i) => i.stress_avg)),
     spo2Series: computed(() => collectFinite(wellnessItems.value, (i) => i.spo2_avg_pct)),
-    loadAll: (days?: ReadinessWindowDays) => fetchAllReadinessData(state, days),
+    loadAll: (days?: typeof state.selectedDays.value) => fetchAllReadinessData(state, days),
     loadOverview: (date?: string) => fetchReadinessOverview(state, date),
-    loadTrends: (days?: ReadinessWindowDays) => fetchReadinessTrends(state, days),
-    loadWellness: (days?: ReadinessWindowDays) => fetchReadinessWellness(state, days),
+    loadTrends: (days?: typeof state.selectedDays.value) => fetchReadinessTrends(state, days),
+    loadWellness: (days?: typeof state.selectedDays.value) => fetchReadinessWellness(state, days),
     loadLifeEvents: () => fetchLifeEvents(state),
-    setWindowDays: (days: ReadinessWindowDays) => changeReadinessWindowDays(state, days),
+    loadComparisons: (params?: ComparisonsQueryParams) => fetchReadinessComparisons(state, params),
+    setComparisonsAsOfDate: (date: string) => changeComparisonsAsOfDate(state, date),
+    setComparisonsYears: (years: YearSpanOption) => changeComparisonsYears(state, years),
+    setWindowDays: (days: typeof state.selectedDays.value) =>
+      changeReadinessWindowDays(state, days),
     createLifeEvent: (payload: CreateLifeEventRequest) => createReadinessLifeEvent(state, payload),
     updateLifeEvent: (eventId: string, payload: UpdateLifeEventRequest) =>
       updateReadinessLifeEvent(state, eventId, payload),

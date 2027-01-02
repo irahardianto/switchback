@@ -261,4 +261,81 @@ describe('createBackendDashboardApi', () => {
       conversation_id: escalated.conversation_id,
     });
   });
+
+  it('supports configureBackfill, updateBackfill, and getHistoryCoverage in backend and mock adapters', async () => {
+    const { ApiProblemError } = await import('@/lib/apiClient');
+    const { createMockDashboardApi } = await import('./mock');
+    const mockApi = createMockDashboardApi();
+
+    const initialCov = await mockApi.getHistoryCoverage();
+    expect(initialCov?.years_covered).toEqual([2026]);
+    await expect(mockApi.updateBackfill({ action: 'pause' })).rejects.toThrow();
+
+    const configured = await mockApi.configureBackfill({ horizon_days: 365 });
+    expect(configured.status).toBe('in_progress');
+    expect(configured.chunks_total).toBe(6);
+
+    const paused = await mockApi.updateBackfill({ action: 'pause' });
+    expect(paused.status).toBe('paused');
+    const resumed = await mockApi.updateBackfill({ action: 'resume' });
+    expect(resumed.status).toBe('in_progress');
+
+    await mockApi.triggerSync({
+      start_date: '2026-09-21',
+      end_date: '2026-11-19',
+      historical_backfill: true,
+      include_fit_streams: false,
+    });
+    const grownCov = await mockApi.getHistoryCoverage();
+    expect(grownCov?.total_activities).toBeGreaterThan(initialCov?.total_activities ?? 0);
+
+    const cancelled = await mockApi.updateBackfill({ action: 'cancel' });
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.background_assist).toBe(false);
+
+    const stubPatch = vi.fn().mockResolvedValue(paused);
+    const { client, get, post } = createStubClient();
+    const fullClient: ApiClient = { ...client, patch: stubPatch as ApiClient['patch'] };
+    post.mockResolvedValueOnce(configured);
+    get.mockResolvedValueOnce({ coverage: grownCov });
+    get.mockRejectedValueOnce(
+      new ApiProblemError({
+        status: 404,
+        problemType: 'urn:switchback:problem:not-found',
+        title: 'Not Found',
+        detail: 'Missing',
+        instance: '/api/v1/telemetry/comparisons',
+        correlationId: 'c-404',
+      }),
+    );
+
+    const backendApi = createBackendDashboardApi(fullClient);
+    await expect(backendApi.configureBackfill({ horizon_days: 365 })).resolves.toEqual(configured);
+    await expect(backendApi.updateBackfill({ action: 'pause' })).resolves.toEqual(paused);
+    await expect(backendApi.getHistoryCoverage()).resolves.toEqual(grownCov);
+    await expect(backendApi.getHistoryCoverage()).resolves.toBeNull();
+
+    // Cover mock validation / 409 guards / 42d reset
+    const guardApi = createMockDashboardApi();
+    await guardApi.configureBackfill({ horizon_days: 90 });
+    await expect(guardApi.updateBackfill({})).rejects.toThrow(/action or background_assist/);
+    await expect(guardApi.updateBackfill({ action: 'resume' })).resolves.toMatchObject({
+      status: 'in_progress',
+    });
+    await guardApi.updateBackfill({ action: 'pause' });
+    await expect(guardApi.updateBackfill({ action: 'pause' })).resolves.toMatchObject({
+      status: 'paused',
+    });
+    await guardApi.updateBackfill({ action: 'cancel' });
+    await expect(guardApi.updateBackfill({ action: 'cancel' })).resolves.toMatchObject({
+      status: 'cancelled',
+      background_assist: false,
+    });
+    await expect(guardApi.updateBackfill({ action: 'resume' })).rejects.toThrow(/paused/);
+    await expect(guardApi.updateBackfill({ action: 'pause' })).rejects.toThrow(/active/);
+    await expect(guardApi.configureBackfill({ horizon_days: 42 })).resolves.toMatchObject({
+      horizon_days: 42,
+      background_assist: false,
+    });
+  });
 });

@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import {
+  computed,
+  inject,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { AlertCircle, RefreshCw } from 'lucide-vue-next';
 import { AppShell } from '@/components/layout';
@@ -8,10 +17,13 @@ import { BaseButton, BaseCard, SkeletonLoader } from '@/components/ui';
 import { ApiProblemError } from '@/lib/apiClient';
 import { useToast } from '@/composables/useToast';
 import { useAuthStore } from '@/features/auth';
+import { DASHBOARD_API_KEY, useDashboardStore } from '@/features/dashboard';
+import type { BackfillHorizon, BackfillRunSnapshot } from '@/features/dashboard';
 import {
   AccountDataCard,
   AppearanceCard,
   ByokApiKeysCard,
+  DataSyncCard,
   SyncCadenceCard,
   VisibilityTogglesCard,
 } from '@/features/settings';
@@ -24,13 +36,18 @@ import type {
   VerifyApiKeyResponse,
 } from '@/features/settings';
 
+const route = useRoute();
 const router = useRouter();
 const toast = useToast();
 const authStore = useAuthStore();
+const hasDashboardApi = inject(DASHBOARD_API_KEY, null) !== null;
+const dashboardStore = hasDashboardApi ? useDashboardStore() : null;
 
 const { user, settings, toggles, apiKeys, loading, error } = storeToRefs(authStore);
 
+const dataSyncRef = useTemplateRef<InstanceType<typeof DataSyncCard>>('dataSyncCard');
 const activeSection = ref('appearance');
+const dataSyncHighlighted = ref(false);
 const savingPreferences = ref(false);
 const savingSync = ref(false);
 const savingToggles = ref(false);
@@ -38,9 +55,22 @@ const busyProvider = ref<ProviderId | null>(null);
 const verifyingProvider = ref<ProviderId | null>(null);
 const verificationResults = ref<Partial<Record<ProviderId, VerifyApiKeyResponse>>>({});
 const verificationErrors = ref<Partial<Record<ProviderId, string>>>({});
+let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+const EMPTY_RUN_STATE: BackfillRunSnapshot = {
+  phase: 'idle',
+  currentChunkLabel: '',
+  retryAfterSecs: 0,
+  retryReason: null,
+  errorMessage: null,
+  failedChunkLabel: null,
+  failedChunkNumber: null,
+  completionDismissed: false,
+};
 
 const sections = [
   { id: 'appearance', label: 'Appearance' },
+  { id: 'data-sync', label: 'Data & Sync' },
   { id: 'sync', label: 'Sync Schedule' },
   { id: 'api-keys', label: 'API Keys' },
   { id: 'toggles', label: 'Visibility' },
@@ -54,21 +84,41 @@ const isInitialLoading = computed(
   () => loading.value && (!settings.value || !toggles.value || !user.value),
 );
 
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 function formatErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiProblemError) {
-    return err.detail || err.title;
-  }
-  if (err instanceof Error) {
-    return err.message;
-  }
-  return fallback;
+  if (err instanceof ApiProblemError) return err.detail || err.title;
+  return err instanceof Error ? err.message : fallback;
 }
 
 function jumpToSection(sectionId: string): void {
   activeSection.value = sectionId;
   if (typeof document !== 'undefined') {
-    const el = document.getElementById(sectionId);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    document.getElementById(sectionId)?.scrollIntoView({ behavior, block: 'start' });
+  }
+}
+
+function triggerDataSyncHighlight(): void {
+  dataSyncHighlighted.value = true;
+  if (highlightTimer !== null) clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => {
+    dataSyncHighlighted.value = false;
+    highlightTimer = null;
+  }, 1200);
+}
+
+async function applyHashArrival(hash: string): Promise<void> {
+  const id = hash.replace(/^#/, '');
+  if (!id || !sections.some((sec) => sec.id === id)) return;
+  await nextTick();
+  jumpToSection(id);
+  if (id === 'data-sync') {
+    dataSyncRef.value?.focusHeading();
+    triggerDataSyncHighlight();
   }
 }
 
@@ -204,9 +254,86 @@ async function handleRetryLoad(): Promise<void> {
   await authStore.bootstrap();
 }
 
+async function runSyncAction(action: () => Promise<void>, errorTitle: string): Promise<void> {
+  try {
+    await action();
+  } catch (err: unknown) {
+    toast.error(errorTitle, formatErrorMessage(err, 'Request failed.'));
+  }
+}
+
+function handleSyncNow(): Promise<void> {
+  if (!dashboardStore) return Promise.resolve();
+  return runSyncAction(async () => {
+    const job = await dashboardStore.triggerSync();
+    if (job) {
+      toast.success(
+        'Garmin sync completed',
+        `${job.counts.activities_upserted} activities · ${job.counts.wellness_days_upserted} wellness days`,
+      );
+    }
+  }, 'Sync failed');
+}
+
+function handleStartBackfill(
+  horizonDays: BackfillHorizon,
+  backgroundAssist: boolean,
+): Promise<void> {
+  if (!dashboardStore) return Promise.resolve();
+  return runSyncAction(
+    () => dashboardStore.startBackfill(horizonDays, backgroundAssist),
+    'Unable to start historical import',
+  );
+}
+
+function handleUpdateBackgroundAssist(enabled: boolean): Promise<void> {
+  if (!dashboardStore) return Promise.resolve();
+  return runSyncAction(async () => {
+    await dashboardStore.setBackfillBackgroundAssist(enabled);
+    toast.success('Saved');
+  }, 'Unable to save setting');
+}
+
+function handleBackfillAction(action: 'pause' | 'resume' | 'retry' | 'cancel'): Promise<void> {
+  if (!dashboardStore) return Promise.resolve();
+  const map = {
+    pause: { fn: () => dashboardStore.pauseBackfill(), title: 'Unable to pause import' },
+    resume: { fn: () => dashboardStore.resumeBackfill(), title: 'Unable to resume import' },
+    retry: { fn: () => dashboardStore.retryFailedBackfillChunk(), title: 'Retry failed' },
+    cancel: { fn: () => dashboardStore.cancelBackfill(), title: 'Unable to stop import' },
+  };
+  return runSyncAction(map[action].fn, map[action].title);
+}
+
+watch(
+  () => route.hash,
+  (hash) => {
+    if (!isInitialLoading.value) void applyHashArrival(hash);
+  },
+);
+
+watch(isInitialLoading, (loadingNow) => {
+  if (!loadingNow && route.hash) {
+    void applyHashArrival(route.hash);
+  }
+});
+
 onMounted(async () => {
   if (!authStore.initialized) {
     await authStore.bootstrap();
+  }
+  if (dashboardStore) {
+    await Promise.all([dashboardStore.loadSyncStatus(), dashboardStore.loadHistoryCoverage()]);
+  }
+  if (route.hash) {
+    await applyHashArrival(route.hash);
+  }
+});
+
+onUnmounted(() => {
+  if (highlightTimer !== null) {
+    clearTimeout(highlightTimer);
+    highlightTimer = null;
   }
 });
 </script>
@@ -267,6 +394,44 @@ onMounted(async () => {
             :saving="savingPreferences"
             @save-settings="handleSavePreferencesSettings"
             @save-profile="handleSaveProfile"
+          />
+
+          <DataSyncCard
+            v-if="dashboardStore"
+            ref="dataSyncCard"
+            :sync-status="dashboardStore.syncStatus"
+            :backfill="dashboardStore.backfillState"
+            :coverage="dashboardStore.historyCoverage"
+            :run-state="dashboardStore.backfillRunState"
+            :loading-status="dashboardStore.loadingSync"
+            :status-error="dashboardStore.syncError"
+            :syncing="dashboardStore.syncing"
+            :cooldown-secs="dashboardStore.syncCooldownSecs"
+            :sync-error="dashboardStore.syncError"
+            :backfill-error="dashboardStore.backfillError"
+            :mutating-backfill="dashboardStore.mutatingBackfill"
+            :highlighted="dataSyncHighlighted"
+            @sync-now="handleSyncNow"
+            @retry-status="dashboardStore.loadSyncStatus()"
+            @start-backfill="handleStartBackfill"
+            @pause-backfill="handleBackfillAction('pause')"
+            @resume-backfill="handleBackfillAction('resume')"
+            @retry-failed-chunk="handleBackfillAction('retry')"
+            @cancel-backfill="handleBackfillAction('cancel')"
+            @update-background-assist="handleUpdateBackgroundAssist"
+            @dismiss-completion="dashboardStore.dismissBackfillCompletion()"
+            @jump-to-api-keys="jumpToSection('api-keys')"
+          />
+
+          <DataSyncCard
+            v-else
+            ref="dataSyncCard"
+            :sync-status="null"
+            :backfill="null"
+            :coverage="null"
+            :run-state="EMPTY_RUN_STATE"
+            :highlighted="dataSyncHighlighted"
+            @jump-to-api-keys="jumpToSection('api-keys')"
           />
 
           <SyncCadenceCard

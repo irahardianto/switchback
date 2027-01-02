@@ -93,4 +93,53 @@ describe('CoachPanel', () => {
       'Explain today’s caution proposal',
     );
   });
+
+  it('renders CoachHistoryChip and promotes multi-year quick prompt when >= 2 years covered', async () => {
+    const { DASHBOARD_API_KEY } = await import('@/features/dashboard');
+    const { createMockDashboardApi } = await import('@/features/dashboard/api/mock');
+    const dashApi = createMockDashboardApi();
+    vi.spyOn(dashApi, 'getHistoryCoverage').mockResolvedValue({
+      earliest_activity_date: '2024-01-01',
+      earliest_wellness_date: '2024-01-01',
+      total_activities: 412,
+      total_wellness_days: 1095,
+      years_covered: [2026, 2025, 2024],
+    });
+    const coachApi = createMockCoachApi({ chunkDelayMs: 0 });
+    vi.spyOn(coachApi, 'listConversations').mockResolvedValue({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      total_count: 0,
+    });
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/coach', component: { template: '<div />' } },
+        { path: '/settings', component: { template: '<div />' } },
+      ],
+    });
+    await router.push('/coach');
+    await router.isReady();
+
+    const wrapper = mount(CoachPanel, {
+      global: {
+        plugins: [pinia, router],
+        provide: {
+          [COACH_API_KEY as symbol]: coachApi,
+          [DASHBOARD_API_KEY as symbol]: dashApi,
+        },
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('3y synced');
+    const chips = wrapper.findAll('.sb-composer__chip');
+    expect(chips).toHaveLength(4);
+    expect(chips[0]?.text()).toBe('Compare my fitness & volume vs last year');
+  });
 });

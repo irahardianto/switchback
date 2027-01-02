@@ -38,6 +38,6 @@ pub use telemetry::{
     StreamSeries, StressSummary, Vo2MaxSummary,
 };
 pub use user::{
-    MetricToggleKey, MetricToggles, Profile, SecretMetadata, SportToggles, SyncCadence, User,
-    UserSettings, UserToggles,
+    BACKFILL_HORIZON_PRESETS, BackfillState, BackfillStatus, MetricToggleKey, MetricToggles,
+    Profile, SecretMetadata, SportToggles, SyncCadence, User, UserSettings, UserToggles,
 };

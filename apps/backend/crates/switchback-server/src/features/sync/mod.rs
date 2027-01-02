@@ -1,5 +1,6 @@
 //! Public API and route registration for the `sync` vertical slice.
 
+mod backfill;
 pub mod error;
 pub mod firestore_repo;
 pub mod handler;
@@ -29,6 +30,10 @@ pub use service::{SyncService, SyncServiceDeps};
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/sync", post(handler::trigger_sync))
+        .route(
+            "/sync/backfill",
+            post(handler::configure_backfill).patch(handler::update_backfill),
+        )
         .route("/sync/status", get(handler::get_sync_status))
         .route("/sync/history", get(handler::get_sync_history))
         .route("/sync/jobs/{job_id}", get(handler::get_sync_job))

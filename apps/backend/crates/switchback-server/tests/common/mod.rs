@@ -104,6 +104,44 @@ pub async fn build_state_with_cron_verifier() -> Arc<AppState> {
     Arc::new(state)
 }
 
+/// Mock [`TokenVerifier`] authenticating an arbitrary unseeded athlete UID.
+pub struct StaticUserVerifier {
+    /// UID returned for valid requests.
+    pub uid: String,
+}
+
+#[async_trait]
+impl TokenVerifier for StaticUserVerifier {
+    async fn verify_user_token(
+        &self,
+        auth_header: Option<&str>,
+    ) -> Result<VerifiedClaims, AppError> {
+        let expected = format!("Bearer {DEV_LOCAL_TOKEN}");
+        if auth_header.map(str::trim) == Some(expected.as_str()) {
+            Ok(VerifiedClaims {
+                uid: switchback_domain::UserId::new(&self.uid).expect("valid test uid"),
+                email: format!("{}@switchback.local", self.uid),
+                email_verified: true,
+                display_name: Some("Fresh Athlete".to_owned()),
+                photo_url: None,
+                auth_mode: switchback_domain::AuthMode::DevBypass,
+            })
+        } else {
+            Err(AppError::Unauthorized("Invalid token.".to_owned()))
+        }
+    }
+}
+
+/// Builds an [`AppState`] whose user routes authenticate an unseeded UID (0 wellness days).
+pub async fn build_state_for_fresh_user(uid: &str) -> Arc<AppState> {
+    let base = build_local_dev_state().await;
+    let mut state = (*base).clone();
+    state.token_verifier = Arc::new(StaticUserVerifier {
+        uid: uid.to_owned(),
+    });
+    Arc::new(state)
+}
+
 /// Sends a raw HTTP [`Request`] through `app` via `oneshot` and collects status, headers, and body.
 pub async fn request_bytes(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let resp = app

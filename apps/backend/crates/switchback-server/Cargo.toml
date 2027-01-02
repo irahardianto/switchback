@@ -10,8 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-switchback-domain.workspace = true
-switchback-engine.workspace = true
+switchback-domain = { workspace = true, features = ["openapi"] }
+switchback-engine = { workspace = true, features = ["openapi"] }
 switchback-providers.workspace = true
 switchback-ai.workspace = true
 

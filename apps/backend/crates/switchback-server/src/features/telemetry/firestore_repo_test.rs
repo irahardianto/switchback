@@ -1,4 +1,7 @@
 use super::*;
+use crate::features::telemetry::firestore_queries::{
+    ACTIVITY_SEARCH_PAGE_SIZE, MAX_ACTIVITY_SEARCH_PAGES, matches_search,
+};
 use crate::features::telemetry::repo::{ActivityMatchUpdate, UpdateWellnessReadinessInput};
 use crate::firestore::StaticTokenProvider;
 use axum::extract::Path;
@@ -7,7 +10,7 @@ use axum::response::IntoResponse as _;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::TimeZone;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -484,5 +487,379 @@ async fn test_firestore_telemetry_repo_wellness_activities_zones_and_benchmarks(
     exercise_telemetry_activities(&repo, &uid, &aid, date, now).await;
     exercise_telemetry_streams_zones_benchmarks(&repo, &uid, &aid, date, now).await;
     assert_eq!(commits.lock().unwrap().len(), 1);
+    handle.abort();
+}
+
+async fn spawn_repo(app: Router) -> (FirestoreTelemetryRepo, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = Arc::new(
+        FirestoreClient::new_with_base_url(
+            "p",
+            format!("http://{addr}/v1/projects/p/databases/(default)/documents"),
+            Arc::new(StaticTokenProvider("owner".into())),
+        )
+        .unwrap(),
+    );
+    (FirestoreTelemetryRepo::new(client), handle)
+}
+
+fn encoded_wellness_doc(date: NaiveDate, now: DateTime<Utc>) -> Value {
+    let mut w = full_wellness(now);
+    w.date = date;
+    let fields = crate::firestore::encode_fields(&encode_wellness_partial(&w).unwrap().0).unwrap();
+    json!({ "document": { "name": format!("w/{date}"), "fields": fields["fields"] } })
+}
+
+fn encoded_activity_doc(id: &str, name: &str, date: NaiveDate, now: DateTime<Utc>) -> Value {
+    let mut act = full_activity(id, name, now);
+    act.local_date = date;
+    let fields = crate::firestore::encode_fields(&encode_activity(&act).unwrap()).unwrap();
+    json!({ "document": { "name": format!("a/{id}"), "fields": fields["fields"] } })
+}
+
+#[tokio::test]
+async fn test_list_wellness_paginates_with_start_at_cursor() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 18, 0, 0).unwrap();
+    let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let calls_ref = Arc::clone(&calls);
+
+    let app = Router::new().route(
+        "/v1/projects/p/databases/(default)/documents/users/u1:runQuery",
+        post(move |Json(body): Json<Value>| {
+            let mut log = calls_ref.lock().unwrap();
+            let page = log.len();
+            log.push(body["structuredQuery"].clone());
+            async move {
+                if page == 0 {
+                    let docs: Vec<Value> = (0..WELLNESS_PAGE_SIZE)
+                        .map(|i| {
+                            encoded_wellness_doc(
+                                start + chrono::Duration::days(i64::try_from(i).unwrap()),
+                                now,
+                            )
+                        })
+                        .collect();
+                    Json(Value::Array(docs))
+                } else {
+                    let d =
+                        start + chrono::Duration::days(i64::try_from(WELLNESS_PAGE_SIZE).unwrap());
+                    Json(Value::Array(vec![encoded_wellness_doc(d, now)]))
+                }
+            }
+        }),
+    );
+
+    let (repo, handle) = spawn_repo(app).await;
+    let uid = UserId::new("u1").unwrap();
+    let rows = repo.list_wellness(&uid, start, end).await.unwrap();
+    assert_eq!(rows.len(), WELLNESS_PAGE_SIZE + 1);
+
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    assert!(log[0].get("startAt").is_none());
+    let expected_last = (start
+        + chrono::Duration::days(i64::try_from(WELLNESS_PAGE_SIZE - 1).unwrap()))
+    .to_string();
+    assert_eq!(log[1]["startAt"]["before"], false);
+    assert_eq!(log[1]["startAt"]["values"][0]["stringValue"], expected_last);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_list_activities_plain_and_range_pagination_send_tiebreaker_cursor() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 18, 0, 0).unwrap();
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let calls_ref = Arc::clone(&calls);
+
+    let app = Router::new().route(
+        "/v1/projects/p/databases/(default)/documents/users/u1:runQuery",
+        post(move |Json(body): Json<Value>| {
+            let mut log = calls_ref.lock().unwrap();
+            let idx = log.len();
+            log.push(body["structuredQuery"].clone());
+            async move {
+                match idx {
+                    0 => Json(json!([
+                        encoded_activity_doc("act-3", "Run 3", d1, now),
+                        encoded_activity_doc("act-2", "Run 2", d1, now),
+                        encoded_activity_doc("act-1", "Run 1", d2, now)
+                    ])),
+                    1 => {
+                        let docs: Vec<Value> = (0..ACTIVITY_RANGE_PAGE_SIZE)
+                            .map(|i| encoded_activity_doc(&format!("r-{i:04}"), "Base", d1, now))
+                            .collect();
+                        Json(Value::Array(docs))
+                    }
+                    _ => Json(json!([encoded_activity_doc("r-last", "Base", d2, now)])),
+                }
+            }
+        }),
+    );
+
+    let (repo, handle) = spawn_repo(app).await;
+    let uid = UserId::new("u1").unwrap();
+    let page = repo
+        .list_activities(
+            &uid,
+            &ActivityQueryFilter {
+                start_date: Some(d2),
+                end_date: Some(d1),
+                sport: None,
+                search: None,
+                limit: 2,
+                cursor: Some(ActivityCursor {
+                    local_date: d1,
+                    id: "act-9".to_owned(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.items.len(), 2);
+
+    let all = repo
+        .list_all_activities_in_range(&uid, d2, d1)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), ACTIVITY_RANGE_PAGE_SIZE + 1);
+
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(log[0]["limit"], 3);
+    assert_eq!(log[0]["orderBy"][0]["field"]["fieldPath"], "local_date");
+    assert_eq!(log[0]["orderBy"][1]["field"]["fieldPath"], "__name__");
+    assert_eq!(log[0]["startAt"]["before"], false);
+    assert_eq!(
+        log[0]["startAt"]["values"][1]["referenceValue"],
+        "projects/p/databases/(default)/documents/users/u1/activities/act-9"
+    );
+    assert_eq!(log[1]["limit"], ACTIVITY_RANGE_PAGE_SIZE);
+    assert_eq!(log[2]["startAt"]["before"], false);
+    assert_eq!(
+        log[2]["startAt"]["values"][1]["referenceValue"],
+        format!(
+            "projects/p/databases/(default)/documents/users/u1/activities/r-{:04}",
+            ACTIVITY_RANGE_PAGE_SIZE - 1
+        )
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_list_activities_search_advances_cursor_and_caps_at_max_pages() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 18, 0, 0).unwrap();
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let hit_pages = Arc::new(AtomicUsize::new(0));
+    let hit_ref = Arc::clone(&hit_pages);
+
+    let app = Router::new().route(
+        "/v1/projects/p/databases/(default)/documents/users/u1:runQuery",
+        post(move |Json(body): Json<Value>| {
+            assert_eq!(body["structuredQuery"]["limit"], ACTIVITY_SEARCH_PAGE_SIZE);
+            let p = hit_ref.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let docs: Vec<Value> = (0..ACTIVITY_SEARCH_PAGE_SIZE)
+                    .map(|i| {
+                        let id = format!("s-{p:02}-{i:03}");
+                        let name = if p == 1 && i == 0 {
+                            "Marathon Match"
+                        } else {
+                            "Easy Ride"
+                        };
+                        encoded_activity_doc(&id, name, d1, now)
+                    })
+                    .collect();
+                Json(Value::Array(docs))
+            }
+        }),
+    );
+
+    let (repo, handle) = spawn_repo(app).await;
+    let uid = UserId::new("u1").unwrap();
+    let res = repo
+        .list_activities(
+            &uid,
+            &ActivityQueryFilter {
+                start_date: None,
+                end_date: None,
+                sport: None,
+                search: Some("marathon".to_owned()),
+                limit: 5,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hit_pages.load(Ordering::SeqCst), MAX_ACTIVITY_SEARCH_PAGES);
+    assert_eq!(res.items.len(), 1);
+    assert!(res.has_more);
+    assert_eq!(
+        res.next_cursor.as_ref().map(|c| c.id.as_str()),
+        Some("s-24-099")
+    );
+    handle.abort();
+}
+
+fn sample_stream_chunk(aid: &ActivityId) -> StreamChunk {
+    StreamChunk {
+        id: "chunk_0000".to_owned(),
+        activity_id: aid.clone(),
+        chunk_index: 0,
+        start_offset_sec: 0,
+        end_offset_sec: 1,
+        sample_count: 1,
+        resolution: "1hz".to_owned(),
+        series: StreamSeries {
+            t_s: vec![0],
+            hr_bpm: vec![Some(145)],
+            power_w: vec![Some(250)],
+            cadence: vec![None],
+            speed_mps: vec![None],
+            altitude_m: vec![None],
+            lat_deg: vec![None],
+            lng_deg: vec![None],
+            temp_c: vec![None],
+        },
+    }
+}
+
+#[tokio::test]
+async fn test_list_activities_search_stops_early_on_limit_plus_one() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 18, 0, 0).unwrap();
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let hit_pages = Arc::new(AtomicUsize::new(0));
+    let hit_ref = Arc::clone(&hit_pages);
+
+    let app = Router::new().route(
+        "/v1/projects/p/databases/(default)/documents/users/u1:runQuery",
+        post(move |Json(body): Json<Value>| {
+            assert_eq!(body["structuredQuery"]["limit"], ACTIVITY_SEARCH_PAGE_SIZE);
+            let p = hit_ref.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let docs: Vec<Value> = (0..ACTIVITY_SEARCH_PAGE_SIZE)
+                    .map(|i| {
+                        let name = if i == 0 { "Tempo Match" } else { "Easy Ride" };
+                        encoded_activity_doc(&format!("e-{p:02}-{i:03}"), name, d1, now)
+                    })
+                    .collect();
+                Json(Value::Array(docs))
+            }
+        }),
+    );
+
+    let (repo, handle) = spawn_repo(app).await;
+    let uid = UserId::new("u1").unwrap();
+    let res = repo
+        .list_activities(
+            &uid,
+            &ActivityQueryFilter {
+                start_date: None,
+                end_date: None,
+                sport: None,
+                search: Some("tempo".to_owned()),
+                limit: 2,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    // 1 match per page -> needs 3 pages to reach limit + 1 (3), well below 25.
+    assert_eq!(hit_pages.load(Ordering::SeqCst), 3);
+    assert_eq!(res.items.len(), 2);
+    assert!(res.has_more);
+    assert_eq!(
+        res.next_cursor.as_ref().map(|c| c.id.as_str()),
+        Some("e-01-000")
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_apply_parsed_fit_enrichment_commits_in_crash_safe_order() {
+    let ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let masks: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let (ops_c, ops_p, masks_p) = (Arc::clone(&ops), Arc::clone(&ops), Arc::clone(&masks));
+    let prefix = "/v1/projects/p/databases/(default)/documents";
+
+    let app = Router::new()
+        .route(
+            &format!("{prefix}/users/u1/activities/act-1"),
+            get(|| async {
+                Json(json!({
+                    "name": "a",
+                    "fields": { "stream_chunk_count": { "integerValue": "2" } }
+                }))
+            })
+            .merge(patch(move |req: axum::extract::Request| {
+                *masks_p.lock().unwrap() = req.uri().query().unwrap_or("").to_owned();
+                ops_p.lock().unwrap().push("patch_parent".to_owned());
+                async { Json(json!({ "name": "a", "fields": {} })) }
+            })),
+        )
+        .route(
+            &format!("{prefix}:commit"),
+            post(move |Json(body): Json<Value>| {
+                let mut log = ops_c.lock().unwrap();
+                for w in body["writes"].as_array().cloned().unwrap_or_default() {
+                    if w.get("update").is_some() {
+                        log.push("commit_chunk".to_owned());
+                    } else if let Some(del) = w.get("delete").and_then(Value::as_str) {
+                        log.push(format!("delete:{del}"));
+                    }
+                }
+                async { Json(json!({ "writeResults": [] })) }
+            }),
+        );
+
+    let (repo, handle) = spawn_repo(app).await;
+    let uid = UserId::new("u1").unwrap();
+    let aid = ActivityId::new("act-1").unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 31, 18, 0, 0).unwrap();
+    let chunk = sample_stream_chunk(&aid);
+    let pz = vec![10, 20, 30];
+    repo.apply_parsed_fit_enrichment(
+        &uid,
+        &ParsedFitEnrichment {
+            activity_id: &aid,
+            chunks: &[chunk],
+            laps: &[],
+            hr_zones_sec: &[5, 15],
+            power_zones_sec: Some(&pz),
+            normalized_power_w: Some(260),
+            max_power_w: Some(400),
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+
+    let log = ops.lock().unwrap().clone();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[0], "commit_chunk");
+    assert_eq!(log[1], "patch_parent");
+    assert!(log[2].starts_with("delete:") && log[2].ends_with("chunk_0001"));
+    let mask_query = masks.lock().unwrap().clone();
+    for field in [
+        "fit_parsed",
+        "fit_parse_error",
+        "laps",
+        "hr_zones_sec",
+        "power_zones_sec",
+        "normalized_power_w",
+        "max_power_w",
+    ] {
+        assert!(
+            mask_query.contains(field),
+            "missing {field} in {mask_query}"
+        );
+    }
     handle.abort();
 }

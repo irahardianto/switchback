@@ -2,25 +2,25 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use switchback_domain::{
-    Activity, DailyWellness, PhysioZones, RecoverySensitivity, SportCategory, StreamChunk,
-    validate_date_str,
+    Activity, ActivityId, ActivitySource, DailyWellness, PhysioZones, RecoverySensitivity,
+    SportCategory, StreamChunk, validate_date_str,
 };
 use switchback_engine::{
-    DailyLoadPoint, EngineError, READINESS_ENGINE_VERSION, ReadinessInput, compute_load_series,
-    default_hr_zones, derive_cycling_benchmarks, derive_general_health_benchmarks,
-    derive_running_benchmarks, derive_swimming_benchmarks, evaluate_readiness, is_fit_magic,
-    is_zip_magic,
+    DailyLoadPoint, EngineError, FitImportContext, MAX_LAPS, READINESS_ENGINE_VERSION,
+    ReadinessInput, compute_load_series, default_hr_zones, derive_cycling_benchmarks,
+    derive_general_health_benchmarks, derive_running_benchmarks, derive_swimming_benchmarks,
+    evaluate_readiness, is_fit_magic, is_zip_magic,
 };
 
 use crate::features::telemetry::error::TelemetryError;
 use crate::features::telemetry::models::{
     ActivitiesQuery, ActivityStreamsResponse, BenchmarksResponse, BiometricsResponse,
-    CyclingBenchmarksDto, DailyWellnessItem, GeneralHealthBenchmarksDto, HrZoneDto,
-    RunningBenchmarksDto, SwimmingBenchmarksDto, WellnessAverages,
+    ComparisonsQuery, CyclingBenchmarksDto, DailyWellnessItem, GeneralHealthBenchmarksDto,
+    HrZoneDto, RunningBenchmarksDto, SwimmingBenchmarksDto, WellnessAverages,
 };
-use crate::features::telemetry::repo::{ActivityCursor, ActivityQueryFilter};
+use crate::features::telemetry::repo::{ActivityCursor, ActivityQueryFilter, ParsedFitEnrichment};
 
 /// Default wellness query span in calendar days (inclusive).
 pub const DEFAULT_WELLNESS_SPAN_DAYS: i64 = 30;
@@ -36,6 +36,14 @@ pub const DEFAULT_STREAM_MAX_POINTS: usize = 500;
 pub const MIN_STREAM_MAX_POINTS: usize = 50;
 /// Maximum allowed stream downsampling ceiling.
 pub const MAX_STREAM_MAX_POINTS: usize = 5000;
+/// Default multi-year comparison horizon.
+pub const DEFAULT_COMPARISON_YEARS: u32 = 5;
+/// Minimum multi-year comparison horizon.
+pub const MIN_COMPARISON_YEARS: u32 = 1;
+/// Maximum multi-year comparison horizon.
+pub const MAX_COMPARISON_YEARS: u32 = 5;
+/// Warmup days fetched before the earliest comparison Jan 1 for continuous Banister `CTL`.
+pub const COMPARISON_CTL_WARMUP_DAYS: i64 = 42;
 /// Default maximum heart rate used when no athlete HR zones exist yet.
 const FALLBACK_MAX_HR_BPM: i64 = 190;
 
@@ -169,8 +177,11 @@ pub fn decode_cursor(raw: &str) -> Result<ActivityCursor, TelemetryError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(trimmed.as_bytes())
         .map_err(|_| TelemetryError::BadRequest("Invalid pagination cursor.".to_owned()))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| TelemetryError::BadRequest("Invalid pagination cursor.".to_owned()))
+    let cursor: ActivityCursor = serde_json::from_slice(&bytes)
+        .map_err(|_| TelemetryError::BadRequest("Invalid pagination cursor.".to_owned()))?;
+    ActivityId::new(&cursor.id)
+        .map_err(|_| TelemetryError::BadRequest("Invalid pagination cursor.".to_owned()))?;
+    Ok(cursor)
 }
 
 /// Computes range averages across present numeric fields in a slice of wellness items.
@@ -446,6 +457,122 @@ pub fn map_engine_error(err: &EngineError) -> TelemetryError {
     }
 }
 
+/// Validated query parameters and CTL warmup fetch bound for multi-year comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedComparisonsQuery {
+    /// Anchor local calendar date.
+    pub as_of_date: NaiveDate,
+    /// Output horizon in years (`1..=5`).
+    pub years: u32,
+    /// Optional canonical sport filter.
+    pub sport: Option<SportCategory>,
+    /// Earliest date fetched (`Jan 1` of `as_of.year() - (years.max(2) - 1)` minus 42-day warmup).
+    pub fetch_start: NaiveDate,
+}
+
+/// Validates query parameters for `GET /api/v1/telemetry/comparisons`.
+///
+/// # Errors
+/// Returns [`TelemetryError::BadRequest`] on invalid `as_of_date`, out-of-range `years`, or
+/// unrecognized `sport`.
+pub fn resolve_comparisons_query(
+    query: &ComparisonsQuery,
+    today: NaiveDate,
+) -> Result<ResolvedComparisonsQuery, TelemetryError> {
+    let as_of_date = match query.as_of_date.as_deref() {
+        Some(raw) => parse_date_param(raw, "as_of_date")?,
+        None => today,
+    };
+    let years = query.years.unwrap_or(DEFAULT_COMPARISON_YEARS);
+    if !(MIN_COMPARISON_YEARS..=MAX_COMPARISON_YEARS).contains(&years) {
+        return Err(TelemetryError::BadRequest(format!(
+            "years must be between {MIN_COMPARISON_YEARS} and {MAX_COMPARISON_YEARS}."
+        )));
+    }
+    let sport = query
+        .sport
+        .as_deref()
+        .map(parse_sport_category)
+        .transpose()?;
+    let span_years = years.max(2);
+    let offset = i32::try_from(span_years.saturating_sub(1)).unwrap_or(1);
+    let start_year = as_of_date.year().saturating_sub(offset);
+    let jan_one = NaiveDate::from_ymd_opt(start_year, 1, 1)
+        .ok_or_else(|| TelemetryError::BadRequest("Invalid comparison year range.".to_owned()))?;
+    let fetch_start = jan_one - Duration::days(COMPARISON_CTL_WARMUP_DAYS);
+    Ok(ResolvedComparisonsQuery {
+        as_of_date,
+        years,
+        sport,
+        fetch_start,
+    })
+}
+
+/// Metadata seed used to build [`FitImportContext`] for upload or lazy re-parse.
+pub struct FitContextSeed<'a> {
+    /// Canonical activity ID.
+    pub activity_id: ActivityId,
+    /// Source ecosystem.
+    pub source: ActivitySource,
+    /// Upstream provider activity ID.
+    pub provider_activity_id: String,
+    /// Optional display name override.
+    pub name_override: Option<String>,
+    /// Optional local calendar date override.
+    pub local_date_override: Option<NaiveDate>,
+    /// Import timestamp (UTC).
+    pub imported_at: DateTime<Utc>,
+    /// Optional athlete physiological zones snapshot.
+    pub zones: Option<&'a PhysioZones>,
+}
+
+/// Builds a [`FitImportContext`] populating athlete HR/power thresholds when available.
+#[must_use]
+pub fn build_fit_import_context(seed: FitContextSeed<'_>) -> FitImportContext {
+    let zones = seed.zones;
+    FitImportContext {
+        activity_id: seed.activity_id,
+        source: seed.source,
+        provider_activity_id: seed.provider_activity_id,
+        name_override: seed.name_override,
+        imported_at: seed.imported_at,
+        local_date_override: seed.local_date_override,
+        user_hr_zones: zones.map_or_else(Vec::new, |z| z.hr_zones.clone()),
+        // ALLOW: FTP is well under 2^52.
+        #[allow(clippy::cast_precision_loss)]
+        ftp_watts: zones.and_then(|z| z.estimated_ftp_watts.map(|w| w as f64)),
+        // ALLOW: resting HR is a small positive integer.
+        #[allow(clippy::cast_precision_loss)]
+        resting_hr_bpm: zones.and_then(|z| z.resting_hr_bpm.map(|r| r as f64)),
+        // ALLOW: max HR is a small positive integer.
+        #[allow(clippy::cast_precision_loss)]
+        max_hr_bpm: zones.and_then(|z| z.hr_zones.last().map(|hz| hz.max_bpm as f64)),
+        threshold_pace_sec_per_km: None,
+    }
+}
+
+/// Applies persisted lazy FIT enrichment fields onto an in-memory [`Activity`] snapshot.
+pub fn merge_enrichment_into_activity(
+    activity: &mut Activity,
+    enrichment: &ParsedFitEnrichment<'_>,
+) {
+    activity.fit_parsed = true;
+    activity.stream_chunk_count = i64::try_from(enrichment.chunks.len()).unwrap_or(0);
+    activity.stream_sample_count = enrichment.chunks.iter().map(|c| c.sample_count).sum();
+    activity.laps = enrichment.laps.iter().take(MAX_LAPS).copied().collect();
+    activity.hr_zones_sec = enrichment.hr_zones_sec.to_vec();
+    if let Some(pz) = enrichment.power_zones_sec {
+        activity.power_zones_sec = Some(pz.to_vec());
+    }
+    if let Some(np) = enrichment.normalized_power_w {
+        activity.normalized_power_w = Some(np);
+    }
+    if let Some(mp) = enrichment.max_power_w {
+        activity.max_power_w = Some(mp);
+    }
+    activity.updated_at = enrichment.updated_at;
+}
+
 fn append_padded<T: Copy>(dest: &mut Vec<Option<T>>, src: &[Option<T>], target_len: usize) {
     let take = src.len().min(target_len);
     dest.extend_from_slice(&src[..take]);
@@ -603,5 +730,208 @@ mod tests {
         assert_eq!(res.computed_at, now);
         assert!(res.running.is_none());
         assert_eq!(res.general_health.zone2_weekly_minutes, 0);
+    }
+
+    #[test]
+    fn test_decode_cursor_rejects_invalid_doc_id_segment() {
+        let bad = ActivityCursor {
+            local_date: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
+            id: "../secret".to_owned(),
+        };
+        let encoded = encode_cursor(&bad);
+        assert!(matches!(
+            decode_cursor(&encoded),
+            Err(TelemetryError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn test_resolve_comparisons_query_defaults_warmup_and_validation() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let default_res = resolve_comparisons_query(&ComparisonsQuery::default(), today).unwrap();
+        assert_eq!(default_res.as_of_date, today);
+        assert_eq!(default_res.years, 5);
+        assert_eq!(default_res.sport, None);
+        // 5 years: 2023-01-01 minus 42 days = 2022-11-20.
+        assert_eq!(
+            default_res.fetch_start,
+            NaiveDate::from_ymd_opt(2022, 11, 20).unwrap()
+        );
+
+        let one_yr = resolve_comparisons_query(
+            &ComparisonsQuery {
+                as_of_date: Some("2026-06-15".to_owned()),
+                years: Some(1),
+                sport: Some("running".to_owned()),
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(one_yr.years, 1);
+        assert_eq!(one_yr.sport, Some(SportCategory::Running));
+        // Even years=1 fetches span_years=2 (2025-01-01 minus 42d = 2024-11-20) for YoY delta.
+        assert_eq!(
+            one_yr.fetch_start,
+            NaiveDate::from_ymd_opt(2024, 11, 20).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_resolve_comparisons_query_rejects_invalid_inputs() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let invalid = [
+            ComparisonsQuery {
+                years: Some(0),
+                ..ComparisonsQuery::default()
+            },
+            ComparisonsQuery {
+                years: Some(6),
+                ..ComparisonsQuery::default()
+            },
+            ComparisonsQuery {
+                sport: Some("cricket".to_owned()),
+                ..ComparisonsQuery::default()
+            },
+            ComparisonsQuery {
+                as_of_date: Some("not-a-date".to_owned()),
+                ..ComparisonsQuery::default()
+            },
+        ];
+        for query in invalid {
+            assert!(matches!(
+                resolve_comparisons_query(&query, today),
+                Err(TelemetryError::BadRequest(_))
+            ));
+        }
+    }
+
+    fn sample_unparsed_activity(aid: ActivityId, d: NaiveDate, now: DateTime<Utc>) -> Activity {
+        use switchback_domain::{AdherenceStatus, TssSource};
+        Activity {
+            id: aid,
+            source: ActivitySource::Mock,
+            provider_activity_id: "abc".to_owned(),
+            dedup_fingerprint: "fp".to_owned(),
+            name: "Kept Name".to_owned(),
+            sport_category: SportCategory::Cycling,
+            provider_activity_type: "cycling".to_owned(),
+            start_time: now,
+            end_time: None,
+            local_date: d,
+            duration_sec: 1800,
+            moving_time_sec: None,
+            distance_m: Some(12_000.0),
+            elevation_gain_m: None,
+            avg_hr_bpm: Some(140),
+            max_hr_bpm: None,
+            avg_power_w: Some(220),
+            normalized_power_w: None,
+            max_power_w: None,
+            avg_pace_sec_per_km: None,
+            avg_swim_pace_sec_per_100m: None,
+            avg_cadence: None,
+            calories: None,
+            training_load: Some(40.0),
+            intensity_factor: None,
+            tss_source: TssSource::Hr,
+            strength_volume_kg: None,
+            strength_sets: None,
+            hr_zones_sec: Vec::new(),
+            power_zones_sec: None,
+            laps: Vec::new(),
+            matched_plan_id: None,
+            matched_workout_id: None,
+            adherence_status: AdherenceStatus::Unlinked,
+            adherence_score: None,
+            fit_parsed: false,
+            stream_chunk_count: 0,
+            stream_sample_count: 0,
+            user_notes: None,
+            perceived_exertion: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn test_build_fit_import_context_maps_zones() {
+        use switchback_domain::HrZone;
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 9, 0, 0).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let zones = PhysioZones {
+            as_of_date: d,
+            weight_kg: Some(70.0),
+            vo2_max_running: Some(54.0),
+            vo2_max_cycling: None,
+            fitness_age: Some(29.0),
+            resting_hr_bpm: Some(48),
+            resting_hr_baseline_30d: None,
+            hrv_baseline_7d_ms: None,
+            hrv_baseline_30d_ms: None,
+            estimated_ftp_watts: Some(285),
+            estimated_ftp_w_per_kg: None,
+            critical_swim_speed_sec_per_100m: None,
+            hr_zones: vec![HrZone {
+                zone: 5,
+                label: "VO2".to_owned(),
+                min_bpm: 170,
+                max_bpm: 192,
+            }],
+            power_zones: Vec::new(),
+            updated_at: now,
+        };
+        let aid = ActivityId::new("mock__abc").unwrap();
+        let ctx = build_fit_import_context(FitContextSeed {
+            activity_id: aid,
+            source: ActivitySource::Mock,
+            provider_activity_id: "abc".to_owned(),
+            name_override: Some("Kept Name".to_owned()),
+            local_date_override: Some(d),
+            imported_at: now,
+            zones: Some(&zones),
+        });
+        assert_eq!(ctx.ftp_watts, Some(285.0));
+        assert_eq!(ctx.resting_hr_bpm, Some(48.0));
+        assert_eq!(ctx.max_hr_bpm, Some(192.0));
+        assert_eq!(ctx.local_date_override, Some(d));
+    }
+
+    #[test]
+    fn test_merge_enrichment_into_activity_updates_metrics() {
+        use switchback_domain::LapSummary;
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 9, 0, 0).unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let aid = ActivityId::new("mock__abc").unwrap();
+        let mut act = sample_unparsed_activity(aid.clone(), d, now);
+        let laps = vec![LapSummary {
+            lap_number: 1,
+            start_offset_sec: 0,
+            duration_sec: 1800,
+            distance_m: Some(12_000.0),
+            avg_hr_bpm: Some(140),
+            avg_power_w: Some(220),
+            avg_pace_sec_per_km: None,
+            avg_cadence: None,
+        }];
+        let pz = vec![100, 200];
+        merge_enrichment_into_activity(
+            &mut act,
+            &ParsedFitEnrichment {
+                activity_id: &aid,
+                chunks: &[],
+                laps: &laps,
+                hr_zones_sec: &[10, 20],
+                power_zones_sec: Some(&pz),
+                normalized_power_w: Some(240),
+                max_power_w: Some(390),
+                updated_at: now,
+            },
+        );
+        assert!(act.fit_parsed);
+        assert_eq!(act.laps, laps);
+        assert_eq!(act.hr_zones_sec, vec![10, 20]);
+        assert_eq!(act.power_zones_sec.as_deref(), Some(&pz[..]));
+        assert_eq!(act.normalized_power_w, Some(240));
+        assert_eq!(act.max_power_w, Some(390));
     }
 }

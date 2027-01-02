@@ -304,3 +304,387 @@ async fn test_upload_fit_security_gates_and_body_limit_override() {
         StatusCode::BAD_REQUEST,
     );
 }
+
+#[tokio::test]
+async fn test_initial_sync_for_fresh_user_uses_42_day_window() {
+    let state = common::build_state_for_fresh_user("fresh-athlete-42d").await;
+    let app = build_router(state);
+
+    let (status, _, job) =
+        common::send_dev_json(&app, Method::POST, "/api/v1/sync", &json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let start = chrono::NaiveDate::parse_from_str(
+        job["date_range"]["start_date"]
+            .as_str()
+            .expect("start_date"),
+        "%Y-%m-%d",
+    )
+    .expect("valid start_date");
+    let end = chrono::NaiveDate::parse_from_str(
+        job["date_range"]["end_date"].as_str().expect("end_date"),
+        "%Y-%m-%d",
+    )
+    .expect("valid end_date");
+    assert_eq!(
+        (end - start).num_days(),
+        41,
+        "default initial sync must be 42 inclusive days"
+    );
+}
+
+#[tokio::test]
+async fn test_progressive_backfill_chunk_chaining_and_status() {
+    let state = common::build_local_dev_state().await;
+    let app = build_router(state);
+
+    let (_, _, props_before) = common::get_dev_json(&app, "/api/v1/proposals").await;
+    let proposals_before_count = props_before["items"].as_array().expect("items").len();
+
+    let (bad_status, bad_headers, bad_bytes) = common::send_json_with_headers(
+        &app,
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/api/v1/sync/backfill",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "horizon_days": 999 }),
+        },
+    )
+    .await;
+    common::assert_problem_json(
+        bad_status,
+        &bad_headers,
+        &bad_bytes,
+        StatusCode::BAD_REQUEST,
+    );
+
+    let (cfg_status, _, cfg_json) = common::send_dev_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync/backfill",
+        &json!({ "horizon_days": 1095 }),
+    )
+    .await;
+    assert_eq!(cfg_status, StatusCode::OK);
+    assert_eq!(cfg_json["status"], "in_progress");
+    assert_eq!(cfg_json["horizon_days"], 1095);
+    assert_eq!(cfg_json["background_assist"], true);
+    let cursor = chrono::NaiveDate::parse_from_str(
+        cfg_json["backfill_cursor_date"]
+            .as_str()
+            .expect("backfill_cursor_date"),
+        "%Y-%m-%d",
+    )
+    .expect("valid cursor");
+
+    let (st_status, _, st_json) = common::get_dev_json(&app, "/api/v1/sync/status").await;
+    assert_eq!(st_status, StatusCode::OK);
+    assert_eq!(st_json["backfill"]["status"], "in_progress");
+
+    let chunk_start = cursor - chrono::Duration::days(59);
+    let (chunk_status, _, chunk_json) = common::send_dev_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        &json!({
+            "start_date": chunk_start.to_string(),
+            "end_date": cursor.to_string(),
+            "historical_backfill": true,
+            "include_fit_streams": false
+        }),
+    )
+    .await;
+    assert_eq!(chunk_status, StatusCode::OK);
+    assert!(chunk_json["triage"].is_null());
+    assert_eq!(chunk_json["counts"]["proposals_created"], 0);
+    assert_eq!(chunk_json["counts"]["streams_parsed"], 0);
+
+    let (_, _, props_after) = common::get_dev_json(&app, "/api/v1/proposals").await;
+    assert_eq!(
+        props_after["items"].as_array().expect("items").len(),
+        proposals_before_count,
+        "historical backfill chunk must not emit proposals"
+    );
+
+    let (_, _, st_after_chunk) = common::get_dev_json(&app, "/api/v1/sync/status").await;
+    assert_eq!(st_after_chunk["backfill"]["chunks_completed"], 1);
+    assert!(
+        st_after_chunk["backfill"]["activities_imported"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    let next_cursor = chrono::NaiveDate::parse_from_str(
+        st_after_chunk["backfill"]["backfill_cursor_date"]
+            .as_str()
+            .expect("advanced cursor"),
+        "%Y-%m-%d",
+    )
+    .expect("valid advanced cursor");
+    assert!(next_cursor < cursor, "backfill cursor must move backward");
+}
+
+#[tokio::test]
+async fn test_progressive_backfill_pause_resume_cancel_and_conflict() {
+    let state = common::build_local_dev_state().await;
+    let app = build_router(state);
+
+    let (cfg_status, _, _) = common::send_dev_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync/backfill",
+        &json!({ "horizon_days": 1095 }),
+    )
+    .await;
+    assert_eq!(cfg_status, StatusCode::OK);
+
+    let (pause_st, _, pause_json) = common::send_dev_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/sync/backfill",
+        &json!({ "action": "pause" }),
+    )
+    .await;
+    assert_eq!(pause_st, StatusCode::OK);
+    assert_eq!(pause_json["status"], "paused");
+
+    let (resume_st, _, resume_json) = common::send_dev_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/sync/backfill",
+        &json!({ "action": "resume" }),
+    )
+    .await;
+    assert_eq!(resume_st, StatusCode::OK);
+    assert_eq!(resume_json["status"], "in_progress");
+
+    let (cancel_st, _, cancel_json) = common::send_dev_json(
+        &app,
+        Method::PATCH,
+        "/api/v1/sync/backfill",
+        &json!({ "action": "cancel" }),
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::OK);
+    assert_eq!(cancel_json["status"], "cancelled");
+    assert!(cancel_json["backfill_cursor_date"].is_null());
+    assert_eq!(cancel_json["background_assist"], false);
+
+    let (inv_st, inv_headers, inv_bytes) = common::send_json_with_headers(
+        &app,
+        &common::JsonRequest {
+            method: Method::PATCH,
+            uri: "/api/v1/sync/backfill",
+            bearer_token: Some(DEV_LOCAL_TOKEN),
+            extra_headers: &[],
+            body: &json!({ "action": "resume" }),
+        },
+    )
+    .await;
+    common::assert_problem_json(inv_st, &inv_headers, &inv_bytes, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn test_cron_sync_chips_away_historical_backfill_chunk() {
+    let state = common::build_state_with_cron_verifier().await;
+    let app = build_router(state);
+
+    let (cfg_status, _, _) = common::send_dev_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync/backfill",
+        &json!({ "horizon_days": 1095, "background_assist": true }),
+    )
+    .await;
+    assert_eq!(cfg_status, StatusCode::OK);
+
+    let cron_body = json!({
+        "slot": "manual_batch",
+        "triggered_at": "2027-01-02T11:00:00Z",
+        "target_uids": null
+    });
+    let (ok_status, _, ok_bytes) = common::send_json_with_headers(
+        &app,
+        &common::JsonRequest {
+            method: Method::POST,
+            uri: "/internal/cron/sync",
+            bearer_token: Some(common::VALID_CRON_OIDC_TOKEN),
+            extra_headers: &[],
+            body: &cron_body,
+        },
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK);
+    let ok_json = common::decode_json(&ok_bytes);
+    assert!(
+        ok_json["backfill_chunks_run"].as_u64().unwrap_or(0) >= 1,
+        "expected cron to advance at least 1 backfill chunk: {ok_json}"
+    );
+
+    let (_, _, st_json) = common::get_dev_json(&app, "/api/v1/sync/status").await;
+    assert!(
+        st_json["backfill"]["chunks_completed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[tokio::test]
+async fn test_lazy_parse_fit_enriches_historical_activity_and_is_idempotent() {
+    let state = common::build_local_dev_state().await;
+    let today = state.clock.now_utc().date_naive();
+    let app = build_router(state);
+
+    // Import an older historical chunk without FIT parsing
+    let end_date = today - chrono::Duration::days(60);
+    let start_date = end_date - chrono::Duration::days(30);
+    let (sync_st, _, _) = common::send_dev_json(
+        &app,
+        Method::POST,
+        "/api/v1/sync",
+        &json!({
+            "start_date": start_date.to_string(),
+            "end_date": end_date.to_string(),
+            "historical_backfill": true,
+            "include_fit_streams": false
+        }),
+    )
+    .await;
+    assert_eq!(sync_st, StatusCode::OK);
+
+    let (list_st, _, list_json) = common::get_dev_json(
+        &app,
+        &format!(
+            "/api/v1/telemetry/activities?start_date={start_date}&end_date={end_date}&limit=20"
+        ),
+    )
+    .await;
+    assert_eq!(list_st, StatusCode::OK);
+    let unparsed_id = list_json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["fit_parsed"] == false)
+        .and_then(|item| item["activity_id"].as_str())
+        .expect("expected at least one unparsed historical activity")
+        .to_owned();
+
+    // Unknown activity ID -> 404
+    let (missing_st, missing_headers, missing_bytes) = common::send_empty(
+        &app,
+        Method::POST,
+        "/api/v1/telemetry/activities/mock__does-not-exist/parse-fit",
+        Some(DEV_LOCAL_TOKEN),
+    )
+    .await;
+    common::assert_problem_json(
+        missing_st,
+        &missing_headers,
+        &missing_bytes,
+        StatusCode::NOT_FOUND,
+    );
+
+    // Parse historical activity lazily -> 200 OK with streams, laps, and HR zones
+    let (parse_st, _, parsed) = common::send_dev_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/telemetry/activities/{unparsed_id}/parse-fit"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(parse_st, StatusCode::OK);
+    assert_eq!(parsed["fit_parsed"], true);
+    assert_eq!(parsed["has_streams"], true);
+    assert!(!parsed["laps"].as_array().expect("laps").is_empty());
+    assert!(
+        !parsed["hr_zone_seconds"]
+            .as_array()
+            .expect("hr_zone_seconds")
+            .is_empty()
+    );
+
+    let (str_st, _, streams) = common::get_dev_json(
+        &app,
+        &format!("/api/v1/telemetry/activities/{unparsed_id}/streams"),
+    )
+    .await;
+    assert_eq!(str_st, StatusCode::OK);
+    let sample_count = streams["sample_count"].as_u64().expect("sample_count");
+    assert!(sample_count > 0);
+
+    // Repeat parse-fit is idempotent
+    let (repeat_st, _, repeat_parsed) = common::send_dev_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/telemetry/activities/{unparsed_id}/parse-fit"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(repeat_st, StatusCode::OK);
+    assert_eq!(repeat_parsed["fit_parsed"], true);
+    assert_eq!(repeat_parsed["has_streams"], true);
+    assert_eq!(repeat_parsed["laps"], parsed["laps"]);
+    assert_eq!(repeat_parsed["hr_zone_seconds"], parsed["hr_zone_seconds"]);
+}
+
+#[tokio::test]
+async fn test_multi_year_comparisons_endpoint_returns_coverage_mom_ytd_and_years() {
+    let state = common::build_local_dev_state().await;
+    let today = state.clock.now_utc().date_naive();
+    let app = build_router(state);
+
+    // Backfill one chunk ~1 year ago and one chunk ~2 years ago
+    for days_ago in [365_i64, 730_i64] {
+        let end_date = today - chrono::Duration::days(days_ago);
+        let start_date = end_date - chrono::Duration::days(40);
+        let (st, _, _) = common::send_dev_json(
+            &app,
+            Method::POST,
+            "/api/v1/sync",
+            &json!({
+                "start_date": start_date.to_string(),
+                "end_date": end_date.to_string(),
+                "historical_backfill": true,
+                "include_fit_streams": false
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (cmp_st, _, cmp_json) =
+        common::get_dev_json(&app, "/api/v1/telemetry/comparisons?years=3").await;
+    assert_eq!(cmp_st, StatusCode::OK);
+    assert_eq!(cmp_json["years"], 3);
+    assert!(
+        cmp_json["coverage"]["total_activities"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        cmp_json["coverage"]["years_covered"]
+            .as_array()
+            .expect("years_covered")
+            .len()
+            >= 2
+    );
+    assert!(cmp_json["mom"]["current"].is_object());
+    assert!(cmp_json["mom"]["previous_month"].is_object());
+    assert!(cmp_json["mom"]["prior_year_month"].is_object());
+    assert_eq!(
+        cmp_json["ytd"]["series"]
+            .as_array()
+            .expect("ytd series")
+            .len(),
+        3
+    );
+    assert_eq!(
+        cmp_json["calendar_years"]
+            .as_array()
+            .expect("calendar_years")
+            .len(),
+        3
+    );
+}

@@ -168,7 +168,7 @@ variable "rate_limit_general_per_min" {
 variable "rate_limit_sync_per_hour" {
   description = "Manual sync rate limit per user per hour."
   type        = number
-  default     = 12
+  default     = 60
 }
 
 variable "rate_limit_coach_per_min" {

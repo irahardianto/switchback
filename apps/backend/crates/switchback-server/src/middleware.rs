@@ -56,7 +56,7 @@ const GOOGLE_OIDC_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 pub enum RateLimitTier {
     /// General authenticated `/api/v1/**` routes (per `uid`, default `120 / 60s`).
     General,
-    /// `POST /api/v1/sync` (per `uid`, default `12 / 3600s`).
+    /// `POST /api/v1/sync` (per `uid`, default `60 / 3600s`).
     Sync,
     /// Coach SSE stream messages (per `uid`, default `20 / 60s`).
     CoachStream,

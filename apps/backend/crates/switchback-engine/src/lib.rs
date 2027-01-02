@@ -5,6 +5,7 @@
 //! pool (`tokio::task::spawn_blocking`).
 
 pub mod benchmarks;
+pub mod comparisons;
 pub mod error;
 pub mod fit;
 pub mod load;
@@ -19,6 +20,11 @@ pub use benchmarks::{
     compute_power_duration_curve, compute_vdot, compute_vo2_max_trend_slope,
     derive_cycling_benchmarks, derive_general_health_benchmarks, derive_running_benchmarks,
     derive_swimming_benchmarks, estimate_ftp_watts, project_race_times,
+};
+pub use comparisons::{
+    ComparisonInput, HistoryCoverage, MetricDelta, MomComparison, PeriodBenchmarks, PeriodDeltas,
+    PeriodLoadMetrics, PeriodSnapshot, PeriodWellnessAverages, SportVolumeSummary,
+    TrainingComparisons, YtdComparison, compute_comparisons, format_coach_history_digest,
 };
 pub use error::EngineError;
 pub use fit::{

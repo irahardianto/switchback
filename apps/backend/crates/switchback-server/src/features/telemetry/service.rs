@@ -1,10 +1,14 @@
 //! Business orchestration service for the `telemetry` vertical slice.
 
 use std::sync::Arc;
+use std::time::Instant;
 
-use chrono::Duration;
-use switchback_domain::{ActivityId, ActivitySource, Clock, UserId};
-use switchback_engine::{FitImportContext, MAX_COMPRESSED_BYTES, parse_fit_or_zip};
+use chrono::{DateTime, Duration, Utc};
+use switchback_domain::{Activity, ActivityId, ActivitySource, Clock, UserId};
+use switchback_engine::{
+    ComparisonInput, MAX_COMPRESSED_BYTES, ParsedFitActivity, TrainingComparisons,
+    compute_comparisons, parse_fit_or_zip,
+};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -12,32 +16,46 @@ use crate::features::telemetry::error::TelemetryError;
 use crate::features::telemetry::logic;
 use crate::features::telemetry::models::{
     ActivitiesPageResponse, ActivitiesQuery, ActivityDetailResponse, ActivityStreamsResponse,
-    ActivitySummaryDto, BenchmarksResponse, BiometricsResponse, DailyWellnessItem, StreamsQuery,
-    WellnessListResponse, WellnessQuery,
+    ActivitySummaryDto, BenchmarksResponse, BiometricsResponse, ComparisonsQuery,
+    DailyWellnessItem, StreamsQuery, TrainingComparisonsResponse, WellnessListResponse,
+    WellnessQuery,
 };
-use crate::features::telemetry::repo::{DefaultUtcTzPort, TelemetryRepo, TelemetryUserTzPort};
+use crate::features::telemetry::repo::{
+    DefaultUtcTzPort, ParsedFitEnrichment, TelemetryFitProviderPort, TelemetryRepo,
+    TelemetryUserTzPort, UnavailableFitProviderPort,
+};
 
 /// Maximum concurrent FIT/ZIP parses permitted per server container (`512Mi` Cloud Run guard).
 pub const MAX_CONCURRENT_FIT_PARSES: usize = 2;
 
 /// Constructor-injected service serving wellness, biometrics, activities, streams,
-/// deterministic benchmarks, and safe FIT/ZIP uploads.
+/// deterministic benchmarks, multi-year comparisons, and safe FIT/ZIP uploads and parsing.
 pub struct TelemetryService {
     repo: Arc<dyn TelemetryRepo>,
     clock: Arc<dyn Clock>,
     tz_port: Arc<dyn TelemetryUserTzPort>,
+    fit_provider: Arc<dyn TelemetryFitProviderPort>,
     max_fit_upload_bytes: usize,
     fit_parse_semaphore: Arc<Semaphore>,
 }
 
+struct FitErrorMarker<'a> {
+    operation: &'static str,
+    uid: &'a UserId,
+    activity_id: &'a ActivityId,
+    message: &'a str,
+    now: DateTime<Utc>,
+}
+
 impl TelemetryService {
-    /// Constructs a new [`TelemetryService`] defaulting user timezone resolution to `UTC`.
+    /// Constructs a new [`TelemetryService`] defaulting timezone to `UTC` and FIT downloads to unavailable.
     #[must_use]
     pub fn new(repo: Arc<dyn TelemetryRepo>, clock: Arc<dyn Clock>) -> Self {
         Self {
             repo,
             clock,
             tz_port: Arc::new(DefaultUtcTzPort),
+            fit_provider: Arc::new(UnavailableFitProviderPort),
             max_fit_upload_bytes: MAX_COMPRESSED_BYTES,
             fit_parse_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FIT_PARSES)),
         }
@@ -47,6 +65,13 @@ impl TelemetryService {
     #[must_use]
     pub fn with_tz_port(mut self, tz_port: Arc<dyn TelemetryUserTzPort>) -> Self {
         self.tz_port = tz_port;
+        self
+    }
+
+    /// Attaches a [`TelemetryFitProviderPort`] for lazy on-demand FIT downloads.
+    #[must_use]
+    pub fn with_fit_provider(mut self, provider: Arc<dyn TelemetryFitProviderPort>) -> Self {
+        self.fit_provider = provider;
         self
     }
 
@@ -235,6 +260,235 @@ impl TelemetryService {
         ))
     }
 
+    /// Returns deterministic multi-sport comparisons as the raw engine report for internal adapters.
+    ///
+    /// # Errors
+    /// Returns [`TelemetryError::BadRequest`] on invalid query params or storage failure.
+    pub async fn get_comparisons_report(
+        &self,
+        uid: &UserId,
+        query: &ComparisonsQuery,
+    ) -> Result<TrainingComparisons, TelemetryError> {
+        let started = Instant::now();
+        tracing::info!(
+            operation = "get_comparisons",
+            uid = %uid,
+            years = ?query.years,
+            sport = ?query.sport,
+            "computing training comparisons"
+        );
+        let result = self.run_comparisons_query(uid, query).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        log_comparisons_outcome(uid, duration_ms, &result);
+        result
+    }
+
+    /// Returns deterministic `YoY`, `MoM`, `YTD`, and calendar-year comparisons (`GET /telemetry/comparisons`).
+    ///
+    /// # Errors
+    /// Returns [`TelemetryError::BadRequest`] on invalid query params or storage failure.
+    pub async fn get_comparisons(
+        &self,
+        uid: &UserId,
+        query: &ComparisonsQuery,
+    ) -> Result<TrainingComparisonsResponse, TelemetryError> {
+        self.get_comparisons_report(uid, query).await
+    }
+
+    async fn run_comparisons_query(
+        &self,
+        uid: &UserId,
+        query: &ComparisonsQuery,
+    ) -> Result<TrainingComparisons, TelemetryError> {
+        let tz = self.tz_port.user_timezone(uid).await;
+        let today = self.clock.today_in_tz(tz);
+        let resolved = logic::resolve_comparisons_query(query, today)?;
+        // Unfiltered range fetches keep coverage metadata truthful across all sports.
+        let activities = self
+            .repo
+            .list_all_activities_in_range(uid, resolved.fetch_start, resolved.as_of_date)
+            .await?;
+        let wellness = self
+            .repo
+            .list_wellness(uid, resolved.fetch_start, resolved.as_of_date)
+            .await?;
+        Ok(compute_comparisons(&ComparisonInput {
+            as_of_date: resolved.as_of_date,
+            years: resolved.years,
+            sport_filter: resolved.sport,
+            activities: &activities,
+            wellness: &wellness,
+        }))
+    }
+
+    /// Lazily downloads, parses (`spawn_blocking`), and persists FIT streams and derived metrics
+    /// for an existing provider-backed activity (`POST /telemetry/activities/{id}/parse-fit`).
+    ///
+    /// # Errors
+    /// Returns `400` on invalid activity ID, manual activity, or corrupt FIT/ZIP; `404` if missing;
+    /// `413`/`415` on archive violations; `429`/`502`/`503` on provider or concurrency limits.
+    pub async fn parse_activity_fit(
+        &self,
+        uid: &UserId,
+        raw_activity_id: &str,
+    ) -> Result<ActivityDetailResponse, TelemetryError> {
+        let started = Instant::now();
+        let Ok(activity_id) = ActivityId::new(raw_activity_id) else {
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(
+                operation = "parse_activity_fit",
+                uid = %uid,
+                raw_len = raw_activity_id.len(),
+                duration_ms,
+                "rejected invalid activity_id for lazy FIT parse"
+            );
+            return Err(TelemetryError::BadRequest(
+                "Invalid activity ID.".to_owned(),
+            ));
+        };
+        tracing::info!(
+            operation = "parse_activity_fit",
+            uid = %uid,
+            activity_id = %activity_id,
+            "starting lazy FIT parse"
+        );
+        let result = self.execute_parse_activity_fit(uid, &activity_id).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        log_parse_fit_outcome(uid, &activity_id, duration_ms, &result);
+        result
+    }
+
+    async fn execute_parse_activity_fit(
+        &self,
+        uid: &UserId,
+        activity_id: &ActivityId,
+    ) -> Result<ActivityDetailResponse, TelemetryError> {
+        let mut activity = self
+            .repo
+            .get_activity(uid, activity_id)
+            .await?
+            .ok_or_else(|| TelemetryError::NotFound("Activity not found.".to_owned()))?;
+        if activity.fit_parsed {
+            return Ok(ActivityDetailResponse::from(&activity));
+        }
+        if activity.source == ActivitySource::Manual {
+            return Err(TelemetryError::BadRequest(
+                "Manual FIT uploads cannot be re-fetched from a health provider.".to_owned(),
+            ));
+        }
+        let now = self.clock.now_utc();
+        let parsed = self.download_and_parse_fit(uid, &activity, now).await?;
+        let enrichment = ParsedFitEnrichment {
+            activity_id,
+            chunks: &parsed.chunks,
+            laps: &parsed.activity.laps,
+            hr_zones_sec: &parsed.activity.hr_zones_sec,
+            power_zones_sec: parsed.activity.power_zones_sec.as_deref(),
+            normalized_power_w: parsed.activity.normalized_power_w,
+            max_power_w: parsed.activity.max_power_w,
+            updated_at: now,
+        };
+        if let Err(err) = self
+            .repo
+            .apply_parsed_fit_enrichment(uid, &enrichment)
+            .await
+        {
+            self.record_fit_error(FitErrorMarker {
+                operation: "parse_activity_fit",
+                uid,
+                activity_id,
+                message: "Failed to persist stream chunks.",
+                now,
+            })
+            .await;
+            return Err(err);
+        }
+        logic::merge_enrichment_into_activity(&mut activity, &enrichment);
+        Ok(ActivityDetailResponse::from(&activity))
+    }
+
+    async fn download_and_parse_fit(
+        &self,
+        uid: &UserId,
+        activity: &Activity,
+        now: DateTime<Utc>,
+    ) -> Result<ParsedFitActivity, TelemetryError> {
+        let raw_bytes = self
+            .fit_provider
+            .download_activity_fit_zip(uid, activity)
+            .await?;
+        if raw_bytes.len() > MAX_COMPRESSED_BYTES {
+            let mapped = TelemetryError::PayloadTooLarge(format!(
+                "Downloaded FIT/ZIP archive exceeds maximum allowed size of {MAX_COMPRESSED_BYTES} bytes."
+            ));
+            self.record_fit_error(FitErrorMarker {
+                operation: "parse_activity_fit",
+                uid,
+                activity_id: &activity.id,
+                message: &mapped.to_string(),
+                now,
+            })
+            .await;
+            return Err(mapped);
+        }
+        let zones = self.repo.get_physio_zones(uid).await?;
+        let ctx = logic::build_fit_import_context(logic::FitContextSeed {
+            activity_id: activity.id.clone(),
+            source: activity.source,
+            provider_activity_id: activity.provider_activity_id.clone(),
+            name_override: Some(activity.name.clone()),
+            local_date_override: Some(activity.local_date),
+            imported_at: now,
+            zones: zones.as_ref(),
+        });
+        let permit = Arc::clone(&self.fit_parse_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                TelemetryError::ServiceUnavailable(
+                    "FIT parser is busy; please retry shortly.".to_owned(),
+                )
+            })?;
+        let parse_res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            parse_fit_or_zip(&raw_bytes, &ctx)
+        })
+        .await
+        .map_err(|err| {
+            TelemetryError::Internal(anyhow::anyhow!("FIT parser task panicked: {err}"))
+        })?;
+        match parse_res {
+            Ok(parsed) => Ok(parsed),
+            Err(engine_err) => {
+                let mapped = logic::map_engine_error(&engine_err);
+                self.record_fit_error(FitErrorMarker {
+                    operation: "parse_activity_fit",
+                    uid,
+                    activity_id: &activity.id,
+                    message: &mapped.to_string(),
+                    now,
+                })
+                .await;
+                Err(mapped)
+            }
+        }
+    }
+
+    async fn record_fit_error(&self, marker: FitErrorMarker<'_>) {
+        if let Err(mark_err) = self
+            .repo
+            .mark_activity_fit_error(marker.uid, marker.activity_id, marker.message, marker.now)
+            .await
+        {
+            tracing::warn!(
+                operation = marker.operation,
+                uid = %marker.uid,
+                activity_id = %marker.activity_id,
+                error = %mark_err,
+                "failed persisting fit_parse_error marker"
+            );
+        }
+    }
+
     /// Safely validates, parses (`spawn_blocking`), commits chunks first, and persists an uploaded
     /// `.fit` or `.zip` activity (`POST /api/v1/telemetry/activities/upload-fit`).
     ///
@@ -260,36 +514,19 @@ impl TelemetryService {
         let now = self.clock.now_utc();
         let zones = self.repo.get_physio_zones(uid).await?;
         let raw_uuid = Uuid::new_v4().to_string();
-        let activity_id_str = format!("manual__{raw_uuid}");
-        let activity_id = ActivityId::new(&activity_id_str).map_err(|err| {
+        let activity_id = ActivityId::new(format!("manual__{raw_uuid}")).map_err(|err| {
             TelemetryError::Internal(anyhow::anyhow!("invalid activity id: {err}"))
         })?;
 
-        let ctx = FitImportContext {
-            activity_id: activity_id.clone(),
+        let ctx = logic::build_fit_import_context(logic::FitContextSeed {
+            activity_id,
             source: ActivitySource::Manual,
             provider_activity_id: raw_uuid,
             name_override: sanitized_name,
-            imported_at: now,
             local_date_override: None,
-            user_hr_zones: zones.as_ref().map_or_else(Vec::new, |z| z.hr_zones.clone()),
-            // ALLOW: FTP is well under 2^52.
-            #[allow(clippy::cast_precision_loss)]
-            ftp_watts: zones
-                .as_ref()
-                .and_then(|z| z.estimated_ftp_watts.map(|w| w as f64)),
-            // ALLOW: resting HR is a small positive integer.
-            #[allow(clippy::cast_precision_loss)]
-            resting_hr_bpm: zones
-                .as_ref()
-                .and_then(|z| z.resting_hr_bpm.map(|r| r as f64)),
-            // ALLOW: max HR is a small positive integer.
-            #[allow(clippy::cast_precision_loss)]
-            max_hr_bpm: zones
-                .as_ref()
-                .and_then(|z| z.hr_zones.last().map(|hz| hz.max_bpm as f64)),
-            threshold_pace_sec_per_km: None,
-        };
+            imported_at: now,
+            zones: zones.as_ref(),
+        });
 
         let permit = Arc::clone(&self.fit_parse_semaphore)
             .try_acquire_owned()
@@ -324,10 +561,14 @@ impl TelemetryService {
             .replace_activity_streams(uid, &activity.id, &parsed.chunks, now)
             .await
         {
-            let _ = self
-                .repo
-                .mark_activity_fit_error(uid, &activity.id, "Failed to persist stream chunks.", now)
-                .await;
+            self.record_fit_error(FitErrorMarker {
+                operation: "upload_fit",
+                uid,
+                activity_id: &activity.id,
+                message: "Failed to persist stream chunks.",
+                now,
+            })
+            .await;
             return Err(err);
         }
 
@@ -373,6 +614,57 @@ impl TelemetryService {
             }
         }
         Ok(out)
+    }
+}
+
+fn log_comparisons_outcome(
+    uid: &UserId,
+    duration_ms: u64,
+    result: &Result<TrainingComparisons, TelemetryError>,
+) {
+    match result {
+        Ok(report) => tracing::info!(
+            operation = "get_comparisons",
+            uid = %uid,
+            duration_ms,
+            total_activities = report.coverage.total_activities,
+            total_wellness_days = report.coverage.total_wellness_days,
+            "training comparisons computed"
+        ),
+        Err(err) => tracing::warn!(
+            operation = "get_comparisons",
+            uid = %uid,
+            duration_ms,
+            error = %err,
+            "training comparisons failed"
+        ),
+    }
+}
+
+fn log_parse_fit_outcome(
+    uid: &UserId,
+    activity_id: &ActivityId,
+    duration_ms: u64,
+    result: &Result<ActivityDetailResponse, TelemetryError>,
+) {
+    match result {
+        Ok(detail) => tracing::info!(
+            operation = "parse_activity_fit",
+            uid = %uid,
+            activity_id = %detail.summary.activity_id,
+            duration_ms,
+            fit_parsed = detail.summary.fit_parsed,
+            has_streams = detail.summary.has_streams,
+            "lazy FIT parse succeeded"
+        ),
+        Err(err) => tracing::warn!(
+            operation = "parse_activity_fit",
+            uid = %uid,
+            activity_id = %activity_id,
+            duration_ms,
+            error = %err,
+            "lazy FIT parse failed"
+        ),
     }
 }
 
@@ -531,3 +823,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "service_test.rs"]
+mod extra_tests;

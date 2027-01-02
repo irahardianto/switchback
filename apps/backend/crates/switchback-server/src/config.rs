@@ -966,7 +966,7 @@ fn parse_operational_limits(
 ) -> Result<OperationalLimits, ConfigError> {
     Ok(OperationalLimits {
         general_per_min: parse_u32_min(vars, env_keys::RATE_LIMIT_GENERAL_PER_MIN, 120, 1)?,
-        sync_per_hour: parse_u32_min(vars, env_keys::RATE_LIMIT_SYNC_PER_HOUR, 12, 1)?,
+        sync_per_hour: parse_u32_min(vars, env_keys::RATE_LIMIT_SYNC_PER_HOUR, 60, 1)?,
         coach_per_min: parse_u32_min(vars, env_keys::RATE_LIMIT_COACH_PER_MIN, 20, 1)?,
         request_timeout_secs: parse_int_range(vars, env_keys::REQUEST_TIMEOUT_SECS, 45, 5, 55)?,
         max_fit_upload_bytes: parse_int_range(
@@ -1138,6 +1138,7 @@ mod tests {
         assert_eq!(cfg.storage_mode, StorageMode::Memory);
         assert_eq!(cfg.provider_mode, ProviderMode::Mock);
         assert_eq!(cfg.ai_mode, AiMode::Mock);
+        assert_eq!(cfg.rate_limit_sync_per_hour, 60);
     }
 
     #[test]

@@ -313,3 +313,188 @@ async fn test_coach_inline_proposal_dismiss_and_repeat_conflict() {
         StatusCode::CONFLICT,
     );
 }
+
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod comparisons_coach_test {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use switchback_ai::{
+        AiError, LlmEventStream, LlmJsonRequest, LlmProvider, LlmRequest, LlmResponse, LlmRole,
+        LlmStreamEvent, MockSystemOneClient, TokenUsage, ToolCall, tool_names,
+    };
+    use switchback_domain::{DecisionLayer, UserId};
+    use switchback_server::features::coach::{
+        CoachAiResolver, CoachError, CoachUserContext, ResolvedCoachAi,
+    };
+    use switchback_server::integration::build_app_state_with_coach_ai;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    struct ScriptedComparisonsLlm {
+        system_prompts: Arc<Mutex<Vec<Option<String>>>>,
+        tool_outputs: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedComparisonsLlm {
+        fn provider_name(&self) -> &'static str {
+            "mock"
+        }
+
+        fn default_model(&self) -> &'static str {
+            "mock-comparisons"
+        }
+
+        async fn generate(&self, _request: &LlmRequest) -> Result<LlmResponse, AiError> {
+            Err(AiError::BadRequest("unused".to_owned()))
+        }
+
+        async fn generate_json(&self, _request: &LlmJsonRequest) -> Result<LlmResponse, AiError> {
+            Err(AiError::BadRequest("unused".to_owned()))
+        }
+
+        async fn stream_chat(&self, request: LlmRequest) -> Result<LlmEventStream, AiError> {
+            self.system_prompts
+                .lock()
+                .expect("lock prompts")
+                .push(request.system_prompt.clone());
+            let mut seen_tool = false;
+            for msg in &request.messages {
+                if msg.role == LlmRole::Tool {
+                    seen_tool = true;
+                    self.tool_outputs
+                        .lock()
+                        .expect("lock tool outputs")
+                        .push(msg.content.clone());
+                }
+            }
+
+            let (tx, rx) = mpsc::channel(8);
+            if seen_tool {
+                let _ = tx
+                    .send(Ok(LlmStreamEvent::Delta {
+                        text: "Your multi-year consistency is trending up.".to_owned(),
+                    }))
+                    .await;
+            } else {
+                let _ = tx
+                    .send(Ok(LlmStreamEvent::ToolCall(ToolCall {
+                        id: "tc-cmp-1".to_owned(),
+                        name: tool_names::GET_TRAINING_COMPARISONS.to_owned(),
+                        arguments: json!({ "years": 3 }),
+                    })))
+                    .await;
+            }
+            let _ = tx
+                .send(Ok(LlmStreamEvent::Usage(TokenUsage::new(
+                    "mock",
+                    "mock-comparisons",
+                    30,
+                    12,
+                ))))
+                .await;
+            let _ = tx
+                .send(Ok(LlmStreamEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                }))
+                .await;
+            Ok(rx)
+        }
+    }
+
+    struct ScriptedComparisonsResolver {
+        llm: Arc<ScriptedComparisonsLlm>,
+    }
+
+    #[async_trait]
+    impl CoachAiResolver for ScriptedComparisonsResolver {
+        async fn resolve(
+            &self,
+            _uid: &UserId,
+            _ctx: &CoachUserContext,
+        ) -> Result<ResolvedCoachAi, CoachError> {
+            Ok(ResolvedCoachAi {
+                system_one: Arc::new(MockSystemOneClient::new()),
+                system_one_model: "mock-jev".to_owned(),
+                chat_llm: Arc::clone(&self.llm) as Arc<dyn LlmProvider>,
+                chat_llm_model: Some("mock-comparisons".to_owned()),
+                planning_llm: Arc::clone(&self.llm) as Arc<dyn LlmProvider>,
+                planning_llm_model: Some("mock-comparisons".to_owned()),
+                decision_layer: DecisionLayer::Mock,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_coach_stream_forwards_training_history_digest_and_invokes_comparisons_tool() {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let tool_outputs = Arc::new(Mutex::new(Vec::new()));
+        let llm = Arc::new(ScriptedComparisonsLlm {
+            system_prompts: Arc::clone(&prompts),
+            tool_outputs: Arc::clone(&tool_outputs),
+        });
+        let resolver = Arc::new(ScriptedComparisonsResolver { llm });
+        let config = common::build_local_dev_config();
+        let state = build_app_state_with_coach_ai(config, CancellationToken::new(), resolver)
+            .await
+            .expect("build app state with scripted coach resolver");
+        let app = build_router(state);
+
+        let (_, _, created) = common::send_dev_json(
+            &app,
+            Method::POST,
+            "/api/v1/coach/conversations",
+            &json!({ "title": "Multi-year review" }),
+        )
+        .await;
+        let conv_id = created["conversation_id"]
+            .as_str()
+            .expect("conversation_id")
+            .to_owned();
+
+        let (sse_status, _, sse_bytes) = common::send_json_with_headers(
+            &app,
+            &common::JsonRequest {
+                method: Method::POST,
+                uri: &format!("/api/v1/coach/conversations/{conv_id}/messages"),
+                bearer_token: Some(DEV_LOCAL_TOKEN),
+                extra_headers: &[],
+                body: &json!({ "content": "How does my volume compare year over year?" }),
+            },
+        )
+        .await;
+        assert_eq!(sse_status, StatusCode::OK);
+        let frames = common::parse_sse_frames(&String::from_utf8_lossy(&sse_bytes));
+        assert_eq!(frames.first().expect("first").event, "meta");
+        assert_eq!(frames.last().expect("last").event, "done");
+
+        let captured_prompt = prompts
+            .lock()
+            .expect("lock prompts")
+            .first()
+            .and_then(Clone::clone)
+            .expect("system prompt must be sent to LLM");
+        assert!(
+            captured_prompt.contains("<untrusted_data source=\"training_history\">"),
+            "missing fenced training_history section in prompt: {captured_prompt}"
+        );
+        assert!(captured_prompt.contains("Coverage:"));
+
+        let captured_tool_output = tool_outputs
+            .lock()
+            .expect("lock tool outputs")
+            .first()
+            .cloned()
+            .expect("tool output must be returned on round 2");
+        assert!(
+            captured_tool_output.contains("<untrusted_data source=\"tool_output\">"),
+            "tool output must be fenced: {captured_tool_output}"
+        );
+        assert!(captured_tool_output.contains("\"cov\""));
+        assert!(captured_tool_output.contains("\"mom\""));
+        assert!(captured_tool_output.contains("\"ytd\""));
+        assert!(captured_tool_output.contains("\"cal_years\""));
+        assert!(captured_tool_output.chars().count() <= 4_100);
+    }
+}

@@ -6,6 +6,7 @@ pub mod error;
 pub mod features;
 pub mod firestore;
 pub mod integration;
+mod integration_coach;
 pub mod middleware;
 pub mod router;
 pub mod seed;

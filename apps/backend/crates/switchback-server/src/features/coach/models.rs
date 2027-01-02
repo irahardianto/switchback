@@ -738,6 +738,8 @@ pub struct CoachUserContext {
     pub active_life_events: Vec<(String, String)>,
     /// Optional athlete notes or synced descriptions.
     pub athlete_notes: Option<String>,
+    /// Optional compact multi-year training history digest (~150-300 tokens).
+    pub training_history_digest: Option<String>,
     /// Current chronic training load (used for plan safety verification).
     pub athlete_ctl: f64,
     /// Current acute training load (used for plan safety verification).
@@ -758,6 +760,7 @@ impl Default for CoachUserContext {
             active_plans_summary: None,
             active_life_events: Vec::new(),
             athlete_notes: None,
+            training_history_digest: None,
             athlete_ctl: 45.0,
             athlete_atl: 45.0,
             prior_weekly_load: 300.0,

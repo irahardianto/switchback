@@ -3,7 +3,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use switchback_domain::{
-    DecisionLayer, RecommendedAction, SyncCounts, SyncJob, SyncStatus, SyncTrigger,
+    BackfillState, DecisionLayer, RecommendedAction, SyncCounts, SyncJob, SyncStatus, SyncTrigger,
 };
 use utoipa::{IntoParams, ToSchema};
 use validator::Validate;
@@ -20,6 +20,11 @@ pub struct TriggerSyncRequest {
     pub backfill_days: Option<u32>,
     /// Whether to download and parse FIT telemetry streams (default `true`).
     pub include_fit_streams: Option<bool>,
+    /// Marks this chunk as historical backfill so newer physiological zones,
+    /// benchmarks, workout matching, and today-readiness triage/proposals are skipped.
+    /// Automatically inferred as `true` whenever `end_date < today - 7d`.
+    #[serde(default)]
+    pub historical_backfill: Option<bool>,
 }
 
 /// Date range object embedded in [`SyncJobResponse`].
@@ -177,6 +182,42 @@ impl From<&SyncJob> for SyncJobSummary {
     }
 }
 
+/// Progressive multi-year backfill state returned on sync API endpoints.
+pub type BackfillStateDto = BackfillState;
+
+/// Request body for `POST /api/v1/sync/backfill`.
+#[derive(Debug, Clone, Deserialize, Validate, ToSchema)]
+pub struct ConfigureBackfillRequest {
+    /// Lookback horizon preset in days (`42`, `90`, `365`, `1095`, or `1825`).
+    pub horizon_days: u32,
+    /// Optional cron background-assist toggle (defaults to `true` when `horizon_days > 42`).
+    #[serde(default)]
+    pub background_assist: Option<bool>,
+}
+
+/// Lifecycle action accepted by `PATCH /api/v1/sync/backfill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillAction {
+    /// Pause an in-progress backfill while keeping cursor and counters intact.
+    Pause,
+    /// Resume a paused backfill.
+    Resume,
+    /// Cancel an active or paused backfill, clearing cursor and disabling background assist.
+    Cancel,
+}
+
+/// Request body for `PATCH /api/v1/sync/backfill`.
+#[derive(Debug, Default, Clone, Deserialize, Validate, ToSchema)]
+pub struct UpdateBackfillRequest {
+    /// Optional lifecycle action (`pause`, `resume`, or `cancel`).
+    #[serde(default)]
+    pub action: Option<BackfillAction>,
+    /// Optional cron background-assist override.
+    #[serde(default)]
+    pub background_assist: Option<bool>,
+}
+
 /// Response returned by `GET /api/v1/sync/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SyncStatusResponse {
@@ -200,6 +241,8 @@ pub struct SyncStatusResponse {
     pub next_evening_sync_at: DateTime<Utc>,
     /// User's configured IANA timezone.
     pub timezone: String,
+    /// Optional progressive multi-year backfill state (backward-compatible nullable field).
+    pub backfill: Option<BackfillStateDto>,
 }
 
 /// Query parameters for `GET /api/v1/sync/history`.
@@ -263,6 +306,8 @@ pub struct CronSyncResponse {
     pub failed: u64,
     /// Number of skipped users (disabled, wrong hour, duplicate slot, or active lock).
     pub skipped: u64,
+    /// Number of 30-day historical backfill chunks executed during this cron tick.
+    pub backfill_chunks_run: u64,
     /// Total batch duration in milliseconds.
     pub duration_ms: i64,
     /// Per-user outcome summaries.

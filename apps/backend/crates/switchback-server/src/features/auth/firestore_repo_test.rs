@@ -59,6 +59,19 @@ fn sample_user(now: DateTime<Utc>) -> User {
             updated_at: now,
         },
         providers,
+        backfill: Some(BackfillState {
+            horizon_days: 1095,
+            status: BackfillStatus::InProgress,
+            backfill_target_date: NaiveDate::from_ymd_opt(2024, 1, 3).unwrap(),
+            backfill_cursor_date: NaiveDate::from_ymd_opt(2026, 11, 21),
+            background_assist: true,
+            chunks_completed: 2,
+            chunks_total: 18,
+            activities_imported: 145,
+            wellness_days_imported: 120,
+            earliest_synced_date: NaiveDate::from_ymd_opt(2026, 11, 22),
+            updated_at: now,
+        }),
         last_cron_sync_at: Some(now),
         last_cron_slot: Some("morning".into()),
         created_at: now,
@@ -108,6 +121,7 @@ fn test_auth_firestore_user_codec_roundtrip_and_defaults() {
         decoded_user.providers[&ProviderId::GarminPersonalApi].region,
         Some(GarminRegion::China)
     );
+    assert_eq!(decoded_user.backfill, user.backfill);
     assert_eq!(decoded_user.last_cron_slot.as_deref(), Some("morning"));
 
     let empty_user = decode_user(
@@ -120,6 +134,49 @@ fn test_auth_firestore_user_codec_roundtrip_and_defaults() {
     assert_eq!(empty_user.profile.display_name, "Switchback Athlete");
     assert_eq!(empty_user.settings.morning_sync_time, "04:00");
     assert_eq!(empty_user.settings.garmin_region, GarminRegion::Global);
+    assert!(empty_user.backfill.is_none());
+}
+
+#[test]
+fn test_auth_firestore_backfill_null_or_malformed_decodes_none() {
+    let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+    let uid = UserId::new("u-legacy").unwrap();
+
+    // Absent field -> None.
+    assert!(decode_backfill_state(None).is_none());
+    // Explicit null -> None.
+    assert!(decode_backfill_state(Some(&FsValue::Null)).is_none());
+    // Wrong Firestore value type -> None.
+    assert!(decode_backfill_state(Some(&FsValue::String("bad".into()))).is_none());
+
+    // Invalid horizon preset -> None.
+    let mut bad_horizon = encode_backfill_state(sample_user(now).backfill.as_ref().unwrap());
+    if let FsValue::Map(ref mut m) = bad_horizon {
+        m.insert("horizon_days".into(), FsValue::Integer(123));
+    }
+    assert!(decode_backfill_state(Some(&bad_horizon)).is_none());
+
+    // Malformed nullable cursor date -> None.
+    let mut bad_cursor = encode_backfill_state(sample_user(now).backfill.as_ref().unwrap());
+    if let FsValue::Map(ref mut m) = bad_cursor {
+        m.insert(
+            "backfill_cursor_date".into(),
+            FsValue::String("not-a-date".into()),
+        );
+    }
+    assert!(decode_backfill_state(Some(&bad_cursor)).is_none());
+
+    // Full user doc with null backfill stays valid.
+    let mut fields = encode_user(&sample_user(now));
+    fields.insert("backfill".into(), FsValue::Null);
+    let decoded = decode_user(
+        &uid,
+        &FirestoreDocument {
+            name: "users/u-legacy".into(),
+            fields,
+        },
+    );
+    assert!(decoded.backfill.is_none());
 }
 
 #[test]
@@ -214,7 +271,8 @@ async fn test_firestore_auth_repo_user_and_secret_crud_operations() {
 
     assert!(repo.get_user(&uid).await.unwrap().is_some());
     assert!(repo.get_user(&missing).await.unwrap().is_none());
-    repo.upsert_user(&uid, &sample_user(now)).await.unwrap();
+    let sample = sample_user(now);
+    repo.upsert_user(&uid, &sample).await.unwrap();
 
     assert!(
         repo.get_secret(&uid, ProviderId::GarminPersonalApi)
@@ -228,7 +286,7 @@ async fn test_firestore_auth_repo_user_and_secret_crud_operations() {
             .unwrap()
             .is_none()
     );
-    let meta = sample_user(now).providers[&ProviderId::GarminPersonalApi].clone();
+    let meta = sample.providers[&ProviderId::GarminPersonalApi].clone();
     repo.upsert_secret(
         &uid,
         ProviderId::GarminPersonalApi,
@@ -245,5 +303,65 @@ async fn test_firestore_auth_repo_user_and_secret_crud_operations() {
     assert_eq!(recorded.len(), 2);
     assert!(recorded[0]["writes"][0]["update"].is_object());
     assert!(recorded[1]["writes"][0]["delete"].is_string());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_firestore_auth_repo_update_backfill_state_narrow_mask() {
+    let patches: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let patches_ref = Arc::clone(&patches);
+    let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+    let prefix = "/v1/projects/p/databases/(default)/documents";
+
+    let app = Router::new().route(
+        &format!("{prefix}/users/{{uid}}"),
+        patch(
+            move |axum::extract::RawQuery(raw_q): axum::extract::RawQuery,
+                  Json(body): Json<Value>| {
+                let pq = raw_q.unwrap_or_default();
+                let body_clone = body.clone();
+                patches_ref.lock().unwrap().push((pq, body_clone));
+                async move { Json(json!({ "name": "users/u-auth-1", "fields": body["fields"] })) }
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = Arc::new(
+        FirestoreClient::new_with_base_url(
+            "p",
+            format!("http://{addr}{prefix}"),
+            Arc::new(StaticTokenProvider("owner".into())),
+        )
+        .unwrap(),
+    );
+    let repo = FirestoreAuthRepo::new(client);
+    let uid = UserId::new("u-auth-1").unwrap();
+    let sample = sample_user(now);
+
+    repo.upsert_user(&uid, &sample).await.unwrap();
+    repo.update_backfill_state(&uid, sample.backfill.as_ref(), now)
+        .await
+        .unwrap();
+    repo.update_backfill_state(&uid, None, now).await.unwrap();
+
+    let recorded = patches.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(!recorded[0].0.contains("updateMask.fieldPaths=backfill"));
+    assert!(recorded[1].0.contains("updateMask.fieldPaths=backfill"));
+    assert!(recorded[1].0.contains("updateMask.fieldPaths=updated_at"));
+    assert!(recorded[1].1["fields"]["backfill"]["mapValue"].is_object());
+    assert!(recorded[2].0.contains("updateMask.fieldPaths=backfill"));
+    assert!(
+        recorded[2].1["fields"]["backfill"]
+            .as_object()
+            .unwrap()
+            .contains_key("nullValue")
+    );
     handle.abort();
 }

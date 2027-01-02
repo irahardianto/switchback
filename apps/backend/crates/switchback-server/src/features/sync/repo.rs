@@ -7,8 +7,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use switchback_ai::SystemOneClient;
 use switchback_domain::{
-    GarminRegion, LifeEvent, PlannedWorkout, Proposal, ProviderId, SyncJob, SyncJobId, SyncTrigger,
-    User, UserId,
+    BackfillState, GarminRegion, LifeEvent, PlannedWorkout, Proposal, ProviderId, SyncJob,
+    SyncJobId, SyncTrigger, User, UserId,
 };
 use switchback_engine::WorkoutMatch;
 use zeroize::Zeroizing;
@@ -120,6 +120,17 @@ pub trait SyncUserDirectory: Send + Sync {
         uid: &UserId,
         slot: &str,
         synced_at: DateTime<Utc>,
+    ) -> Result<(), SyncError>;
+
+    /// Updates `/users/{uid}.backfill` and `updated_at` using a narrow field mask.
+    ///
+    /// # Errors
+    /// Returns [`SyncError`] on underlying storage failure.
+    async fn update_backfill_state(
+        &self,
+        uid: &UserId,
+        backfill: Option<&BackfillState>,
+        updated_at: DateTime<Utc>,
     ) -> Result<(), SyncError>;
 
     /// Lists all allowlisted users with `auto_sync_enabled == true`.

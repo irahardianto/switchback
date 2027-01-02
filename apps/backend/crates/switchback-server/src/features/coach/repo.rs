@@ -160,6 +160,18 @@ pub trait CoachToolsPort: Send + Sync {
         sport: Option<&str>,
     ) -> Result<Value, CoachError>;
 
+    /// Fetches a compact deterministic MoM/YoY/YTD training comparison rollup for the athlete.
+    ///
+    /// # Errors
+    /// Returns [`CoachError`] on dependency failure.
+    async fn get_training_comparisons(
+        &self,
+        uid: &UserId,
+        as_of_date: Option<&str>,
+        years: Option<u32>,
+        sport: Option<&str>,
+    ) -> Result<Value, CoachError>;
+
     /// Reads active or filtered parallel training plans (`get_active_plans`).
     ///
     /// # Errors
@@ -386,6 +398,13 @@ impl MockCoachToolsPort {
         }
     }
 
+    /// Overrides the mock athlete's `training_history_digest` context field for tests.
+    #[must_use]
+    pub fn with_training_history_digest(mut self, digest: Option<String>) -> Self {
+        self.user_context.training_history_digest = digest;
+        self
+    }
+
     /// Returns a stored mock proposal for test assertions.
     ///
     /// # Errors
@@ -433,6 +452,25 @@ impl CoachToolsPort for MockCoachToolsPort {
             "summary": format!("Listed up to {limit} recent activities"),
             "sport_filter": sport,
             "activities": []
+        }))
+    }
+
+    async fn get_training_comparisons(
+        &self,
+        _uid: &UserId,
+        as_of_date: Option<&str>,
+        years: Option<u32>,
+        sport: Option<&str>,
+    ) -> Result<Value, CoachError> {
+        let resolved_years = years.unwrap_or(3).clamp(1, 5);
+        Ok(json!({
+            "summary": format!("Training comparisons over {resolved_years} year(s)"),
+            "as_of_date": as_of_date.unwrap_or("2027-01-02"),
+            "years": resolved_years,
+            "sport": sport,
+            "mom": { "hours_delta_pct": 11.2, "tss": 182 },
+            "ytd": { "hours_delta_pct": 11.2, "tss_delta_pct": 9.8 },
+            "calendar_years": []
         }))
     }
 

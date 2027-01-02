@@ -11,9 +11,10 @@ use utoipa::OpenApi;
 use crate::AppState;
 use crate::error::{AppError, FieldError, OptionalValidatedJson, ProblemDetails, ValidatedJson};
 use crate::features::sync::models::{
-    CronSyncRequest, CronSyncResponse, CronUserResultDto, SyncCountsDto, SyncDateRangeDto,
-    SyncHistoryQuery, SyncHistoryResponse, SyncJobResponse, SyncJobSummary, SyncStatusResponse,
-    SyncTriageSummaryDto, TriggerSyncRequest,
+    BackfillAction, BackfillStateDto, ConfigureBackfillRequest, CronSyncRequest, CronSyncResponse,
+    CronUserResultDto, SyncCountsDto, SyncDateRangeDto, SyncHistoryQuery, SyncHistoryResponse,
+    SyncJobResponse, SyncJobSummary, SyncStatusResponse, SyncTriageSummaryDto, TriggerSyncRequest,
+    UpdateBackfillRequest,
 };
 use crate::middleware::{AuthUser, RateLimitTier, RequestMeta};
 
@@ -22,12 +23,18 @@ use crate::middleware::{AuthUser, RateLimitTier, RequestMeta};
 #[openapi(
     paths(
         trigger_sync,
+        configure_backfill,
+        update_backfill,
         get_sync_status,
         get_sync_history,
         get_sync_job,
     ),
     components(schemas(
         TriggerSyncRequest,
+        BackfillStateDto,
+        ConfigureBackfillRequest,
+        BackfillAction,
+        UpdateBackfillRequest,
         SyncDateRangeDto,
         SyncCountsDto,
         SyncTriageSummaryDto,
@@ -45,6 +52,46 @@ use crate::middleware::{AuthUser, RateLimitTier, RequestMeta};
     tags((name = "sync", description = "Manual and scheduled health provider synchronization"))
 )]
 pub struct SyncApiDoc;
+
+fn correlation_id_from_meta(req_meta: Option<Extension<RequestMeta>>) -> String {
+    req_meta.map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |Extension(meta)| meta.correlation_id,
+    )
+}
+
+/// Authenticated user pre-checked against [`RateLimitTier::Sync`] (after `AuthUser`).
+pub struct SyncCaller {
+    uid: switchback_domain::UserId,
+    cid: String,
+}
+
+impl FromRequestParts<Arc<AppState>> for SyncCaller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        let req_meta = parts.extensions.get::<RequestMeta>();
+        let decision = state
+            .rate_limiter
+            .check(RateLimitTier::Sync, user.uid.as_str());
+        let cid = if let Some(meta) = req_meta {
+            meta.record_rate_limit(decision);
+            meta.correlation_id.clone()
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        if !decision.allowed {
+            return Err(AppError::RateLimited {
+                retry_after_secs: decision.retry_after_secs,
+            });
+        }
+        Ok(Self { uid: user.uid, cid })
+    }
+}
 
 /// Triggers a bounded synchronous manual sync for the authenticated user.
 ///
@@ -66,27 +113,75 @@ pub struct SyncApiDoc;
 )]
 pub async fn trigger_sync(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    req_meta: Option<Extension<RequestMeta>>,
+    caller: SyncCaller,
     OptionalValidatedJson(body): OptionalValidatedJson<TriggerSyncRequest>,
 ) -> Result<Json<SyncJobResponse>, AppError> {
-    let decision = state
-        .rate_limiter
-        .check(RateLimitTier::Sync, user.uid.as_str());
-    let correlation_id = if let Some(Extension(meta)) = &req_meta {
-        meta.record_rate_limit(decision);
-        meta.correlation_id.clone()
-    } else {
-        uuid::Uuid::new_v4().to_string()
-    };
-    if !decision.allowed {
-        return Err(AppError::RateLimited {
-            retry_after_secs: decision.retry_after_secs,
-        });
-    }
     let resp = state
         .sync_service
-        .trigger_manual_sync(&user.uid, &body, &correlation_id)
+        .trigger_manual_sync(&caller.uid, &body, &caller.cid)
+        .await?;
+    Ok(Json(resp))
+}
+
+/// Configures, starts, or extends the athlete's progressive multi-year backfill horizon.
+///
+/// # Errors
+/// Returns `400` on unsupported horizon presets, `404` if the user profile is missing,
+/// or `429` on rate limit.
+#[utoipa::path(
+    post,
+    path = "/api/v1/sync/backfill",
+    tag = "sync",
+    request_body = ConfigureBackfillRequest,
+    responses(
+        (status = 200, description = "Backfill state configured", body = BackfillStateDto),
+        (status = 400, description = "Invalid horizon preset", body = ProblemDetails),
+        (status = 404, description = "User profile not found", body = ProblemDetails),
+        (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
+    )
+)]
+pub async fn configure_backfill(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    req_meta: Option<Extension<RequestMeta>>,
+    ValidatedJson(body): ValidatedJson<ConfigureBackfillRequest>,
+) -> Result<Json<BackfillStateDto>, AppError> {
+    let correlation_id = correlation_id_from_meta(req_meta);
+    let resp = state
+        .sync_service
+        .configure_backfill(&user.uid, &body, &correlation_id)
+        .await?;
+    Ok(Json(resp))
+}
+
+/// Pauses, resumes, cancels, or updates background assist on an existing backfill state.
+///
+/// # Errors
+/// Returns `400` when no fields are set, `404` if no backfill state exists, `409` on invalid
+/// lifecycle transitions, or `429` on rate limit.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sync/backfill",
+    tag = "sync",
+    request_body = UpdateBackfillRequest,
+    responses(
+        (status = 200, description = "Backfill state updated", body = BackfillStateDto),
+        (status = 400, description = "Empty update payload", body = ProblemDetails),
+        (status = 404, description = "Backfill configuration not found", body = ProblemDetails),
+        (status = 409, description = "Invalid backfill state transition", body = ProblemDetails),
+        (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
+    )
+)]
+pub async fn update_backfill(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    req_meta: Option<Extension<RequestMeta>>,
+    ValidatedJson(body): ValidatedJson<UpdateBackfillRequest>,
+) -> Result<Json<BackfillStateDto>, AppError> {
+    let correlation_id = correlation_id_from_meta(req_meta);
+    let resp = state
+        .sync_service
+        .update_backfill(&user.uid, &body, &correlation_id)
         .await?;
     Ok(Json(resp))
 }
@@ -192,10 +287,7 @@ pub async fn cron_sync(
     req_meta: Option<Extension<RequestMeta>>,
     ValidatedJson(body): ValidatedJson<CronSyncRequest>,
 ) -> Result<Json<CronSyncResponse>, AppError> {
-    let correlation_id = req_meta.map_or_else(
-        || uuid::Uuid::new_v4().to_string(),
-        |Extension(meta)| meta.correlation_id,
-    );
+    let correlation_id = correlation_id_from_meta(req_meta);
     let resp = state
         .sync_service
         .run_cron_sync(&body, &correlation_id)
@@ -264,6 +356,14 @@ mod tests {
             _uid: &UserId,
             _slot: &str,
             _synced_at: DateTime<Utc>,
+        ) -> Result<(), SyncError> {
+            Ok(())
+        }
+        async fn update_backfill_state(
+            &self,
+            _uid: &UserId,
+            _backfill: Option<&switchback_domain::BackfillState>,
+            _updated_at: DateTime<Utc>,
         ) -> Result<(), SyncError> {
             Ok(())
         }
@@ -456,18 +556,33 @@ mod tests {
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-        let spec = serde_json::to_string(&SyncApiDoc::openapi()).unwrap();
+        let spec_val = serde_json::to_value(SyncApiDoc::openapi()).unwrap();
+        let spec = spec_val.to_string();
         assert!(spec.contains("/api/v1/sync/history"));
+        assert!(spec.contains("/api/v1/sync/backfill"));
+        let schemas = spec_val["components"]["schemas"].as_object().unwrap();
+        assert!(schemas.contains_key("BackfillStateDto"));
+        assert!(
+            !spec.contains("#/components/schemas/BackfillStatus")
+                || schemas.contains_key("BackfillStatus"),
+            "dangling BackfillStatus ref in OpenAPI spec"
+        );
     }
 
     struct StaticUsersDir {
-        users: Vec<User>,
+        users: std::sync::Mutex<Vec<User>>,
     }
 
     #[async_trait::async_trait]
     impl SyncUserDirectory for StaticUsersDir {
         async fn get_user(&self, uid: &UserId) -> Result<Option<User>, SyncError> {
-            Ok(self.users.iter().find(|u| &u.uid == uid).cloned())
+            Ok(self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|u| &u.uid == uid)
+                .cloned())
         }
         async fn update_cron_watermark(
             &self,
@@ -477,9 +592,29 @@ mod tests {
         ) -> Result<(), SyncError> {
             Ok(())
         }
+        async fn update_backfill_state(
+            &self,
+            uid: &UserId,
+            backfill: Option<&switchback_domain::BackfillState>,
+            updated_at: DateTime<Utc>,
+        ) -> Result<(), SyncError> {
+            if let Some(u) = self
+                .users
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|u| &u.uid == uid)
+            {
+                u.backfill = backfill.cloned();
+                u.updated_at = updated_at;
+            }
+            Ok(())
+        }
         async fn list_cron_enabled_users(&self) -> Result<Vec<User>, SyncError> {
             Ok(self
                 .users
+                .lock()
+                .unwrap()
                 .iter()
                 .filter(|u| u.settings.auto_sync_enabled)
                 .cloned()
@@ -516,8 +651,118 @@ mod tests {
             &clock,
             crypto,
             auth_service,
-            Arc::new(StaticUsersDir { users }),
+            Arc::new(StaticUsersDir {
+                users: std::sync::Mutex::new(users),
+            }),
         )
+    }
+
+    async fn authed_json_req(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: &'static str,
+    ) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_backfill_endpoints_configure_patch_and_status() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 12, 0, 0).unwrap();
+        let dev_user = User::new_with_defaults(
+            UserId::new(crate::middleware::DEV_ATHLETE_UID).unwrap(),
+            crate::middleware::DEV_ATHLETE_EMAIL,
+            crate::middleware::DEV_ATHLETE_NAME.to_owned(),
+            switchback_domain::AuthMode::DevBypass,
+            now,
+        );
+        let app = test_app_with_users(now, vec![dev_user]);
+
+        assert_eq!(
+            authed_json_req(&app, "PATCH", "/api/v1/sync/backfill", "{}")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            authed_json_req(
+                &app,
+                "PATCH",
+                "/api/v1/sync/backfill",
+                r#"{"action":"pause"}"#
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            authed_json_req(
+                &app,
+                "POST",
+                "/api/v1/sync/backfill",
+                r#"{"horizon_days":120}"#
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let cfg_resp = authed_json_req(
+            &app,
+            "POST",
+            "/api/v1/sync/backfill",
+            r#"{"horizon_days":365,"background_assist":true}"#,
+        )
+        .await;
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_bytes = axum::body::to_bytes(cfg_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let cfg_dto: BackfillStateDto = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(
+            cfg_dto.status,
+            switchback_domain::BackfillStatus::InProgress
+        );
+        assert_eq!(cfg_dto.chunks_total, 6);
+
+        let pause_resp = authed_json_req(
+            &app,
+            "PATCH",
+            "/api/v1/sync/backfill",
+            r#"{"action":"pause","background_assist":false}"#,
+        )
+        .await;
+        assert_eq!(pause_resp.status(), StatusCode::OK);
+
+        let status_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/sync/status")
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let status_dto: SyncStatusResponse = serde_json::from_slice(&status_bytes).unwrap();
+        let bf = status_dto.backfill.unwrap();
+        assert_eq!(bf.status, switchback_domain::BackfillStatus::Paused);
+        assert!(!bf.background_assist);
     }
 
     #[tokio::test]
@@ -590,5 +835,54 @@ mod tests {
                 .iter()
                 .any(|r| r.uid == "u-denver" && r.status == "skipped")
         );
+    }
+
+    #[tokio::test]
+    async fn test_backfill_endpoints_consume_single_general_rate_limit_token() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 12, 0, 0).unwrap();
+        let dev_user = User::new_with_defaults(
+            UserId::new(crate::middleware::DEV_ATHLETE_UID).unwrap(),
+            crate::middleware::DEV_ATHLETE_EMAIL,
+            crate::middleware::DEV_ATHLETE_NAME.to_owned(),
+            switchback_domain::AuthMode::DevBypass,
+            now,
+        );
+        let app = test_app_with_users(now, vec![dev_user]);
+
+        let first = authed_json_req(
+            &app,
+            "POST",
+            "/api/v1/sync/backfill",
+            r#"{"horizon_days":90,"background_assist":true}"#,
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let rem1: u64 = first
+            .headers()
+            .get("x-ratelimit-remaining")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let second = authed_json_req(
+            &app,
+            "PATCH",
+            "/api/v1/sync/backfill",
+            r#"{"action":"pause"}"#,
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let rem2: u64 = second
+            .headers()
+            .get("x-ratelimit-remaining")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        assert_eq!(rem1 - rem2, 1);
     }
 }

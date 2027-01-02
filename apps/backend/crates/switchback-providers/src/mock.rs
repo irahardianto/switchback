@@ -1,12 +1,14 @@
 //! Deterministic in-memory [`HealthDataProvider`] for local dev, demos, and tests.
 //!
-//! Generates 42 days of realistic multi-sport endurance athlete data anchored to the
-//! injected [`Clock`] (or requested `end_date`) featuring:
+//! Generates realistic multi-sport endurance athlete data anchored to the injected
+//! [`Clock`] (or requested `end_date`) across arbitrary multi-year spans featuring:
 //! - Running, cycling, swimming, and strength sessions.
-//! - Balanced baseline weeks followed by a 7-day load ramp (ACWR climb).
+//! - Balanced baseline weeks followed by a 7-day load ramp (ACWR climb, `days_ago 0..=6`).
 //! - Clear HRV dip, shortened sleep, lower Body Battery, higher stress, and elevated
-//!   RHR across the final 3 days so Switchback naturally triggers an overtraining
-//!   adjustment proposal.
+//!   RHR across the final 3 days (`days_ago 0..=2`) so Switchback naturally triggers an
+//!   overtraining adjustment proposal.
+//! - Deterministic seasonal variation and multi-year aerobic progression for `days_ago >= 7`.
+//! - O(1) historical activity lookup by `YYYYMMDD` ID prefix (with optional `mock__` prefix).
 //! - Controllable error injection per operation for unit and integration tests.
 
 use std::collections::BTreeMap;
@@ -22,6 +24,7 @@ use switchback_domain::{
 
 use crate::error::ProviderError;
 use crate::garmin::dto::activity_dedup_fingerprint;
+use crate::mock_fit::{build_minimal_mock_fit, build_minimal_stored_zip};
 use crate::traits::{
     ActivityDetail, ActivitySearchQuery, ActivityWorkoutSummary, HealthDataProvider,
     ProviderBiometrics, ProviderCredentials, ProviderFactory,
@@ -121,6 +124,18 @@ impl MockHealthDataProvider {
             }
         }
         out
+    }
+
+    fn find_activity_by_id(&self, activity_id: &str) -> Option<Activity> {
+        let activities = if let Some(date) = parse_mock_activity_date(activity_id) {
+            self.build_dataset(date, date)
+        } else {
+            let anchor = self.clock.now_utc().date_naive();
+            self.build_dataset(anchor - Duration::days(90), anchor)
+        };
+        activities
+            .into_iter()
+            .find(|act| act.provider_activity_id == activity_id || act.id.as_str() == activity_id)
     }
 }
 
@@ -240,14 +255,11 @@ impl HealthDataProvider for MockHealthDataProvider {
         activity_id: &str,
     ) -> Result<ActivityDetail, ProviderError> {
         self.check_injected_error(MockOperation::FetchActivityDetail)?;
-        let anchor = self.clock.now_utc().date_naive();
-        let activities = self.build_dataset(anchor - Duration::days(90), anchor);
-        let activity = activities
-            .into_iter()
-            .find(|act| act.provider_activity_id == activity_id || act.id.as_str() == activity_id)
-            .ok_or_else(|| ProviderError::NotFound {
-                resource: format!("activity '{activity_id}'"),
-            })?;
+        let activity =
+            self.find_activity_by_id(activity_id)
+                .ok_or_else(|| ProviderError::NotFound {
+                    resource: format!("activity '{activity_id}'"),
+                })?;
         let workout = ActivityWorkoutSummary {
             workout_id: Some(9001),
             name: Some(format!("Structured {}", activity.name)),
@@ -270,11 +282,7 @@ impl HealthDataProvider for MockHealthDataProvider {
                 reason: "activity_id must not be empty".to_owned(),
             });
         }
-        let anchor = self.clock.now_utc().date_naive();
-        let matched = self
-            .build_dataset(anchor - Duration::days(90), anchor)
-            .into_iter()
-            .find(|act| act.provider_activity_id == activity_id || act.id.as_str() == activity_id);
+        let matched = self.find_activity_by_id(activity_id);
         let (start_time, sport, avg_hr, avg_power) = match matched {
             Some(act) => (
                 act.start_time,
@@ -414,6 +422,78 @@ fn build_sleep_summary(profile: &WellnessDayProfile) -> SleepSummary {
     }
 }
 
+fn parse_mock_activity_date(activity_id: &str) -> Option<NaiveDate> {
+    let trimmed = activity_id.strip_prefix("mock__").unwrap_or(activity_id);
+    let prefix = trimmed.get(..8)?;
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = prefix.get(..4)?.parse().ok()?;
+    let month: u32 = prefix.get(4..6)?.parse().ok()?;
+    let day: u32 = prefix.get(6..8)?.parse().ok()?;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+#[derive(Clone, Copy)]
+struct HistoricalScaling {
+    seasonal_pct: i32,
+    volume_pct: i32,
+    distance_pm: i32,
+}
+
+const fn historical_year_offset(days_ago: i64) -> i32 {
+    match days_ago {
+        ..365 => 0,
+        365..730 => 1,
+        730..1_095 => 2,
+        1_095..1_460 => 3,
+        1_460..1_825 => 4,
+        1_825.. => 5,
+    }
+}
+
+const fn seasonal_volume_pct(month: u32) -> i32 {
+    match month {
+        6..=8 => 112,
+        4 | 5 | 9 | 10 => 104,
+        _ => 92,
+    }
+}
+
+const fn historical_scaling(date_month: u32, days_ago: i64) -> Option<HistoricalScaling> {
+    if days_ago < 7 {
+        return None;
+    }
+    let year_offset = historical_year_offset(days_ago);
+    Some(HistoricalScaling {
+        seasonal_pct: seasonal_volume_pct(date_month),
+        volume_pct: 100 - year_offset * 4,
+        distance_pm: 1_000 - year_offset * 35,
+    })
+}
+
+fn scale_activity_spec(spec: ActivitySpec, scaling: HistoricalScaling) -> ActivitySpec {
+    let seasonal = f64::from(scaling.seasonal_pct) / 100.0;
+    let volume_factor = f64::from(scaling.volume_pct) / 100.0;
+    let distance_factor = f64::from(scaling.distance_pm) / 1_000.0;
+    let combined_volume = seasonal * volume_factor;
+    let seasonal_i64 = i64::from(scaling.seasonal_pct);
+    let volume_i64 = i64::from(scaling.volume_pct);
+    ActivitySpec {
+        duration_sec: ((spec.duration_sec * seasonal_i64 * volume_i64 + 5_000) / 10_000).max(1),
+        distance_m: spec.distance_m.map(|d| d * seasonal * distance_factor),
+        elevation_m: spec.elevation_m.map(|e| e * combined_volume),
+        avg_power: spec.avg_power.map(|p| ((p * volume_i64 + 50) / 100).max(1)),
+        norm_power: spec
+            .norm_power
+            .map(|p| ((p * volume_i64 + 50) / 100).max(1)),
+        calories: ((spec.calories * seasonal_i64 * volume_i64 + 5_000) / 10_000).max(1),
+        tss: spec.tss * combined_volume,
+        strength_volume_kg: spec.strength_volume_kg.map(|v| v * combined_volume),
+        ..spec
+    }
+}
+
 fn build_wellness_day(
     date: NaiveDate,
     days_ago: i64,
@@ -421,9 +501,20 @@ fn build_wellness_day(
     now: chrono::DateTime<Utc>,
 ) -> DailyWellness {
     let phase = date.num_days_from_ce().rem_euclid(5);
-    let profile = build_wellness_profile(days_ago, phase);
-    let vo2_run = if days_ago > 20 { 53.0 } else { 53.4 };
-    let vo2_bike = if days_ago > 20 { 54.8 } else { 55.1 };
+    let year_offset = historical_year_offset(days_ago);
+    let year_offset_f = f64::from(year_offset);
+    let mut profile = build_wellness_profile(days_ago, phase);
+    if year_offset > 0 {
+        profile.hrv_ms -= year_offset_f * 1.4;
+        profile.rhr_bpm += i64::from(year_offset / 2);
+    }
+    let weekly_hrv = if profile.fatigued {
+        53.4
+    } else {
+        59.6 - year_offset_f * 1.4
+    };
+    let vo2_run = (if days_ago > 20 { 53.0 } else { 53.4 }) - year_offset_f * 0.6;
+    let vo2_bike = (if days_ago > 20 { 54.8 } else { 55.1 }) - year_offset_f * 0.7;
     let (charged, drained, evening_low) = if profile.fatigued {
         (52, 64, 14)
     } else {
@@ -439,7 +530,7 @@ fn build_wellness_day(
         date,
         sleep: Some(build_sleep_summary(&profile)),
         hrv: Some(HrvSummary {
-            weekly_avg_ms: Some(if profile.fatigued { 53.4 } else { 59.6 }),
+            weekly_avg_ms: Some(weekly_hrv),
             last_night_avg_ms: Some(profile.hrv_ms),
             last_night_5min_high_ms: Some(profile.hrv_ms + 11.5),
             baseline_low_ms: Some(54.0),
@@ -511,9 +602,11 @@ fn build_activities_for_day(
     now: chrono::DateTime<Utc>,
 ) -> Vec<Activity> {
     let overreaching_week = (0..=6).contains(&days_ago);
+    let scaling = historical_scaling(date.month(), days_ago);
     let specs = specs_for_weekday(date.weekday(), overreaching_week);
     specs
         .into_iter()
+        .map(|spec| scaling.map_or(spec, |s| scale_activity_spec(spec, s)))
         .filter_map(|spec| materialize_activity(date, spec, now))
         .collect()
 }
@@ -875,251 +968,14 @@ fn duration_to_f64(seconds: i64) -> f64 {
     }
 }
 
-/// Builds a valid uncompressed (STORE) single-file ZIP archive without external zip crates.
-fn build_minimal_stored_zip(filename: &str, payload: &[u8]) -> Vec<u8> {
-    let name_bytes = filename.as_bytes();
-    let name_len = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX);
-    let data_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    let crc = crc32_ieee(payload);
-
-    let mut out = Vec::with_capacity(98 + name_bytes.len() * 2 + payload.len());
-    // Local file header
-    out.extend_from_slice(b"PK\x03\x04");
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0_u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0_u16.to_le_bytes()); // compression = STORE
-    out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-    out.extend_from_slice(&name_bytes[..usize::from(name_len)]);
-    out.extend_from_slice(payload);
-
-    let cd_offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    // Central directory header
-    out.extend_from_slice(b"PK\x01\x02");
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version made by
-    out.extend_from_slice(&20_u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0_u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0_u16.to_le_bytes()); // compression = STORE
-    out.extend_from_slice(&0_u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0_u16.to_le_bytes()); // mod date
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes()); // extra len
-    out.extend_from_slice(&0_u16.to_le_bytes()); // comment len
-    out.extend_from_slice(&0_u16.to_le_bytes()); // disk start
-    out.extend_from_slice(&0_u16.to_le_bytes()); // internal attrs
-    out.extend_from_slice(&0_u32.to_le_bytes()); // external attrs
-    out.extend_from_slice(&0_u32.to_le_bytes()); // local header offset
-    out.extend_from_slice(&name_bytes[..usize::from(name_len)]);
-
-    let cd_size = u32::try_from(out.len())
-        .unwrap_or(u32::MAX)
-        .saturating_sub(cd_offset);
-    // End of central directory record
-    out.extend_from_slice(b"PK\x05\x06");
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0_u16.to_le_bytes());
-    out
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-/// Number of 1 Hz telemetry records emitted by [`build_minimal_mock_fit`].
-const MOCK_FIT_RECORD_COUNT: u32 = 10;
-
-/// Unix timestamp of the ANT FIT epoch (`1989-12-31T00:00:00Z`).
-const FIT_EPOCH_UNIX_SECS: i64 = 631_065_600;
-
-use switchback_engine::fit_crc16;
-
-const fn fit_sport_enum(sport: SportCategory) -> u8 {
-    match sport {
-        SportCategory::Running => 1,
-        SportCategory::Cycling => 2,
-        SportCategory::Swimming => 5,
-        SportCategory::Triathlon => 18,
-        SportCategory::Strength => 10,
-        SportCategory::Other => 0,
-    }
-}
-
-struct FitSessionSpec {
-    fit_start: u32,
-    sport: SportCategory,
-    record_count: u32,
-    avg_hr: u8,
-    avg_power: Option<u16>,
-}
-
-fn append_fit_file_id(data: &mut Vec<u8>, fit_start: u32) {
-    // Definition local 0: FileId (mesg_num 0)
-    data.extend_from_slice(&[0x40, 0x00, 0x00]);
-    data.extend_from_slice(&0_u16.to_le_bytes());
-    data.push(5); // 5 fields
-    data.extend_from_slice(&[0, 1, 0x00]); // type (enum): 4 = activity
-    data.extend_from_slice(&[1, 2, 0x84]); // manufacturer (uint16): 1 = garmin
-    data.extend_from_slice(&[2, 2, 0x84]); // product (uint16)
-    data.extend_from_slice(&[3, 4, 0x8C]); // serial_number (uint32z)
-    data.extend_from_slice(&[4, 4, 0x86]); // time_created (uint32)
-
-    // Data local 0: FileId
-    data.push(0x00);
-    data.push(4);
-    data.extend_from_slice(&1_u16.to_le_bytes());
-    data.extend_from_slice(&3_943_u16.to_le_bytes());
-    data.extend_from_slice(&100_001_u32.to_le_bytes());
-    data.extend_from_slice(&fit_start.to_le_bytes());
-}
-
-fn append_fit_session(data: &mut Vec<u8>, spec: &FitSessionSpec) {
-    // Definition local 1: Session (mesg_num 18)
-    data.extend_from_slice(&[0x41, 0x00, 0x00]);
-    data.extend_from_slice(&18_u16.to_le_bytes());
-    data.push(6); // 6 fields
-    data.extend_from_slice(&[5, 1, 0x00]); // sport (enum)
-    data.extend_from_slice(&[2, 4, 0x86]); // start_time (uint32)
-    data.extend_from_slice(&[7, 4, 0x86]); // total_elapsed_time (uint32, scale 1000)
-    data.extend_from_slice(&[9, 4, 0x86]); // total_distance (uint32, scale 100)
-    data.extend_from_slice(&[16, 1, 0x02]); // avg_heart_rate (uint8)
-    data.extend_from_slice(&[20, 2, 0x84]); // avg_power (uint16)
-
-    // Data local 1: Session
-    data.push(0x01);
-    data.push(fit_sport_enum(spec.sport));
-    data.extend_from_slice(&spec.fit_start.to_le_bytes());
-    data.extend_from_slice(&spec.record_count.saturating_mul(1_000).to_le_bytes());
-    data.extend_from_slice(&spec.record_count.saturating_mul(350).to_le_bytes());
-    data.push(spec.avg_hr);
-    data.extend_from_slice(&spec.avg_power.unwrap_or(u16::MAX).to_le_bytes());
-}
-
-fn append_fit_lap(data: &mut Vec<u8>, fit_start: u32, record_count: u32, avg_hr: u8) {
-    // Definition local 2: Lap (mesg_num 19)
-    data.extend_from_slice(&[0x42, 0x00, 0x00]);
-    data.extend_from_slice(&19_u16.to_le_bytes());
-    data.push(3); // 3 fields
-    data.extend_from_slice(&[2, 4, 0x86]); // start_time (uint32)
-    data.extend_from_slice(&[7, 4, 0x86]); // total_elapsed_time (uint32, scale 1000)
-    data.extend_from_slice(&[15, 1, 0x02]); // avg_heart_rate (uint8)
-
-    // Data local 2: Lap
-    data.push(0x02);
-    data.extend_from_slice(&fit_start.to_le_bytes());
-    data.extend_from_slice(&record_count.saturating_mul(1_000).to_le_bytes());
-    data.push(avg_hr);
-}
-
-fn append_fit_records(
-    data: &mut Vec<u8>,
-    fit_start: u32,
-    record_count: u32,
-    avg_hr: u8,
-    avg_power: Option<u16>,
-) {
-    // Definition local 3: Record (mesg_num 20)
-    data.extend_from_slice(&[0x43, 0x00, 0x00]);
-    data.extend_from_slice(&20_u16.to_le_bytes());
-    data.push(6); // 6 fields
-    data.extend_from_slice(&[253, 4, 0x86]); // timestamp (uint32)
-    data.extend_from_slice(&[3, 1, 0x02]); // heart_rate (uint8)
-    data.extend_from_slice(&[7, 2, 0x84]); // power (uint16)
-    data.extend_from_slice(&[4, 1, 0x02]); // cadence (uint8)
-    data.extend_from_slice(&[6, 2, 0x84]); // speed (uint16, scale 1000)
-    data.extend_from_slice(&[2, 2, 0x84]); // altitude (uint16, scale 5, offset 500)
-
-    for offset in 0..record_count {
-        let step = u8::try_from(offset).unwrap_or(u8::MAX);
-        let hr = avg_hr.saturating_sub(4).saturating_add(step % 8);
-        let power = avg_power.map_or(u16::MAX, |p| {
-            p.saturating_sub(15).saturating_add(u16::from(step) * 5)
-        });
-        let cadence = 88_u8.saturating_add(step % 4);
-        let speed_mm_per_s = 3_500_u16.saturating_add(u16::from(step) * 40);
-        let altitude_raw = 10_750_u16.saturating_add(u16::from(step) * 5);
-
-        data.push(0x03);
-        data.extend_from_slice(&fit_start.saturating_add(offset).to_le_bytes());
-        data.push(hr);
-        data.extend_from_slice(&power.to_le_bytes());
-        data.push(cadence);
-        data.extend_from_slice(&speed_mm_per_s.to_le_bytes());
-        data.extend_from_slice(&altitude_raw.to_le_bytes());
-    }
-}
-
-/// Builds a valid minimal binary `.FIT` file (14-byte header + `FileId`, `Session`, `Lap`, and
-/// `Record` messages + ANT FIT SDK CRC-16).
-fn build_minimal_mock_fit(
-    start_time: chrono::DateTime<Utc>,
-    sport: SportCategory,
-    avg_hr: u8,
-    avg_power: Option<u16>,
-) -> Vec<u8> {
-    let fit_start =
-        u32::try_from((start_time.timestamp() - FIT_EPOCH_UNIX_SECS).max(0)).unwrap_or(u32::MAX);
-    let session = FitSessionSpec {
-        fit_start,
-        sport,
-        record_count: MOCK_FIT_RECORD_COUNT,
-        avg_hr,
-        avg_power,
-    };
-    let mut data = Vec::with_capacity(256);
-    append_fit_file_id(&mut data, fit_start);
-    append_fit_session(&mut data, &session);
-    append_fit_lap(&mut data, fit_start, MOCK_FIT_RECORD_COUNT, avg_hr);
-    append_fit_records(
-        &mut data,
-        fit_start,
-        MOCK_FIT_RECORD_COUNT,
-        avg_hr,
-        avg_power,
-    );
-
-    let data_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-    let mut header = Vec::with_capacity(14);
-    header.extend_from_slice(&[14, 0x20, 0x00, 0x08]);
-    header.extend_from_slice(&data_len.to_le_bytes());
-    header.extend_from_slice(b".FIT");
-    let header_crc = fit_crc16(&header);
-    header.extend_from_slice(&header_crc.to_le_bytes());
-
-    let file_crc = fit_crc16(&data);
-    let mut fit = Vec::with_capacity(header.len() + data.len() + 2);
-    fit.extend_from_slice(&header);
-    fit.extend_from_slice(&data);
-    fit.extend_from_slice(&file_crc.to_le_bytes());
-    fit
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_fit::MOCK_FIT_RECORD_COUNT;
     use switchback_domain::FixedClock;
     use switchback_engine::{
-        FitImportContext, default_hr_zones, extract_single_fit_from_zip, parse_fit_or_zip,
+        FitImportContext, default_hr_zones, extract_single_fit_from_zip, fit_crc16,
+        parse_fit_or_zip,
     };
 
     fn fixed_clock() -> Arc<dyn Clock> {
@@ -1302,5 +1158,215 @@ mod tests {
             provider.fetch_activity_detail("nonexistent-id").await,
             Err(ProviderError::NotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_five_year_historical_sync_and_search() {
+        let provider = MockHealthDataProvider::new(fixed_clock());
+        let start = NaiveDate::from_ymd_opt(2021, 12, 31).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+
+        let wellness = provider.sync_wellness(start, end).await.unwrap();
+        assert_eq!(wellness.len(), 1_827);
+        assert_eq!(wellness.first().unwrap().date, start);
+        assert_eq!(wellness.last().unwrap().date, end);
+        assert!(wellness.windows(2).all(|w| w[0].date < w[1].date));
+        assert!(wellness.iter().all(|w| w.total_daily_tss.is_finite()));
+
+        let activities = provider
+            .search_activities(&ActivitySearchQuery {
+                start_date: Some(start),
+                end_date: Some(end),
+                start: 0,
+                limit: 5_000,
+                ..ActivitySearchQuery::default()
+            })
+            .await
+            .unwrap();
+        assert!(activities.len() > 2_000);
+        for sport in [
+            SportCategory::Running,
+            SportCategory::Cycling,
+            SportCategory::Swimming,
+            SportCategory::Strength,
+        ] {
+            assert!(activities.iter().any(|a| a.sport_category == sport));
+        }
+
+        assert!(matches!(
+            provider.sync_wellness(end, start).await,
+            Err(ProviderError::InvalidDateRange { .. })
+        ));
+        assert!(matches!(
+            provider
+                .search_activities(&ActivitySearchQuery {
+                    start_date: Some(end),
+                    end_date: Some(start),
+                    ..ActivitySearchQuery::default()
+                })
+                .await,
+            Err(ProviderError::InvalidDateRange { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_preserves_recent_overreaching_and_fatigue_window() {
+        let provider = MockHealthDataProvider::new(fixed_clock());
+        let start = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+
+        let wellness = provider.sync_wellness(start, end).await.unwrap();
+        assert_eq!(wellness.len(), 7);
+        let day0 = &wellness[6];
+        let day2 = &wellness[4];
+        assert_eq!(day0.hrv.as_ref().unwrap().last_night_avg_ms, Some(46.5));
+        assert_eq!(day0.rhr_bpm, Some(56));
+        assert_eq!(day0.vo2_max.as_ref().unwrap().running, Some(53.4));
+        assert_eq!(day0.vo2_max.as_ref().unwrap().cycling, Some(55.1));
+        assert_eq!(day2.hrv.as_ref().unwrap().last_night_avg_ms, Some(51.8));
+        assert_eq!(day2.rhr_bpm, Some(53));
+        assert_eq!(day2.sleep.as_ref().unwrap().score, Some(68));
+
+        let day0_act = provider.fetch_activity_detail("202612311").await.unwrap();
+        assert_eq!(day0_act.activity.duration_sec, 4_500);
+        assert_eq!(day0_act.activity.distance_m, Some(13_400.0));
+        assert!((day0_act.activity.training_load.unwrap() - (62.0 * 1.48)).abs() < 1e-9);
+
+        let day6_act = provider.fetch_activity_detail("202612251").await.unwrap();
+        assert_eq!(day6_act.activity.duration_sec, 3_000);
+        assert_eq!(day6_act.activity.distance_m, Some(2_600.0));
+        assert!((day6_act.activity.training_load.unwrap() - (40.0 * 1.48)).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_seasonal_multipliers_on_historical_days() {
+        let provider = MockHealthDataProvider::new(fixed_clock());
+        let summer = NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+        let shoulder = NaiveDate::from_ymd_opt(2026, 9, 2).unwrap();
+        let winter = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
+        for date in [summer, shoulder, winter] {
+            assert_eq!(date.weekday(), chrono::Weekday::Wed);
+        }
+
+        let summer_act = provider
+            .fetch_activity_detail("202607011")
+            .await
+            .unwrap()
+            .activity;
+        let shoulder_act = provider
+            .fetch_activity_detail("202609021")
+            .await
+            .unwrap()
+            .activity;
+        let winter_act = provider
+            .fetch_activity_detail("202611041")
+            .await
+            .unwrap()
+            .activity;
+
+        assert_eq!(summer_act.duration_sec, 5_040);
+        assert!((summer_act.distance_m.unwrap() - 40_320.0).abs() < 1e-6);
+        assert!((summer_act.training_load.unwrap() - 68.0 * 1.12).abs() < 1e-6);
+        assert_eq!(shoulder_act.duration_sec, 4_680);
+        assert!((shoulder_act.distance_m.unwrap() - 37_440.0).abs() < 1e-6);
+        assert_eq!(winter_act.duration_sec, 4_140);
+        assert!((winter_act.distance_m.unwrap() - 33_120.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_o1_lookup_fit_and_detail_for_three_year_old_activity() {
+        let provider = MockHealthDataProvider::new(fixed_clock());
+        let target_date = NaiveDate::from_ymd_opt(2023, 12, 31).unwrap();
+
+        for id in ["202312311", "mock__202312311"] {
+            let detail = provider.fetch_activity_detail(id).await.unwrap();
+            assert_eq!(detail.activity.local_date, target_date);
+            assert_eq!(detail.activity.provider_activity_id, "202312311");
+
+            let zip_bytes = provider.download_activity_fit_zip(id).await.unwrap();
+            let ctx = FitImportContext {
+                activity_id: ActivityId::new("mock__202312311").unwrap(),
+                source: ActivitySource::Mock,
+                provider_activity_id: "202312311".to_owned(),
+                name_override: None,
+                imported_at: Utc.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap(),
+                local_date_override: None,
+                user_hr_zones: default_hr_zones(190),
+                ftp_watts: Some(260.0),
+                resting_hr_bpm: Some(50.0),
+                max_hr_bpm: Some(190.0),
+                threshold_pace_sec_per_km: None,
+            };
+            let parsed = parse_fit_or_zip(&zip_bytes, &ctx).unwrap();
+            assert!(parsed.activity.fit_parsed);
+            assert_eq!(parsed.activity.start_time.date_naive(), target_date);
+        }
+
+        assert_eq!(parse_mock_activity_date("202313451"), None);
+        assert_eq!(parse_mock_activity_date("short"), None);
+        assert_eq!(parse_mock_activity_date("éééééééé"), None);
+    }
+
+    #[tokio::test]
+    async fn test_mock_provider_yoy_progression_is_monotonic() {
+        let provider = MockHealthDataProvider::new(fixed_clock());
+        let july_wednesdays = [
+            "202607011",
+            "202507021",
+            "202407031",
+            "202307051",
+            "202207061",
+            "202107071",
+        ];
+        let mut acts = Vec::new();
+        for id in july_wednesdays {
+            let act = provider.fetch_activity_detail(id).await.unwrap().activity;
+            assert_eq!(act.local_date.weekday(), chrono::Weekday::Wed);
+            assert_eq!(act.local_date.month(), 7);
+            acts.push(act);
+        }
+        for pair in acts.windows(2) {
+            assert!(pair[0].duration_sec > pair[1].duration_sec);
+            assert!(pair[0].distance_m.unwrap() > pair[1].distance_m.unwrap());
+            assert!(pair[0].training_load.unwrap() > pair[1].training_load.unwrap());
+            assert!(pair[0].avg_power_w.unwrap() > pair[1].avg_power_w.unwrap());
+            assert!(pair[0].normalized_power_w.unwrap() > pair[1].normalized_power_w.unwrap());
+        }
+
+        let anchor = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let mut means = Vec::new();
+        for offset in 0_i64..=5 {
+            let end = anchor - Duration::days(offset * 365 + 30);
+            let start = end - Duration::days(4);
+            let days = provider.sync_wellness(start, end).await.unwrap();
+            let hrv = days
+                .iter()
+                .map(|d| d.hrv.as_ref().unwrap().last_night_avg_ms.unwrap())
+                .sum::<f64>()
+                / 5.0;
+            let rhr = days
+                .iter()
+                .map(|d| duration_to_f64(d.rhr_bpm.unwrap()))
+                .sum::<f64>()
+                / 5.0;
+            let vo2_run = days
+                .iter()
+                .map(|d| d.vo2_max.as_ref().unwrap().running.unwrap())
+                .sum::<f64>()
+                / 5.0;
+            let vo2_bike = days
+                .iter()
+                .map(|d| d.vo2_max.as_ref().unwrap().cycling.unwrap())
+                .sum::<f64>()
+                / 5.0;
+            means.push((hrv, rhr, vo2_run, vo2_bike));
+        }
+        for pair in means.windows(2) {
+            assert!(pair[0].0 > pair[1].0 + 1.3);
+            assert!(pair[0].1 <= pair[1].1);
+            assert!(pair[0].2 > pair[1].2 + 0.5);
+            assert!(pair[0].3 > pair[1].3 + 0.6);
+        }
+        assert!(means[0].1 < means[5].1);
     }
 }

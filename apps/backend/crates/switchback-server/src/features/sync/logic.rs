@@ -6,15 +6,16 @@ use chrono::{DateTime, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Ti
 use chrono_tz::Tz;
 use switchback_ai::{PlannedSessionSummary, SyncTriageInput, SyncTriageResult};
 use switchback_domain::{
-    DecisionLayer, PlannedWorkout, Proposal, ProposalDiff, ProposalDiffOp, ProposalStatus,
-    ProposalTrigger, ReadinessBand, RecommendedAction, RecoverySensitivity, SyncJobId, SyncTrigger,
-    User, validate_date_str,
+    BACKFILL_HORIZON_PRESETS, BackfillState, BackfillStatus, DecisionLayer, PlannedWorkout,
+    Proposal, ProposalDiff, ProposalDiffOp, ProposalStatus, ProposalTrigger, ReadinessBand,
+    RecommendedAction, RecoverySensitivity, SyncCounts, SyncJobId, SyncTrigger, User,
+    validate_date_str,
 };
 use switchback_engine::{ReadinessEvaluation, scale_recovery_budget};
 use uuid::Uuid;
 
 use crate::features::sync::error::SyncError;
-use crate::features::sync::models::TriggerSyncRequest;
+use crate::features::sync::models::{BackfillAction, TriggerSyncRequest};
 use crate::features::sync::repo::SyncJobCursor;
 
 /// Lease duration in seconds for `sync_locks/current` (3× Cloud Run 60s timeout margin).
@@ -27,6 +28,16 @@ pub const DEFAULT_SYNC_BACKFILL_DAYS: u32 = 7;
 pub const INITIAL_SYNC_BACKFILL_DAYS: u32 = 42;
 /// Minimum wellness days required in the trailing 42-day window for a complete ACWR baseline.
 pub const MIN_BASELINE_WELLNESS_DAYS: usize = 28;
+/// Frontend-chained historical backfill chunk size in inclusive days.
+pub const HISTORICAL_CHUNK_DAYS: i64 = 60;
+/// Scheduled cron background-assist historical chunk size in inclusive days.
+pub const CRON_BACKFILL_CHUNK_DAYS: i64 = 30;
+/// Chunks ending strictly earlier than `today - 7d` are treated as historical automatically.
+pub const HISTORICAL_CUTOFF_DAYS: i64 = 7;
+/// Historical chunks ending strictly earlier than `today - 30d` skip FIT downloads by default.
+pub const HISTORICAL_FIT_SKIP_DAYS: i64 = 30;
+/// Safety margin subtracted from HTTP request timeout before stopping cron backfill chip-away.
+pub const CRON_TIME_BUDGET_MARGIN_SECS: u64 = 15;
 
 /// Parsed Cloud Scheduler cron slot discriminator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,6 +549,283 @@ const fn workout_intensity_wire(intensity: switchback_domain::WorkoutIntensity) 
     }
 }
 
+/// Returns `true` when a sync chunk should run in historical backfill mode.
+///
+/// Automatically treats chunks ending strictly before `today - 7d` as historical so older data
+/// never clobbers newer physiological baselines or emits stale readiness proposals.
+#[must_use]
+pub fn is_historical_sync(req_flag: Option<bool>, end_date: NaiveDate, today: NaiveDate) -> bool {
+    req_flag.unwrap_or(false) || end_date < today - Duration::days(HISTORICAL_CUTOFF_DAYS)
+}
+
+/// Resolves whether FIT archives should be downloaded and parsed for a sync chunk.
+///
+/// Historical chunks ending strictly before `today - 30d` default to `false` unless explicitly
+/// overridden by the caller.
+#[must_use]
+pub fn effective_include_fit_streams(
+    explicit: Option<bool>,
+    is_historical: bool,
+    end_date: NaiveDate,
+    today: NaiveDate,
+) -> bool {
+    match explicit {
+        Some(val) => val,
+        None if is_historical && end_date < today - Duration::days(HISTORICAL_FIT_SKIP_DAYS) => {
+            false
+        }
+        None => true,
+    }
+}
+
+/// Computes the number of inclusive `chunk_days`-wide historical chunks required to cover
+/// `[target_date, cursor_date]`. Returns `0` when `cursor_date < target_date`.
+#[must_use]
+pub fn compute_backfill_chunks(
+    cursor_date: NaiveDate,
+    target_date: NaiveDate,
+    chunk_days: i64,
+) -> u32 {
+    if cursor_date < target_date {
+        return 0;
+    }
+    let step = chunk_days.max(1);
+    let total_days = (cursor_date - target_date).num_days() + 1;
+    let chunks = total_days.saturating_add(step - 1) / step;
+    u32::try_from(chunks).unwrap_or(u32::MAX)
+}
+
+/// Configures, starts, or extends an athlete's progressive multi-year backfill state.
+///
+/// # Errors
+/// Returns [`SyncError::BadRequest`] when `horizon_days` is not one of the canonical presets
+/// `[42, 90, 365, 1095, 1825]`.
+pub fn configure_backfill_state(
+    existing: Option<&BackfillState>,
+    horizon_days: u32,
+    background_assist: Option<bool>,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<BackfillState, SyncError> {
+    if !BACKFILL_HORIZON_PRESETS.contains(&horizon_days) {
+        return Err(SyncError::BadRequest(format!(
+            "horizon_days must be one of {BACKFILL_HORIZON_PRESETS:?}"
+        )));
+    }
+    if horizon_days == INITIAL_SYNC_BACKFILL_DAYS {
+        return Ok(configure_baseline_backfill(existing, today, now));
+    }
+    Ok(configure_extended_backfill(
+        existing,
+        horizon_days,
+        background_assist,
+        today,
+        now,
+    ))
+}
+
+fn configure_baseline_backfill(
+    existing: Option<&BackfillState>,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> BackfillState {
+    let target = today - Duration::days(i64::from(INITIAL_SYNC_BACKFILL_DAYS) - 1);
+    let earliest_synced_date = existing.and_then(|s| s.earliest_synced_date);
+    let status = if earliest_synced_date.is_some_and(|d| d <= target) {
+        BackfillStatus::Completed
+    } else {
+        BackfillStatus::Idle
+    };
+    BackfillState {
+        horizon_days: INITIAL_SYNC_BACKFILL_DAYS,
+        status,
+        backfill_target_date: target,
+        backfill_cursor_date: None,
+        background_assist: false,
+        chunks_completed: 0,
+        chunks_total: 0,
+        activities_imported: existing.map_or(0, |s| s.activities_imported),
+        wellness_days_imported: existing.map_or(0, |s| s.wellness_days_imported),
+        earliest_synced_date,
+        updated_at: now,
+    }
+}
+
+fn configure_extended_backfill(
+    existing: Option<&BackfillState>,
+    horizon_days: u32,
+    background_assist: Option<bool>,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> BackfillState {
+    let target = today - Duration::days(i64::from(horizon_days) - 1);
+    let earliest_synced_date = existing.and_then(|s| s.earliest_synced_date);
+    let chunks_completed = existing.map_or(0, |s| s.chunks_completed);
+    let default_cursor = today - Duration::days(i64::from(INITIAL_SYNC_BACKFILL_DAYS));
+    let mut anchor_cursor = match earliest_synced_date {
+        Some(earliest) if earliest <= today => earliest - Duration::days(1),
+        _ => default_cursor,
+    };
+    if let Some(prev_cursor) = existing.and_then(|s| s.backfill_cursor_date) {
+        anchor_cursor = anchor_cursor.min(prev_cursor);
+    }
+
+    let (status, backfill_cursor_date, chunks_total) = if anchor_cursor < target {
+        (BackfillStatus::Completed, None, chunks_completed)
+    } else {
+        let remaining = compute_backfill_chunks(anchor_cursor, target, HISTORICAL_CHUNK_DAYS);
+        (
+            BackfillStatus::InProgress,
+            Some(anchor_cursor),
+            chunks_completed.saturating_add(remaining),
+        )
+    };
+    BackfillState {
+        horizon_days,
+        status,
+        backfill_target_date: target,
+        backfill_cursor_date,
+        background_assist: background_assist.unwrap_or(true),
+        chunks_completed,
+        chunks_total,
+        activities_imported: existing.map_or(0, |s| s.activities_imported),
+        wellness_days_imported: existing.map_or(0, |s| s.wellness_days_imported),
+        earliest_synced_date,
+        updated_at: now,
+    }
+}
+
+/// Applies a pause/resume/cancel lifecycle action and/or `background_assist` flag update.
+///
+/// # Errors
+/// Returns [`SyncError::BadRequest`] when both inputs are `None`, or [`SyncError::Conflict`] on
+/// invalid lifecycle transitions.
+pub fn apply_backfill_action(
+    existing: &BackfillState,
+    action: Option<BackfillAction>,
+    background_assist: Option<bool>,
+    now: DateTime<Utc>,
+) -> Result<BackfillState, SyncError> {
+    if action.is_none() && background_assist.is_none() {
+        return Err(SyncError::BadRequest(
+            "At least one of action or background_assist must be provided.".to_owned(),
+        ));
+    }
+    let mut next = existing.clone();
+    if let Some(act) = action {
+        apply_lifecycle_action(&mut next, act)?;
+    }
+    if next.status == BackfillStatus::Cancelled {
+        next.background_assist = false;
+    } else if let Some(assist) = background_assist {
+        next.background_assist = assist;
+    }
+    next.updated_at = now;
+    Ok(next)
+}
+
+fn apply_lifecycle_action(
+    state: &mut BackfillState,
+    action: BackfillAction,
+) -> Result<(), SyncError> {
+    match (action, state.status) {
+        (BackfillAction::Pause, BackfillStatus::InProgress) => {
+            state.status = BackfillStatus::Paused;
+            Ok(())
+        }
+        (BackfillAction::Pause, BackfillStatus::Paused)
+        | (BackfillAction::Resume, BackfillStatus::InProgress)
+        | (BackfillAction::Cancel, BackfillStatus::Cancelled) => Ok(()),
+        (BackfillAction::Resume, BackfillStatus::Paused) => {
+            let can_resume = state
+                .backfill_cursor_date
+                .is_some_and(|c| c >= state.backfill_target_date);
+            if !can_resume {
+                return Err(SyncError::Conflict(
+                    "Backfill has no remaining historical cursor to resume.".to_owned(),
+                ));
+            }
+            state.status = BackfillStatus::InProgress;
+            Ok(())
+        }
+        (BackfillAction::Cancel, BackfillStatus::InProgress | BackfillStatus::Paused) => {
+            state.status = BackfillStatus::Cancelled;
+            state.backfill_cursor_date = None;
+            state.background_assist = false;
+            Ok(())
+        }
+        _ => Err(SyncError::Conflict(
+            "Requested backfill action is not valid for the current backfill status.".to_owned(),
+        )),
+    }
+}
+
+/// Advances backfill progress counters, earliest synced date, and cursor after a completed or
+/// partial sync chunk.
+#[must_use]
+pub fn advance_backfill_state(
+    state: &BackfillState,
+    chunk_start: NaiveDate,
+    chunk_end: NaiveDate,
+    counts: &SyncCounts,
+    now: DateTime<Utc>,
+) -> BackfillState {
+    let mut next = state.clone();
+    next.earliest_synced_date = match next.earliest_synced_date {
+        Some(existing) if existing <= chunk_start => Some(existing),
+        _ => Some(chunk_start),
+    };
+    next.activities_imported = next
+        .activities_imported
+        .saturating_add(u64::try_from(counts.activities_upserted).unwrap_or(0));
+    next.wellness_days_imported = next
+        .wellness_days_imported
+        .saturating_add(u64::try_from(counts.wellness_days_upserted).unwrap_or(0));
+
+    if let Some(cursor) = next.backfill_cursor_date
+        && chunk_start <= cursor
+        && chunk_end >= cursor
+    {
+        let new_cursor = chunk_start - Duration::days(1);
+        next.chunks_completed = next.chunks_completed.saturating_add(1);
+        if new_cursor < next.backfill_target_date {
+            next.status = BackfillStatus::Completed;
+            next.backfill_cursor_date = None;
+            next.chunks_total = next.chunks_completed;
+        } else {
+            next.backfill_cursor_date = Some(new_cursor);
+            let remaining = compute_backfill_chunks(
+                new_cursor,
+                next.backfill_target_date,
+                HISTORICAL_CHUNK_DAYS,
+            );
+            next.chunks_total = next
+                .chunks_total
+                .max(next.chunks_completed.saturating_add(remaining));
+        }
+    }
+    next.updated_at = now;
+    next
+}
+
+/// Returns the next inclusive 30-day `(start_date, end_date)` historical chunk for cron assist.
+///
+/// Returns `None` unless `status == InProgress`, `background_assist == true`, and
+/// `backfill_cursor_date >= backfill_target_date`.
+#[must_use]
+pub fn next_cron_backfill_chunk(state: &BackfillState) -> Option<(NaiveDate, NaiveDate)> {
+    if state.status != BackfillStatus::InProgress || !state.background_assist {
+        return None;
+    }
+    let cursor = state.backfill_cursor_date?;
+    if cursor < state.backfill_target_date {
+        return None;
+    }
+    let chunk_start =
+        (cursor - Duration::days(CRON_BACKFILL_CHUNK_DAYS - 1)).max(state.backfill_target_date);
+    Some((chunk_start, cursor))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +927,268 @@ mod tests {
             matching_trigger_for_cron_slot(&jakarta, CronSlot::Auto, now),
             None
         );
+    }
+
+    #[test]
+    fn test_is_historical_sync_and_effective_include_fit_streams() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert!(!is_historical_sync(None, today - Duration::days(7), today));
+        assert!(is_historical_sync(None, today - Duration::days(8), today));
+        assert!(is_historical_sync(Some(true), today, today));
+        assert!(!is_historical_sync(Some(false), today, today));
+
+        assert!(effective_include_fit_streams(None, false, today, today));
+        assert!(effective_include_fit_streams(
+            None,
+            true,
+            today - Duration::days(30),
+            today
+        ));
+        assert!(!effective_include_fit_streams(
+            None,
+            true,
+            today - Duration::days(31),
+            today
+        ));
+        assert!(effective_include_fit_streams(
+            Some(true),
+            true,
+            today - Duration::days(400),
+            today
+        ));
+        assert!(!effective_include_fit_streams(
+            Some(false),
+            false,
+            today,
+            today
+        ));
+    }
+
+    #[test]
+    fn test_configure_backfill_state_rejects_invalid_and_handles_baseline() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+
+        assert!(matches!(
+            configure_backfill_state(None, 60, None, today, now),
+            Err(SyncError::BadRequest(_))
+        ));
+        assert!(matches!(
+            configure_backfill_state(None, 0, None, today, now),
+            Err(SyncError::BadRequest(_))
+        ));
+
+        let idle_42 = configure_backfill_state(None, 42, Some(true), today, now).unwrap();
+        assert_eq!(idle_42.status, BackfillStatus::Idle);
+        assert!(!idle_42.background_assist);
+        assert_eq!(idle_42.backfill_cursor_date, None);
+        assert_eq!(idle_42.chunks_total, 0);
+
+        // Baseline 42d with earliest_synced_date covering target reports Completed.
+        let mut covered = idle_42;
+        covered.earliest_synced_date = Some(today - Duration::days(41));
+        let done_42 = configure_backfill_state(Some(&covered), 42, None, today, now).unwrap();
+        assert_eq!(done_42.status, BackfillStatus::Completed);
+    }
+
+    #[test]
+    fn test_configure_backfill_state_extended_presets_and_already_covered() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+
+        for (horizon, expected_chunks) in [(90, 1), (365, 6), (1095, 18), (1825, 30)] {
+            let state = configure_backfill_state(None, horizon, None, today, now).unwrap();
+            assert_eq!(state.horizon_days, horizon);
+            assert_eq!(state.status, BackfillStatus::InProgress);
+            assert!(state.background_assist);
+            assert_eq!(state.backfill_cursor_date, Some(today - Duration::days(42)));
+            assert_eq!(
+                state.backfill_target_date,
+                today - Duration::days(i64::from(horizon) - 1)
+            );
+            assert_eq!(state.chunks_total, expected_chunks);
+        }
+
+        // Extending from already-synced 120d to 90d completes immediately.
+        let mut deeper = configure_backfill_state(None, 365, None, today, now).unwrap();
+        deeper.earliest_synced_date = Some(today - Duration::days(120));
+        deeper.backfill_cursor_date = None;
+        deeper.chunks_completed = 2;
+        let shrunk = configure_backfill_state(Some(&deeper), 90, None, today, now).unwrap();
+        assert_eq!(shrunk.status, BackfillStatus::Completed);
+        assert_eq!(shrunk.backfill_cursor_date, None);
+        assert_eq!(shrunk.chunks_total, 2);
+    }
+
+    #[test]
+    fn test_apply_backfill_action_pause_resume_idempotency() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let later = Utc.with_ymd_and_hms(2027, 1, 2, 10, 0, 0).unwrap();
+        let active = configure_backfill_state(None, 365, Some(true), today, now).unwrap();
+
+        assert!(matches!(
+            apply_backfill_action(&active, None, None, later),
+            Err(SyncError::BadRequest(_))
+        ));
+
+        let paused =
+            apply_backfill_action(&active, Some(BackfillAction::Pause), None, later).unwrap();
+        assert_eq!(paused.status, BackfillStatus::Paused);
+        assert_eq!(paused.backfill_cursor_date, active.backfill_cursor_date);
+        assert_eq!(
+            apply_backfill_action(&paused, Some(BackfillAction::Pause), None, later)
+                .unwrap()
+                .status,
+            BackfillStatus::Paused
+        );
+
+        let resumed =
+            apply_backfill_action(&paused, Some(BackfillAction::Resume), Some(false), later)
+                .unwrap();
+        assert_eq!(resumed.status, BackfillStatus::InProgress);
+        assert!(!resumed.background_assist);
+        assert_eq!(
+            apply_backfill_action(&resumed, Some(BackfillAction::Resume), None, later)
+                .unwrap()
+                .status,
+            BackfillStatus::InProgress
+        );
+    }
+
+    #[test]
+    fn test_apply_backfill_action_cancel_and_completed_conflicts() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let later = Utc.with_ymd_and_hms(2027, 1, 2, 10, 0, 0).unwrap();
+        let active = configure_backfill_state(None, 365, Some(true), today, now).unwrap();
+
+        // Cancel clears cursor and forces background_assist = false even if requested true.
+        let cancelled =
+            apply_backfill_action(&active, Some(BackfillAction::Cancel), Some(true), later)
+                .unwrap();
+        assert_eq!(cancelled.status, BackfillStatus::Cancelled);
+        assert_eq!(cancelled.backfill_cursor_date, None);
+        assert!(!cancelled.background_assist);
+        for bad_action in [BackfillAction::Pause, BackfillAction::Resume] {
+            assert!(matches!(
+                apply_backfill_action(&cancelled, Some(bad_action), None, later),
+                Err(SyncError::Conflict(_))
+            ));
+        }
+        let recancelled =
+            apply_backfill_action(&cancelled, Some(BackfillAction::Cancel), Some(true), later)
+                .unwrap();
+        assert_eq!(recancelled.status, BackfillStatus::Cancelled);
+        assert!(!recancelled.background_assist);
+
+        let mut completed = active;
+        completed.status = BackfillStatus::Completed;
+        for bad_action in [
+            BackfillAction::Pause,
+            BackfillAction::Resume,
+            BackfillAction::Cancel,
+        ] {
+            assert!(matches!(
+                apply_backfill_action(&completed, Some(bad_action), None, later),
+                Err(SyncError::Conflict(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_advance_backfill_state_first_chunk() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let start_state = configure_backfill_state(None, 90, Some(true), today, now).unwrap();
+        let (cron_start, cron_end) = next_cron_backfill_chunk(&start_state).unwrap();
+        assert_eq!(Some(cron_end), start_state.backfill_cursor_date);
+        assert_eq!(
+            (cron_end - cron_start).num_days() + 1,
+            CRON_BACKFILL_CHUNK_DAYS
+        );
+
+        let after_first = advance_backfill_state(
+            &start_state,
+            cron_start,
+            cron_end,
+            &SyncCounts {
+                activities_upserted: 12,
+                wellness_days_upserted: 30,
+                ..SyncCounts::default()
+            },
+            now,
+        );
+        assert_eq!(after_first.status, BackfillStatus::InProgress);
+        assert_eq!(after_first.chunks_completed, 1);
+        assert_eq!(after_first.activities_imported, 12);
+        assert_eq!(after_first.wellness_days_imported, 30);
+        assert_eq!(
+            after_first.backfill_cursor_date,
+            Some(cron_start - Duration::days(1))
+        );
+    }
+
+    #[test]
+    fn test_advance_backfill_state_completes_on_final_chunk() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let start_state = configure_backfill_state(None, 90, Some(true), today, now).unwrap();
+        let (cron_start, cron_end) = next_cron_backfill_chunk(&start_state).unwrap();
+        let after_first = advance_backfill_state(
+            &start_state,
+            cron_start,
+            cron_end,
+            &SyncCounts {
+                activities_upserted: 12,
+                wellness_days_upserted: 30,
+                ..SyncCounts::default()
+            },
+            now,
+        );
+        let (final_start, final_end) = next_cron_backfill_chunk(&after_first).unwrap();
+        assert_eq!(final_start, start_state.backfill_target_date);
+        assert_eq!(final_end, cron_start - Duration::days(1));
+
+        let completed = advance_backfill_state(
+            &after_first,
+            final_start,
+            final_end,
+            &SyncCounts {
+                activities_upserted: 8,
+                wellness_days_upserted: 18,
+                ..SyncCounts::default()
+            },
+            now,
+        );
+        assert_eq!(completed.status, BackfillStatus::Completed);
+        assert_eq!(completed.backfill_cursor_date, None);
+        assert_eq!(completed.chunks_completed, 2);
+        assert_eq!(completed.chunks_total, 2);
+        assert_eq!(completed.activities_imported, 20);
+        assert_eq!(completed.wellness_days_imported, 48);
+        assert_eq!(next_cron_backfill_chunk(&completed), None);
+    }
+
+    #[test]
+    fn test_next_cron_backfill_chunk_guards_and_boundaries() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let start_state = configure_backfill_state(None, 90, Some(true), today, now).unwrap();
+
+        let mut no_assist = start_state.clone();
+        no_assist.background_assist = false;
+        assert_eq!(next_cron_backfill_chunk(&no_assist), None);
+
+        let mut paused = start_state;
+        paused.status = BackfillStatus::Paused;
+        assert_eq!(next_cron_backfill_chunk(&paused), None);
+
+        let target = paused.backfill_target_date;
+        assert_eq!(
+            compute_backfill_chunks(target - Duration::days(1), target, 60),
+            0
+        );
+        assert_eq!(compute_backfill_chunks(target, target, 60), 1);
     }
 }

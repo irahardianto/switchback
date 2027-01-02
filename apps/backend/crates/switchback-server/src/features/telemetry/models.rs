@@ -8,6 +8,12 @@ use switchback_engine::{
 };
 use utoipa::{IntoParams, ToSchema};
 
+pub use crate::features::telemetry::comparison_models::{
+    ComparisonsQuery, HistoryCoverageDto, MetricDeltaDto, MomComparisonDto, PeriodBenchmarksDto,
+    PeriodDeltasDto, PeriodLoadMetricsDto, PeriodSnapshotDto, PeriodWellnessAveragesDto,
+    SportVolumeSummaryDto, TrainingComparisonsResponse, YtdComparisonDto,
+};
+
 /// Query parameters for `GET /api/v1/telemetry/wellness`.
 #[derive(Debug, Default, Clone, Deserialize, IntoParams, ToSchema)]
 pub struct WellnessQuery {
@@ -245,6 +251,8 @@ pub struct ActivitySummaryDto {
     pub matched_plan_id: Option<String>,
     /// Matched workout session ID, if linked.
     pub matched_session_id: Option<String>,
+    /// `true` when raw FIT telemetry has been parsed for this activity.
+    pub fit_parsed: bool,
     /// `true` when telemetry stream chunks are stored and ready.
     pub has_streams: bool,
 }
@@ -278,6 +286,7 @@ impl From<&Activity> for ActivitySummaryDto {
                 .matched_workout_id
                 .as_ref()
                 .map(|id| id.as_str().to_owned()),
+            fit_parsed: a.fit_parsed,
             has_streams: a.fit_parsed && a.stream_chunk_count > 0,
         }
     }

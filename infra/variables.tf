@@ -217,7 +217,7 @@ variable "rate_limit_general_per_min" {
 variable "rate_limit_sync_per_hour" {
   description = "Per-user manual sync triggers per hour."
   type        = number
-  default     = 12
+  default     = 60
 
   validation {
     condition     = var.rate_limit_sync_per_hour >= 1 && floor(var.rate_limit_sync_per_hour) == var.rate_limit_sync_per_hour

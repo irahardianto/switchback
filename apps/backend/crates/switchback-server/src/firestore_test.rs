@@ -387,3 +387,17 @@ async fn test_firestore_client_query_commit_batch_get_and_tx_errors() {
     client.rollback_transaction("tx-1").await.unwrap();
     handle.abort();
 }
+
+#[test]
+fn test_resource_name_formats_full_document_path() {
+    let client = FirestoreClient::new_with_base_url(
+        "proj-1",
+        "http://127.0.0.1:8080/v1/projects/proj-1/databases/(default)/documents",
+        Arc::new(StaticTokenProvider("tok".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        client.resource_name("users/u1/activities/act-42"),
+        "projects/proj-1/databases/(default)/documents/users/u1/activities/act-42"
+    );
+}

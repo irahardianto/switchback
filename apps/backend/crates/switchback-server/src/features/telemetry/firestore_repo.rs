@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
-use serde_json::json;
 use switchback_domain::{
     Activity, ActivityId, ActivitySource, AdherenceStatus, Benchmark, BenchmarkConfidence,
     BenchmarkMethod, BodyBatterySummary, DailyWellness, HrZone, HrvStatus, HrvSummary, LapSummary,
@@ -15,8 +14,13 @@ use switchback_domain::{
 };
 
 use crate::features::telemetry::error::TelemetryError;
+use crate::features::telemetry::firestore_queries::{
+    ACTIVITY_RANGE_PAGE_SIZE, MAX_RANGE_ACTIVITIES, MAX_RANGE_WELLNESS_DAYS, WELLNESS_PAGE_SIZE,
+    build_activity_query_json, build_benchmarks_query_json, build_wellness_query_json,
+    collect_range_activities, collect_wellness_page, encode_parsed_fit_enrichment,
+};
 use crate::features::telemetry::repo::{
-    ActivityCursor, ActivityPage, ActivityQueryFilter, TelemetryRepo,
+    ActivityCursor, ActivityPage, ActivityQueryFilter, ParsedFitEnrichment, TelemetryRepo,
 };
 use crate::firestore::{CommitOp, CommitWrite, FirestoreClient, FirestoreDocument, FsValue};
 
@@ -25,7 +29,7 @@ const STREAM_BATCH_SIZE: usize = 100;
 /// Firestore-backed telemetry repository following `db_contracts.md` §2.3–2.7 and §6.2–6.4.
 #[derive(Clone)]
 pub struct FirestoreTelemetryRepo {
-    client: Arc<FirestoreClient>,
+    pub(super) client: Arc<FirestoreClient>,
 }
 
 impl FirestoreTelemetryRepo {
@@ -33,6 +37,66 @@ impl FirestoreTelemetryRepo {
     #[must_use]
     pub fn new(client: Arc<FirestoreClient>) -> Self {
         Self { client }
+    }
+
+    async fn read_stream_chunk_count(&self, activity_path: &str) -> Result<i64, TelemetryError> {
+        Ok(self
+            .client
+            .get_document(activity_path)
+            .await?
+            .and_then(|d| d.fields.get("stream_chunk_count").and_then(FsValue::as_i64))
+            .unwrap_or(0))
+    }
+
+    async fn commit_stream_chunks(
+        &self,
+        uid: &UserId,
+        activity_id: &ActivityId,
+        chunks: &[StreamChunk],
+        updated_at: DateTime<Utc>,
+    ) -> Result<(i64, String), TelemetryError> {
+        let mut writes = Vec::with_capacity(chunks.len());
+        let mut total_samples: i64 = 0;
+        let mut resolution = "raw".to_owned();
+        for chunk in chunks {
+            total_samples += chunk.sample_count;
+            resolution.clone_from(&chunk.resolution);
+            let chunk_path = format!("users/{uid}/activities/{activity_id}/streams/{}", chunk.id);
+            writes.push(CommitWrite {
+                doc_path: chunk_path,
+                op: CommitOp::Upsert {
+                    fields: encode_stream_chunk(chunk, updated_at)?,
+                    update_mask: None,
+                },
+            });
+        }
+        for batch in writes.chunks(STREAM_BATCH_SIZE) {
+            self.client.commit_writes(batch).await?;
+        }
+        Ok((total_samples, resolution))
+    }
+
+    async fn delete_stale_stream_chunks(
+        &self,
+        uid: &UserId,
+        activity_id: &ActivityId,
+        new_count: i64,
+        old_chunk_count: i64,
+    ) -> Result<(), TelemetryError> {
+        if old_chunk_count <= new_count {
+            return Ok(());
+        }
+        let mut deletes = Vec::new();
+        for idx in new_count..old_chunk_count {
+            deletes.push(CommitWrite {
+                doc_path: format!("users/{uid}/activities/{activity_id}/streams/chunk_{idx:04}"),
+                op: CommitOp::Delete,
+            });
+        }
+        for batch in deletes.chunks(STREAM_BATCH_SIZE) {
+            self.client.commit_writes(batch).await?;
+        }
+        Ok(())
     }
 }
 
@@ -45,26 +109,32 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         end_date: NaiveDate,
     ) -> Result<Vec<DailyWellness>, TelemetryError> {
         let parent = format!("users/{uid}");
-        let query = json!({
-            "from": [{ "collectionId": "wellness" }],
-            "where": {
-                "compositeFilter": {
-                    "op": "AND",
-                    "filters": [
-                        { "fieldFilter": { "field": { "fieldPath": "date" }, "op": "GREATER_THAN_OR_EQUAL", "value": { "stringValue": start_date.to_string() } } },
-                        { "fieldFilter": { "field": { "fieldPath": "date" }, "op": "LESS_THAN_OR_EQUAL", "value": { "stringValue": end_date.to_string() } } }
-                    ]
-                }
-            },
-            "orderBy": [{ "field": { "fieldPath": "date" }, "direction": "ASCENDING" }],
-            "limit": 400
-        });
-        let docs = self.client.run_query(Some(&parent), &query).await?;
-        let mut out = Vec::with_capacity(docs.len());
-        for doc in docs {
-            if let Some(w) = decode_wellness(&doc) {
-                out.push(w);
+        let mut out = Vec::new();
+        let mut cursor_date: Option<NaiveDate> = None;
+
+        loop {
+            let query = build_wellness_query_json(start_date, end_date, cursor_date);
+            let docs = self.client.run_query(Some(&parent), &query).await?;
+            let raw_len = docs.len();
+            let (page_last_date, capped) = collect_wellness_page(&docs, &mut out);
+            if capped || (out.len() >= MAX_RANGE_WELLNESS_DAYS && raw_len >= WELLNESS_PAGE_SIZE) {
+                tracing::warn!(
+                    uid = %uid,
+                    cap = MAX_RANGE_WELLNESS_DAYS,
+                    start_date = %start_date,
+                    end_date = %end_date,
+                    "wellness range query capped at MAX_RANGE_WELLNESS_DAYS"
+                );
+                out.truncate(MAX_RANGE_WELLNESS_DAYS);
+                break;
             }
+            let Some(next_date) = page_last_date else {
+                break;
+            };
+            if raw_len < WELLNESS_PAGE_SIZE || cursor_date == Some(next_date) {
+                break;
+            }
+            cursor_date = Some(next_date);
         }
         Ok(out)
     }
@@ -137,65 +207,11 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         uid: &UserId,
         filter: &ActivityQueryFilter,
     ) -> Result<ActivityPage, TelemetryError> {
-        let parent = format!("users/{uid}");
-        let mut filters = Vec::new();
-        if let Some(start) = filter.start_date {
-            filters.push(json!({ "fieldFilter": { "field": { "fieldPath": "local_date" }, "op": "GREATER_THAN_OR_EQUAL", "value": { "stringValue": start.to_string() } } }));
-        }
-        if let Some(end) = filter.end_date {
-            filters.push(json!({ "fieldFilter": { "field": { "fieldPath": "local_date" }, "op": "LESS_THAN_OR_EQUAL", "value": { "stringValue": end.to_string() } } }));
-        }
-        if let Some(sport) = filter.sport {
-            filters.push(json!({ "fieldFilter": { "field": { "fieldPath": "sport_category" }, "op": "EQUAL", "value": { "stringValue": sport.as_str() } } }));
-        }
-        let mut query = json!({
-            "from": [{ "collectionId": "activities" }],
-            "orderBy": [
-                { "field": { "fieldPath": "local_date" }, "direction": "DESCENDING" }
-            ],
-            "limit": 300
-        });
-        if filters.len() == 1 {
-            query["where"] = filters.remove(0);
-        } else if filters.len() > 1 {
-            query["where"] = json!({ "compositeFilter": { "op": "AND", "filters": filters } });
-        }
-        let docs = self.client.run_query(Some(&parent), &query).await?;
-        let mut items = Vec::with_capacity(docs.len());
-        for doc in docs {
-            if let Some(act) = decode_activity(&doc)
-                && matches_search(&act, filter.search.as_deref())
-            {
-                items.push(act);
-            }
-        }
-        items.sort_by(|a, b| {
-            b.local_date
-                .cmp(&a.local_date)
-                .then_with(|| b.id.as_str().cmp(a.id.as_str()))
-        });
-        if let Some(cursor) = &filter.cursor {
-            items.retain(|a| {
-                a.local_date < cursor.local_date
-                    || (a.local_date == cursor.local_date && a.id.as_str() < cursor.id.as_str())
-            });
-        }
-        let has_more = items.len() > filter.limit;
-        let page_items: Vec<Activity> = items.into_iter().take(filter.limit).collect();
-        let next_cursor = if has_more {
-            page_items.last().map(|last| ActivityCursor {
-                local_date: last.local_date,
-                id: last.id.as_str().to_owned(),
-            })
+        if filter.search.is_some() {
+            self.list_activities_with_search(uid, filter).await
         } else {
-            None
-        };
-        Ok(ActivityPage {
-            items: page_items,
-            next_cursor,
-            has_more,
-            total_count: None,
-        })
+            self.list_activities_no_search(uid, filter).await
+        }
     }
 
     async fn list_all_activities_in_range(
@@ -204,15 +220,51 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         start_date: NaiveDate,
         end_date: NaiveDate,
     ) -> Result<Vec<Activity>, TelemetryError> {
+        let parent = format!("users/{uid}");
         let filter = ActivityQueryFilter {
             start_date: Some(start_date),
             end_date: Some(end_date),
             sport: None,
             search: None,
-            limit: 300,
+            limit: ACTIVITY_RANGE_PAGE_SIZE,
             cursor: None,
         };
-        Ok(self.list_activities(uid, &filter).await?.items)
+        let mut out = Vec::new();
+        let mut cursor: Option<ActivityCursor> = None;
+
+        loop {
+            let query = build_activity_query_json(
+                &self.client,
+                uid,
+                &filter,
+                ACTIVITY_RANGE_PAGE_SIZE,
+                cursor.as_ref(),
+            );
+            let docs = self.client.run_query(Some(&parent), &query).await?;
+            let raw_len = docs.len();
+            let (page_last_cursor, capped) =
+                collect_range_activities(&docs, start_date, end_date, &mut out);
+            if capped || (out.len() >= MAX_RANGE_ACTIVITIES && raw_len >= ACTIVITY_RANGE_PAGE_SIZE)
+            {
+                tracing::warn!(
+                    uid = %uid,
+                    cap = MAX_RANGE_ACTIVITIES,
+                    start_date = %start_date,
+                    end_date = %end_date,
+                    "activity range query capped at MAX_RANGE_ACTIVITIES"
+                );
+                out.truncate(MAX_RANGE_ACTIVITIES);
+                break;
+            }
+            let Some(next_cursor) = page_last_cursor else {
+                break;
+            };
+            if raw_len < ACTIVITY_RANGE_PAGE_SIZE || cursor.as_ref() == Some(&next_cursor) {
+                break;
+            }
+            cursor = Some(next_cursor);
+        }
+        Ok(out)
     }
 
     async fn get_activity(
@@ -336,31 +388,10 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         updated_at: DateTime<Utc>,
     ) -> Result<(), TelemetryError> {
         let activity_path = format!("users/{uid}/activities/{activity_id}");
-        let old_chunk_count = self
-            .client
-            .get_document(&activity_path)
-            .await?
-            .and_then(|d| d.fields.get("stream_chunk_count").and_then(FsValue::as_i64))
-            .unwrap_or(0);
-
-        let mut writes = Vec::with_capacity(chunks.len());
-        let mut total_samples: i64 = 0;
-        let mut resolution = "raw".to_owned();
-        for chunk in chunks {
-            total_samples += chunk.sample_count;
-            resolution.clone_from(&chunk.resolution);
-            let chunk_path = format!("users/{uid}/activities/{activity_id}/streams/{}", chunk.id);
-            writes.push(CommitWrite {
-                doc_path: chunk_path,
-                op: CommitOp::Upsert {
-                    fields: encode_stream_chunk(chunk, updated_at)?,
-                    update_mask: None,
-                },
-            });
-        }
-        for batch in writes.chunks(STREAM_BATCH_SIZE) {
-            self.client.commit_writes(batch).await?;
-        }
+        let old_chunk_count = self.read_stream_chunk_count(&activity_path).await?;
+        let (total_samples, resolution) = self
+            .commit_stream_chunks(uid, activity_id, chunks, updated_at)
+            .await?;
 
         // Only flip `fit_parsed = true` AFTER all stream chunks committed cleanly.
         let new_count = i64::try_from(chunks.len()).unwrap_or(0);
@@ -389,21 +420,36 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
             )
             .await?;
 
-        if old_chunk_count > new_count {
-            let mut deletes = Vec::new();
-            for idx in new_count..old_chunk_count {
-                deletes.push(CommitWrite {
-                    doc_path: format!(
-                        "users/{uid}/activities/{activity_id}/streams/chunk_{idx:04}"
-                    ),
-                    op: CommitOp::Delete,
-                });
-            }
-            for batch in deletes.chunks(STREAM_BATCH_SIZE) {
-                self.client.commit_writes(batch).await?;
-            }
-        }
-        Ok(())
+        self.delete_stale_stream_chunks(uid, activity_id, new_count, old_chunk_count)
+            .await
+    }
+
+    async fn apply_parsed_fit_enrichment(
+        &self,
+        uid: &UserId,
+        enrichment: &ParsedFitEnrichment<'_>,
+    ) -> Result<(), TelemetryError> {
+        let activity_path = format!("users/{uid}/activities/{}", enrichment.activity_id);
+        let old_chunk_count = self.read_stream_chunk_count(&activity_path).await?;
+        let (total_samples, resolution) = self
+            .commit_stream_chunks(
+                uid,
+                enrichment.activity_id,
+                enrichment.chunks,
+                enrichment.updated_at,
+            )
+            .await?;
+
+        // Crash-safe invariant: commit chunks BEFORE patching parent `fit_parsed = true`.
+        let new_count = i64::try_from(enrichment.chunks.len()).unwrap_or(0);
+        let (parent_fields, mask) =
+            encode_parsed_fit_enrichment(enrichment, total_samples, resolution)?;
+        self.client
+            .upsert_document(&activity_path, &parent_fields, Some(&mask))
+            .await?;
+
+        self.delete_stale_stream_chunks(uid, enrichment.activity_id, new_count, old_chunk_count)
+            .await
     }
 
     async fn mark_activity_fit_error(
@@ -506,23 +552,7 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         end_date: Option<NaiveDate>,
     ) -> Result<Vec<Benchmark>, TelemetryError> {
         let parent = format!("users/{uid}");
-        let mut filters = Vec::new();
-        if let Some(start) = start_date {
-            filters.push(json!({ "fieldFilter": { "field": { "fieldPath": "recorded_date" }, "op": "GREATER_THAN_OR_EQUAL", "value": { "stringValue": start.to_string() } } }));
-        }
-        if let Some(end) = end_date {
-            filters.push(json!({ "fieldFilter": { "field": { "fieldPath": "recorded_date" }, "op": "LESS_THAN_OR_EQUAL", "value": { "stringValue": end.to_string() } } }));
-        }
-        let mut query = json!({
-            "from": [{ "collectionId": "benchmarks" }],
-            "orderBy": [{ "field": { "fieldPath": "recorded_date" }, "direction": "ASCENDING" }],
-            "limit": 500
-        });
-        if filters.len() == 1 {
-            query["where"] = filters.remove(0);
-        } else if filters.len() > 1 {
-            query["where"] = json!({ "compositeFilter": { "op": "AND", "filters": filters } });
-        }
+        let query = build_benchmarks_query_json(start_date, end_date);
         let docs = self.client.run_query(Some(&parent), &query).await?;
         let mut out = Vec::with_capacity(docs.len());
         for doc in docs {
@@ -532,17 +562,6 @@ impl TelemetryRepo for FirestoreTelemetryRepo {
         }
         Ok(out)
     }
-}
-
-fn matches_search(act: &Activity, search: Option<&str>) -> bool {
-    let Some(term) = search else {
-        return true;
-    };
-    act.name.to_ascii_lowercase().contains(term)
-        || act
-            .provider_activity_type
-            .to_ascii_lowercase()
-            .contains(term)
 }
 
 fn encode_wellness_partial(
@@ -708,7 +727,7 @@ fn encode_readiness(r: &ReadinessSnapshot) -> Result<FsValue, TelemetryError> {
     Ok(FsValue::Map(m))
 }
 
-fn decode_wellness(doc: &FirestoreDocument) -> Option<DailyWellness> {
+pub(super) fn decode_wellness(doc: &FirestoreDocument) -> Option<DailyWellness> {
     let f = &doc.fields;
     let date_raw = field_str(f, "date").or_else(|| field_str(f, "id"))?;
     let date = NaiveDate::parse_from_str(date_raw, "%Y-%m-%d").ok()?;
@@ -946,7 +965,7 @@ fn encode_activity_metrics(
     Ok(())
 }
 
-fn encode_laps(laps: &[LapSummary]) -> Result<FsValue, TelemetryError> {
+pub(super) fn encode_laps(laps: &[LapSummary]) -> Result<FsValue, TelemetryError> {
     let mut out = Vec::with_capacity(laps.len().min(200));
     for l in laps.iter().take(200) {
         let mut m = BTreeMap::new();
@@ -969,7 +988,7 @@ fn encode_laps(laps: &[LapSummary]) -> Result<FsValue, TelemetryError> {
     Ok(FsValue::Array(out))
 }
 
-fn decode_activity(doc: &FirestoreDocument) -> Option<Activity> {
+pub(super) fn decode_activity(doc: &FirestoreDocument) -> Option<Activity> {
     let f = &doc.fields;
     let id = ActivityId::new(field_str(f, "id")?).ok()?;
     let local_date = NaiveDate::parse_from_str(field_str(f, "local_date")?, "%Y-%m-%d").ok()?;
@@ -1462,6 +1481,7 @@ fn from_wire<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use serde_json::json;
 
     #[test]
     fn test_wellness_partial_mask_omits_absent_sleep_and_roundtrips() {

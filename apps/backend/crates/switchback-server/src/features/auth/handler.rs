@@ -501,6 +501,14 @@ mod tests {
         ) -> Result<(), crate::features::sync::SyncError> {
             Ok(())
         }
+        async fn update_backfill_state(
+            &self,
+            _uid: &switchback_domain::UserId,
+            _backfill: Option<&switchback_domain::BackfillState>,
+            _updated_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<(), crate::features::sync::SyncError> {
+            Ok(())
+        }
         async fn list_cron_enabled_users(
             &self,
         ) -> Result<Vec<switchback_domain::User>, crate::features::sync::SyncError> {

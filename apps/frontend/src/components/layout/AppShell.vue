@@ -115,7 +115,12 @@ onUnmounted(() => {
 
     <CoachDrawer v-model="coachOpen" flush>
       <slot name="coach">
-        <CoachPanel v-if="!isCoachRoute" compact :autofocus="shouldAutofocusDrawer" />
+        <CoachPanel
+          v-if="!isCoachRoute"
+          compact
+          :autofocus="shouldAutofocusDrawer"
+          @close="coachOpen = false"
+        />
       </slot>
     </CoachDrawer>
 

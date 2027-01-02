@@ -27,5 +27,6 @@ export function toActivitySummary(detail: ActivityDetailResponse): ActivitySumma
     matched_plan_id: detail.matched_plan_id,
     matched_session_id: detail.matched_session_id,
     has_streams: detail.has_streams,
+    ...(detail.fit_parsed !== undefined ? { fit_parsed: detail.fit_parsed } : {}),
   };
 }

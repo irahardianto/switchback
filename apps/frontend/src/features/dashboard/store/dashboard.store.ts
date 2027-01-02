@@ -8,6 +8,8 @@ import type {
 import { DASHBOARD_API_KEY } from '../api';
 import type {
   ActivitySummary,
+  BackfillHorizon,
+  BackfillState,
   PlanBenchmarksResponse,
   PlanSummary,
   Proposal,
@@ -22,6 +24,7 @@ import {
   isActiveProposal,
 } from './dashboardActions';
 import type { DashboardStoreState } from './dashboardActions';
+import { createDashboardBackfillState, DashboardBackfillController } from './dashboardBackfill';
 
 function createDashboardState(): DashboardStoreState {
   return {
@@ -76,10 +79,13 @@ export const useDashboardStore = defineStore('dashboard', () => {
   }
 
   const state = createDashboardState();
+  const backfillRefs = createDashboardBackfillState();
   const cooldown = createSyncCooldownController(state.syncCooldownSecs);
   const actions = new DashboardActionsController(api, state, cooldown.start);
+  const backfill = new DashboardBackfillController(api, backfillRefs, state.syncStatus);
   onScopeDispose(() => {
     cooldown.clear();
+    backfill.stopLocalRunner();
   });
 
   const isCoreLoading = computed(
@@ -114,6 +120,9 @@ export const useDashboardStore = defineStore('dashboard', () => {
   const tomorrowScheduleDay = computed<ScheduleDay | null>(() =>
     resolveTomorrowDay(state.schedule.value?.days ?? [], todayScheduleDay.value),
   );
+  const backfillState = computed<BackfillState | null>(
+    () => state.syncStatus.value?.backfill ?? null,
+  );
   const hasAnyData = computed<boolean>(
     () =>
       state.readiness.value !== null ||
@@ -124,6 +133,8 @@ export const useDashboardStore = defineStore('dashboard', () => {
 
   return {
     ...state,
+    ...backfillRefs,
+    backfillState,
     isInitialLoading,
     sortedPlans,
     activeProposal,
@@ -139,8 +150,19 @@ export const useDashboardStore = defineStore('dashboard', () => {
     loadProposals: () => actions.loadProposals(),
     loadActivities: () => actions.loadActivities(),
     loadSyncStatus: () => actions.loadSyncStatus(),
+    loadHistoryCoverage: () => backfill.loadHistoryCoverage(),
     setPmcDays: (days: 42 | 90) => actions.setPmcDays(days),
     triggerSync: () => actions.triggerSync(),
+    startBackfill: (horizonDays: BackfillHorizon, backgroundAssist?: boolean) =>
+      backfill.startBackfill(horizonDays, backgroundAssist),
+    pauseBackfill: () => backfill.pauseBackfill(),
+    resumeBackfill: () => backfill.resumeBackfill(),
+    retryFailedBackfillChunk: () => backfill.retryFailedChunk(),
+    cancelBackfill: () => backfill.cancelBackfill(),
+    setBackfillBackgroundAssist: (enabled: boolean) => backfill.setBackgroundAssist(enabled),
+    dismissBackfillCompletion: () => {
+      backfill.dismissCompletion();
+    },
     acceptProposal: (proposalId: string, note?: string) => actions.acceptProposal(proposalId, note),
     dismissProposal: (proposalId: string, reason?: string) =>
       actions.dismissProposal(proposalId, reason),

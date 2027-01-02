@@ -214,4 +214,40 @@ describe('DashboardView', () => {
     await flushPromises();
     wrapper.unmount();
   });
+
+  it('should link global empty state CTA to /settings#data-sync with 42-day default copy', async () => {
+    const dashApi = createMockDashboardApi();
+    vi.spyOn(dashApi, 'getReadinessOverview').mockResolvedValue(null as never);
+    vi.spyOn(dashApi, 'getReadinessTrends').mockResolvedValue({
+      days: 42,
+      start_date: '2026-11-20',
+      end_date: '2026-12-31',
+      points: [],
+    });
+    vi.spyOn(dashApi, 'listActivePlans').mockResolvedValue({ items: [] });
+    vi.spyOn(dashApi, 'listRecentActivities').mockResolvedValue({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      total_count: 0,
+    });
+    vi.spyOn(dashApi, 'listPendingProposals').mockResolvedValue({
+      items: [],
+      next_cursor: null,
+      has_more: false,
+      total_count: 0,
+    });
+
+    const { wrapper, router } = await mountDashboard(dashApi);
+    expect(wrapper.text()).toContain('42-day sync');
+    expect(wrapper.text()).toContain('expandable up to 5 years');
+
+    const cta = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Configure Garmin in Settings'));
+    await cta?.trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/settings#data-sync');
+    wrapper.unmount();
+  });
 });

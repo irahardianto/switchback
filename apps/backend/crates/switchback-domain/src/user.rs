@@ -11,6 +11,69 @@ use crate::enums::{
 };
 use crate::ids::UserId;
 
+/// Canonical horizon presets (inclusive days) for optional historical backfill.
+pub const BACKFILL_HORIZON_PRESETS: [u32; 5] = [42, 90, 365, 1095, 1825];
+
+/// Lifecycle status of an athlete's optional progressive multi-year backfill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillStatus {
+    /// No multi-year backfill requested beyond the default 42-day initial sync.
+    Idle,
+    /// Backfill backlog exists and frontend chaining / cron assist may advance it.
+    InProgress,
+    /// User paused backfill; cursor and progress counters remain intact.
+    Paused,
+    /// Historical data down to `backfill_target_date` has been synced.
+    Completed,
+    /// User cancelled backfill; cursor is cleared and cron assist is disabled.
+    Cancelled,
+}
+
+impl BackfillStatus {
+    /// Returns the lowercase `snake_case` wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::InProgress => "in_progress",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Optional progressive multi-year backfill progress persisted on `/users/{uid}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = BackfillStateDto))]
+pub struct BackfillState {
+    /// Selected lookback preset (`42`, `90`, `365`, `1095`, or `1825`).
+    pub horizon_days: u32,
+    /// Current backfill lifecycle status.
+    pub status: BackfillStatus,
+    /// Oldest inclusive local calendar date targeted by this backfill.
+    pub backfill_target_date: NaiveDate,
+    /// Inclusive end date of the next historical chunk to ingest (`None` when complete/cancelled/idle).
+    pub backfill_cursor_date: Option<NaiveDate>,
+    /// Whether scheduled cron ticks may chip away 1 safe 30-day chunk when `InProgress`.
+    pub background_assist: bool,
+    /// Count of historical chunks completed since the current backfill sequence started.
+    pub chunks_completed: u32,
+    /// Estimated total historical chunks required for the selected horizon.
+    pub chunks_total: u32,
+    /// Cumulative activities upserted by historical backfill chunks.
+    pub activities_imported: u64,
+    /// Cumulative wellness days upserted by historical backfill chunks.
+    pub wellness_days_imported: u64,
+    /// Earliest local calendar date covered by completed historical or baseline sync.
+    pub earliest_synced_date: Option<NaiveDate>,
+    /// UTC timestamp of the last state transition or chunk advancement.
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Athlete profile fields editable from `PATCH /api/v1/auth/profile`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
@@ -397,6 +460,9 @@ pub struct User {
     pub toggles: UserToggles,
     /// Non-secret BYOK metadata keyed by provider.
     pub providers: BTreeMap<ProviderId, SecretMetadata>,
+    /// Optional progressive multi-year backfill state (backward-compatible absent field).
+    #[serde(default)]
+    pub backfill: Option<BackfillState>,
     /// Last completed/attempted cron sync timestamp.
     pub last_cron_sync_at: Option<DateTime<Utc>>,
     /// Last local hour slot synced by cron (`YYYY-MM-DDTHH`).
@@ -433,6 +499,7 @@ impl User {
             settings: UserSettings::default_at(now),
             toggles: UserToggles::default_at(now),
             providers,
+            backfill: None,
             last_cron_sync_at: None,
             last_cron_slot: None,
             created_at: now,
@@ -478,5 +545,66 @@ mod tests {
         assert_eq!(user.email, "athlete@switchback.local");
         assert_eq!(user.providers.len(), 4);
         assert!(user.providers.values().all(|slot| !slot.configured));
+        assert!(user.backfill.is_none());
+    }
+
+    #[test]
+    fn test_backfill_horizon_presets_match_contract() {
+        assert_eq!(BACKFILL_HORIZON_PRESETS, [42, 90, 365, 1095, 1825]);
+    }
+
+    #[test]
+    fn test_backfill_status_serializes_snake_case() {
+        let cases = [
+            (BackfillStatus::Idle, "\"idle\""),
+            (BackfillStatus::InProgress, "\"in_progress\""),
+            (BackfillStatus::Paused, "\"paused\""),
+            (BackfillStatus::Completed, "\"completed\""),
+            (BackfillStatus::Cancelled, "\"cancelled\""),
+        ];
+        for (status, expected_json) in cases {
+            let encoded = serde_json::to_string(&status).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: BackfillStatus = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, status);
+        }
+    }
+
+    #[test]
+    fn test_user_backfill_serde_round_trip_and_absent_defaults_none() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 9, 0, 0).unwrap();
+        let target = NaiveDate::from_ymd_opt(2024, 1, 3).unwrap();
+        let cursor = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
+        let earliest = NaiveDate::from_ymd_opt(2026, 11, 22).unwrap();
+
+        let mut user = User::new_with_defaults(
+            UserId::new("athlete-backfill-001").unwrap(),
+            "athlete@switchback.local",
+            "Alex Mercer".to_owned(),
+            AuthMode::Firebase,
+            now,
+        );
+        user.backfill = Some(BackfillState {
+            horizon_days: 1095,
+            status: BackfillStatus::InProgress,
+            backfill_target_date: target,
+            backfill_cursor_date: Some(cursor),
+            background_assist: true,
+            chunks_completed: 2,
+            chunks_total: 18,
+            activities_imported: 140,
+            wellness_days_imported: 120,
+            earliest_synced_date: Some(earliest),
+            updated_at: now,
+        });
+
+        let encoded = serde_json::to_string(&user).unwrap();
+        let decoded: User = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, user);
+
+        let mut legacy_value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        legacy_value.as_object_mut().unwrap().remove("backfill");
+        let legacy_user: User = serde_json::from_value(legacy_value).unwrap();
+        assert!(legacy_user.backfill.is_none());
     }
 }

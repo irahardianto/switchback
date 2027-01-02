@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
-use serde_json::{Value, json};
+use serde_json::json;
 use switchback_ai::{
     DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TRIAGE_MODEL, DEFAULT_JEV_MODEL,
     DEFAULT_OPENROUTER_CHAT_MODEL, DEFAULT_OPENROUTER_MODEL, DEFAULT_OPENROUTER_PLANNING_MODEL,
@@ -19,15 +19,16 @@ use switchback_ai::{
     OpenRouterClient, OpenRouterClientConfig, SystemOneClient,
 };
 use switchback_domain::{
-    Activity, Benchmark, Clock, ConversationId, DailyWellness, DecisionLayer, GarminRegion,
-    LifeEvent, LlmProviderPreference, PlanId, PlanPriority, PlannedWorkout, Proposal, ProposalDiff,
+    Activity, BackfillState, Benchmark, Clock, ConversationId, DailyWellness, DecisionLayer,
+    GarminRegion, LifeEvent, LlmProviderPreference, PlannedWorkout, Proposal, ProposalDiff,
     ProposalDiffOp, ProposalId, ProposalStatus, ProposalTrigger, ProviderId, RecommendedAction,
     RecoverySensitivity, SystemClock, User, UserId, WorkoutStatus,
 };
 use switchback_engine::WorkoutMatch;
 use switchback_providers::{
     GarminClientConfig, GarminPersonalApiClient, GarminProviderFactory, HealthDataProvider as _,
-    MockHealthDataProvider, MockProviderFactory, ProviderFactory,
+    MockHealthDataProvider, MockProviderFactory, ProviderCredentials, ProviderError,
+    ProviderFactory,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -41,25 +42,24 @@ use crate::features::auth::{
     AuthError, AuthRepo, AuthService, AuthServiceDeps, LiveKeyProbe, LiveKeyProbeRequest,
 };
 use crate::features::coach::{
-    AcceptProposalOutcome, CoachAiResolver, CoachError, CoachRepo, CoachService, CoachToolsPort,
-    CoachUserContext, CreateProposalToolInput, FirestoreCoachRepo, MockCoachAiResolver,
-    MockCoachRepo, ProposalCardDto, ResolvedCoachAi, UsageDelta, proposal_card_from_domain,
+    CoachAiResolver, CoachError, CoachRepo, CoachService, CoachUserContext, FirestoreCoachRepo,
+    MockCoachAiResolver, MockCoachRepo, ResolvedCoachAi, UsageDelta,
 };
-use crate::features::plans::models::{ListPlansQuery, ScheduleQuery};
 use crate::features::plans::{
     DeterministicPlanGeneratorPort, FirestorePlansRepo, MockPlansRepo, PlansError, PlansRepo,
     PlansService, PlansTelemetryPort,
 };
 use crate::features::proposals::{
-    FirestoreProposalsRepo, MockProposalsRepo, ProposalEscalationPort, ProposalResponse,
-    ProposalsError, ProposalsRepo, ProposalsService,
+    FirestoreProposalsRepo, MockProposalsRepo, ProposalEscalationPort, ProposalsError,
+    ProposalsRepo, ProposalsService,
 };
-use crate::features::readiness::models::{OverviewQuery, ReadinessOverviewResponse};
+use crate::features::readiness::models::ReadinessOverviewResponse;
 use crate::features::readiness::{
     FirestoreReadinessRepo, MockReadinessRepo, ReadinessError, ReadinessRepo, ReadinessService,
     ReadinessTelemetryPort, ReadinessTriagePort,
 };
 use crate::features::sync::firestore_repo::FirestoreSyncRepo;
+use crate::features::sync::logic::CRON_TIME_BUDGET_MARGIN_SECS;
 use crate::features::sync::mock_repo::MockSyncRepo;
 use crate::features::sync::{
     SyncAiResolver, SyncError, SyncProposalSink, SyncReadinessPort, SyncRepo, SyncService,
@@ -67,11 +67,12 @@ use crate::features::sync::{
 };
 use crate::features::telemetry::firestore_repo::FirestoreTelemetryRepo;
 use crate::features::telemetry::mock_repo::MockTelemetryRepo;
-use crate::features::telemetry::models::ActivitiesQuery;
 use crate::features::telemetry::{
-    ActivityMatchUpdate, TelemetryRepo, TelemetryService, TelemetryUserTzPort,
+    ActivityMatchUpdate, TelemetryError, TelemetryFitProviderPort, TelemetryRepo, TelemetryService,
+    TelemetryUserTzPort,
 };
 use crate::firestore::FirestoreClient;
+use crate::integration_coach::CoachToolsAdapter;
 use crate::middleware::{
     CronOidcVerifier, DevBypassVerifier, FirebaseJwksVerifier, GoogleOidcVerifier, RateLimitConfig,
     RateLimiter, TokenVerifier,
@@ -342,6 +343,86 @@ impl TelemetryUserTzPort for AuthTzAdapter {
     }
 }
 
+struct TelemetryFitProviderAdapter {
+    auth: Arc<AuthService>,
+    provider_factory: Arc<dyn ProviderFactory>,
+    provider_mode: ProviderMode,
+}
+
+#[async_trait]
+impl TelemetryFitProviderPort for TelemetryFitProviderAdapter {
+    async fn download_activity_fit_zip(
+        &self,
+        uid: &UserId,
+        activity: &Activity,
+    ) -> Result<Vec<u8>, TelemetryError> {
+        let default_region = match self.auth.get_user_by_uid(uid).await {
+            Ok(Some(user)) => user.settings.garmin_region,
+            Ok(None) => GarminRegion::Global,
+            Err(err) => return Err(TelemetryError::Internal(err.into())),
+        };
+        let creds = match self.provider_mode {
+            ProviderMode::Mock => ProviderCredentials::new("mock-local-token", default_region),
+            ProviderMode::Garmin => {
+                let decrypted = self
+                    .auth
+                    .decrypt_secret_plaintext(uid, ProviderId::GarminPersonalApi)
+                    .await
+                    .map_err(|err| TelemetryError::Internal(err.into()))?;
+                let Some((api_key, stored_region)) = decrypted else {
+                    return Err(TelemetryError::BadRequest(
+                        "Garmin Personal API token is not configured in Settings.".to_owned(),
+                    ));
+                };
+                ProviderCredentials::new(api_key.as_str(), stored_region.unwrap_or(default_region))
+            }
+        };
+        let provider = self
+            .provider_factory
+            .create_provider(creds)
+            .map_err(|err| map_fit_provider_error(&err))?;
+        provider
+            .download_activity_fit_zip(&activity.provider_activity_id)
+            .await
+            .map_err(|err| map_fit_provider_error(&err))
+    }
+}
+
+fn map_fit_provider_error(err: &ProviderError) -> TelemetryError {
+    match err {
+        ProviderError::NotFound { .. } => TelemetryError::NotFound(
+            "Activity FIT archive was not found on the provider.".to_owned(),
+        ),
+        ProviderError::Unauthorized { .. } => {
+            TelemetryError::BadRequest("Health provider rejected credentials.".to_owned())
+        }
+        ProviderError::InvalidConfig { .. } => TelemetryError::BadRequest(
+            "Health provider configuration or activity ID is invalid.".to_owned(),
+        ),
+        ProviderError::InvalidDateRange { .. } => TelemetryError::BadRequest(
+            "Health provider rejected the request parameters.".to_owned(),
+        ),
+        ProviderError::RateLimited { retry_after_secs } => TelemetryError::RateLimited {
+            retry_after_secs: retry_after_secs.unwrap_or(60).max(1),
+        },
+        ProviderError::SsrfRejected { .. } => {
+            TelemetryError::BadGateway("Health provider endpoint URL was rejected.".to_owned())
+        }
+        ProviderError::Transport { .. } => {
+            TelemetryError::BadGateway("Unable to reach health provider.".to_owned())
+        }
+        ProviderError::UpstreamStatus { status, .. } => {
+            TelemetryError::BadGateway(format!("Health provider returned HTTP {status}."))
+        }
+        ProviderError::PayloadTooLarge { .. } => TelemetryError::BadGateway(
+            "Health provider FIT archive exceeded the allowed size limit.".to_owned(),
+        ),
+        ProviderError::Decode { .. } => {
+            TelemetryError::BadGateway("Health provider returned an invalid response.".to_owned())
+        }
+    }
+}
+
 struct SyncUserDirAdapter {
     auth: Arc<AuthService>,
 }
@@ -369,6 +450,18 @@ impl SyncUserDirectory for SyncUserDirAdapter {
         user.updated_at = synced_at;
         self.auth
             .upsert_user_record(&user)
+            .await
+            .map_err(|err| SyncError::Internal(err.into()))
+    }
+
+    async fn update_backfill_state(
+        &self,
+        uid: &UserId,
+        backfill: Option<&BackfillState>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), SyncError> {
+        self.auth
+            .update_backfill_state(uid, backfill, updated_at)
             .await
             .map_err(|err| SyncError::Internal(err.into()))
     }
@@ -795,281 +888,6 @@ impl ProposalEscalationPort for ProposalEscalationAdapter {
     }
 }
 
-struct CoachToolsAdapter {
-    auth: Arc<AuthService>,
-    readiness: Arc<ReadinessService>,
-    telemetry: Arc<TelemetryService>,
-    plans: Arc<PlansService>,
-    plans_repo: Arc<dyn PlansRepo>,
-    proposals: Arc<ProposalsService>,
-    clock: Arc<dyn Clock>,
-}
-
-#[async_trait]
-impl CoachToolsPort for CoachToolsAdapter {
-    async fn get_user_context(&self, uid: &UserId) -> Result<CoachUserContext, CoachError> {
-        let user = self
-            .auth
-            .get_user_by_uid(uid)
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        let mut ctx = CoachUserContext::default();
-        if let Some(u) = user {
-            ctx.persona = u.settings.coach_persona;
-            ctx.recovery_sensitivity = u.settings.recovery_sensitivity;
-            ctx.timezone = u.profile.timezone;
-            ctx.llm_provider_preference = u.settings.llm_provider_preference;
-            ctx.llm_model_override = u.settings.llm_model;
-        }
-        if let Ok(overview) = self
-            .readiness
-            .get_overview(uid, &OverviewQuery::default())
-            .await
-        {
-            ctx.readiness_summary = Some(format!(
-                "Score {} ({:?}), ACWR {:?}",
-                overview.score, overview.status, overview.training_load.acwr
-            ));
-            ctx.athlete_ctl = overview.training_load.ctl;
-            ctx.athlete_atl = overview.training_load.atl;
-            ctx.active_life_events = overview
-                .active_life_events
-                .into_iter()
-                .map(|e| (e.kind, e.title))
-                .collect();
-        }
-        if let Ok(plans_resp) = self
-            .plans
-            .list_plans(
-                uid,
-                &ListPlansQuery {
-                    status: Some("active".to_owned()),
-                    kind: None,
-                },
-            )
-            .await
-        {
-            let summary = plans_resp
-                .items
-                .iter()
-                .map(|p| format!("{} ({:?}, {:?})", p.title, p.priority, p.kind))
-                .collect::<Vec<_>>()
-                .join("; ");
-            if !summary.is_empty() {
-                ctx.active_plans_summary = Some(summary);
-            }
-            ctx.prior_weekly_load = plans_resp
-                .items
-                .iter()
-                .filter_map(|p| p.weekly_target_load)
-                .sum::<f64>()
-                .max(120.0);
-        }
-        Ok(ctx)
-    }
-
-    async fn get_readiness_summary(
-        &self,
-        uid: &UserId,
-        date: Option<&str>,
-    ) -> Result<Value, CoachError> {
-        let resp = self
-            .readiness
-            .get_overview(
-                uid,
-                &OverviewQuery {
-                    date: date.map(str::to_owned),
-                },
-            )
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        serde_json::to_value(resp).map_err(|err| CoachError::Internal(err.into()))
-    }
-
-    async fn list_recent_activities(
-        &self,
-        uid: &UserId,
-        limit: u32,
-        sport: Option<&str>,
-    ) -> Result<Value, CoachError> {
-        let resp = self
-            .telemetry
-            .list_activities(
-                uid,
-                &ActivitiesQuery {
-                    start_date: None,
-                    end_date: None,
-                    sport: sport.map(str::to_owned),
-                    q: None,
-                    limit: Some(limit.clamp(1, 50)),
-                    cursor: None,
-                },
-            )
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        serde_json::to_value(resp).map_err(|err| CoachError::Internal(err.into()))
-    }
-
-    async fn get_active_plans(
-        &self,
-        uid: &UserId,
-        status: Option<&str>,
-    ) -> Result<Value, CoachError> {
-        let resp = self
-            .plans
-            .list_plans(
-                uid,
-                &ListPlansQuery {
-                    status: status
-                        .map(str::to_owned)
-                        .or_else(|| Some("active".to_owned())),
-                    kind: None,
-                },
-            )
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        serde_json::to_value(resp).map_err(|err| CoachError::Internal(err.into()))
-    }
-
-    async fn get_unified_schedule(
-        &self,
-        uid: &UserId,
-        start_date: &str,
-        end_date: &str,
-    ) -> Result<Value, CoachError> {
-        let resp = self
-            .plans
-            .get_schedule(
-                uid,
-                &ScheduleQuery {
-                    start_date: Some(start_date.to_owned()),
-                    end_date: Some(end_date.to_owned()),
-                },
-            )
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        serde_json::to_value(resp).map_err(|err| CoachError::Internal(err.into()))
-    }
-
-    async fn create_proposal(
-        &self,
-        uid: &UserId,
-        input: CreateProposalToolInput,
-    ) -> Result<ProposalCardDto, CoachError> {
-        let now = self.clock.now_utc();
-        let prop_id = ProposalId::generate();
-        let mut affected_plan_ids: Vec<PlanId> = Vec::new();
-        let mut diffs = Vec::with_capacity(input.diffs.len());
-        for (idx, d) in input.diffs.into_iter().enumerate() {
-            if !affected_plan_ids.contains(&d.plan_id) {
-                affected_plan_ids.push(d.plan_id.clone());
-            }
-            let existing_workout = match &d.session_id {
-                Some(sid) => self.plans_repo.get_workout(uid, sid).await.ok().flatten(),
-                None => None,
-            };
-            let plan_priority = match existing_workout.as_ref() {
-                Some(w) => w.plan_priority,
-                None => self
-                    .plans_repo
-                    .get_plan(uid, &d.plan_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(PlanPriority::Primary, |p| p.priority),
-            };
-            diffs.push(build_coach_proposal_diff(
-                idx,
-                d,
-                plan_priority,
-                existing_workout.as_ref(),
-            ));
-        }
-        let proposal = Proposal {
-            id: prop_id,
-            status: ProposalStatus::Pending,
-            trigger: ProposalTrigger::Coach,
-            decision_layer: input.decision_layer,
-            recommended_action: input.recommended_action,
-            title: input.title,
-            situational_brief: input.situational_brief,
-            rationale: input.rationale,
-            overtraining_risk: 0.65,
-            missed_key_session: 0.15,
-            schedule_conflict: 0.30,
-            confidence: 0.82,
-            affected_plan_ids,
-            diffs,
-            sync_job_id: None,
-            life_event_id: None,
-            conversation_id: Some(input.conversation_id),
-            idempotency_token: format!("coach-{}", uuid::Uuid::new_v4()),
-            decision_note: None,
-            decided_at: None,
-            expires_at: now + chrono::Duration::hours(48),
-            version: 1,
-            created_at: now,
-            updated_at: now,
-        };
-        let saved = self
-            .proposals
-            .create_proposal(uid, proposal)
-            .await
-            .map_err(|err| CoachError::Internal(err.into()))?;
-        Ok(proposal_card_from_domain(&saved))
-    }
-
-    async fn accept_proposal(
-        &self,
-        uid: &UserId,
-        proposal_id: &ProposalId,
-        note: Option<String>,
-    ) -> Result<AcceptProposalOutcome, CoachError> {
-        let resp = self
-            .proposals
-            .accept_proposal(uid, proposal_id.as_str(), note, None)
-            .await
-            .map_err(map_proposals_err)?;
-        Ok(AcceptProposalOutcome {
-            proposal: proposal_response_to_card(resp.proposal),
-            updated_plan_ids: resp.updated_plan_ids,
-            updated_session_ids: resp.updated_session_ids,
-        })
-    }
-
-    async fn dismiss_proposal(
-        &self,
-        uid: &UserId,
-        proposal_id: &ProposalId,
-        reason: Option<String>,
-    ) -> Result<ProposalCardDto, CoachError> {
-        let resp = self
-            .proposals
-            .dismiss_proposal(uid, proposal_id.as_str(), reason)
-            .await
-            .map_err(map_proposals_err)?;
-        Ok(proposal_response_to_card(resp))
-    }
-}
-
-fn map_proposals_err(err: ProposalsError) -> CoachError {
-    match err {
-        ProposalsError::NotFound(msg) => CoachError::NotFound(msg),
-        ProposalsError::Conflict(msg) => CoachError::Conflict(msg),
-        ProposalsError::Validation(fe) => CoachError::Validation {
-            field: fe.field,
-            code: fe.code,
-            message: fe.message,
-        },
-        ProposalsError::Storage(inner) => CoachError::Storage(inner),
-        ProposalsError::Internal(inner) => CoachError::Internal(inner),
-    }
-}
-
-fn proposal_response_to_card(p: ProposalResponse) -> ProposalCardDto {
-    p
-}
-
 /// Logical routing lane for Layer 2/3 LLM selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AiRoutingRole {
@@ -1421,6 +1239,7 @@ fn build_core_services(
     repos: &Repositories,
     crypto: &Arc<dyn EnvelopeCrypto>,
     clock: &Arc<dyn Clock>,
+    coach_ai_override: Option<Arc<dyn CoachAiResolver>>,
 ) -> CoreServices {
     let auth = Arc::new(
         AuthService::new(AuthServiceDeps {
@@ -1438,10 +1257,17 @@ fn build_core_services(
         ))),
     );
 
+    let provider_factory = build_provider_factory(config, clock);
+
     let telemetry = Arc::new(
         TelemetryService::new(Arc::clone(&repos.telemetry), Arc::clone(clock))
             .with_tz_port(Arc::new(AuthTzAdapter {
                 auth: Arc::clone(&auth),
+            }))
+            .with_fit_provider(Arc::new(TelemetryFitProviderAdapter {
+                auth: Arc::clone(&auth),
+                provider_factory: Arc::clone(&provider_factory),
+                provider_mode: config.provider_mode,
             }))
             .with_max_fit_upload_bytes(config.max_fit_upload_bytes),
     );
@@ -1482,27 +1308,17 @@ fn build_core_services(
         Arc::clone(clock),
     ));
 
-    let coach_ai_resolver: Arc<dyn CoachAiResolver> = match config.ai_mode {
-        AiMode::Mock => Arc::new(MockCoachAiResolver::new()),
-        AiMode::Live => Arc::new(LiveCoachAiResolver {
-            config: Arc::clone(config),
-            auth: Arc::clone(&auth),
-        }),
-    };
-    let coach = Arc::new(CoachService::new(
-        Arc::clone(&repos.coach),
-        Arc::new(CoachToolsAdapter {
-            auth: Arc::clone(&auth),
-            readiness: Arc::clone(&readiness),
-            telemetry: Arc::clone(&telemetry),
-            plans: Arc::clone(&plans),
-            plans_repo: Arc::clone(&repos.plans),
-            proposals: Arc::clone(&proposals),
-            clock: Arc::clone(clock),
-        }),
-        coach_ai_resolver,
-        Arc::clone(clock),
-    ));
+    let coach = build_coach_service(&CoachBuildParams {
+        config,
+        repos,
+        auth: &auth,
+        readiness: &readiness,
+        telemetry: &telemetry,
+        plans: &plans,
+        proposals: &proposals,
+        clock,
+        coach_ai_override,
+    });
     let _ = escalation_slot.set(Arc::clone(&coach));
 
     let sync = Arc::new(build_sync_service(&SyncBuildParams {
@@ -1511,6 +1327,7 @@ fn build_core_services(
         auth_service: &auth,
         proposals_service: &proposals,
         coach_service: &coach,
+        provider_factory: &provider_factory,
         clock,
     }));
     CoreServices {
@@ -1524,6 +1341,46 @@ fn build_core_services(
     }
 }
 
+struct CoachBuildParams<'a> {
+    config: &'a Arc<AppConfig>,
+    repos: &'a Repositories,
+    auth: &'a Arc<AuthService>,
+    readiness: &'a Arc<ReadinessService>,
+    telemetry: &'a Arc<TelemetryService>,
+    plans: &'a Arc<PlansService>,
+    proposals: &'a Arc<ProposalsService>,
+    clock: &'a Arc<dyn Clock>,
+    coach_ai_override: Option<Arc<dyn CoachAiResolver>>,
+}
+
+fn build_coach_service(params: &CoachBuildParams<'_>) -> Arc<CoachService> {
+    let resolver: Arc<dyn CoachAiResolver> =
+        params
+            .coach_ai_override
+            .clone()
+            .unwrap_or_else(|| match params.config.ai_mode {
+                AiMode::Mock => Arc::new(MockCoachAiResolver::new()),
+                AiMode::Live => Arc::new(LiveCoachAiResolver {
+                    config: Arc::clone(params.config),
+                    auth: Arc::clone(params.auth),
+                }),
+            });
+    Arc::new(CoachService::new(
+        Arc::clone(&params.repos.coach),
+        Arc::new(CoachToolsAdapter {
+            auth: Arc::clone(params.auth),
+            readiness: Arc::clone(params.readiness),
+            telemetry: Arc::clone(params.telemetry),
+            plans: Arc::clone(params.plans),
+            plans_repo: Arc::clone(&params.repos.plans),
+            proposals: Arc::clone(params.proposals),
+            clock: Arc::clone(params.clock),
+        }),
+        resolver,
+        Arc::clone(params.clock),
+    ))
+}
+
 /// Builds the full production or local-dev [`AppState`] wiring all 7 vertical slices.
 ///
 /// # Errors
@@ -1531,6 +1388,27 @@ fn build_core_services(
 pub async fn build_app_state(
     config: Arc<AppConfig>,
     shutdown: CancellationToken,
+) -> Result<Arc<AppState>, anyhow::Error> {
+    build_app_state_inner(config, shutdown, None).await
+}
+
+/// Builds [`AppState`] with a caller-supplied [`CoachAiResolver`] while wiring all real
+/// cross-slice adapters (including `CoachToolsAdapter` and `TelemetryFitProviderAdapter`).
+///
+/// # Errors
+/// Returns an error if Firestore, identity verifiers, or dev seeding fail during bootstrap.
+pub async fn build_app_state_with_coach_ai(
+    config: Arc<AppConfig>,
+    shutdown: CancellationToken,
+    coach_ai_resolver: Arc<dyn CoachAiResolver>,
+) -> Result<Arc<AppState>, anyhow::Error> {
+    build_app_state_inner(config, shutdown, Some(coach_ai_resolver)).await
+}
+
+async fn build_app_state_inner(
+    config: Arc<AppConfig>,
+    shutdown: CancellationToken,
+    coach_ai_override: Option<Arc<dyn CoachAiResolver>>,
 ) -> Result<Arc<AppState>, anyhow::Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let mut key_source =
@@ -1540,7 +1418,7 @@ pub async fn build_app_state(
     }
     let crypto: Arc<dyn EnvelopeCrypto> = Arc::new(AesGcmEnvelopeCrypto::new(Arc::new(key_source)));
     let repos = build_repositories(&config)?;
-    let services = build_core_services(&config, &repos, &crypto, &clock);
+    let services = build_core_services(&config, &repos, &crypto, &clock, coach_ai_override);
 
     if config.storage_mode == StorageMode::Memory && config.dev_auth_bypass {
         seed_dev_workspace(
@@ -1645,19 +1523,12 @@ struct SyncBuildParams<'a> {
     auth_service: &'a Arc<AuthService>,
     proposals_service: &'a Arc<ProposalsService>,
     coach_service: &'a Arc<CoachService>,
+    provider_factory: &'a Arc<dyn ProviderFactory>,
     clock: &'a Arc<dyn Clock>,
 }
 
-fn build_sync_service(params: &SyncBuildParams<'_>) -> SyncService {
-    let SyncBuildParams {
-        config,
-        repos,
-        auth_service,
-        proposals_service,
-        coach_service,
-        clock,
-    } = *params;
-    let provider_factory: Arc<dyn ProviderFactory> = match config.provider_mode {
+fn build_provider_factory(config: &AppConfig, clock: &Arc<dyn Clock>) -> Arc<dyn ProviderFactory> {
+    match config.provider_mode {
         ProviderMode::Mock => Arc::new(MockProviderFactory::new(Arc::new(
             MockHealthDataProvider::new(Arc::clone(clock)),
         ))),
@@ -1679,7 +1550,19 @@ fn build_sync_service(params: &SyncBuildParams<'_>) -> SyncService {
                 },
             ))
         }
-    };
+    }
+}
+
+fn build_sync_service(params: &SyncBuildParams<'_>) -> SyncService {
+    let SyncBuildParams {
+        config,
+        repos,
+        auth_service,
+        proposals_service,
+        coach_service,
+        provider_factory,
+        clock,
+    } = *params;
 
     let (system_one, ai_resolver): SyncAiWiring = match config.ai_mode {
         AiMode::Mock => (Some(Arc::new(MockSystemOneClient::new())), None),
@@ -1698,12 +1581,17 @@ fn build_sync_service(params: &SyncBuildParams<'_>) -> SyncService {
         user_dir: Arc::new(SyncUserDirAdapter {
             auth: Arc::clone(auth_service),
         }),
-        provider_factory,
+        provider_factory: Arc::clone(provider_factory),
         provider_mode: config.provider_mode,
         ai_mode: config.ai_mode,
         system_one,
         clock: Arc::clone(clock),
     })
+    .with_cron_time_budget(Duration::from_secs(
+        config
+            .request_timeout_secs
+            .saturating_sub(CRON_TIME_BUDGET_MARGIN_SECS),
+    ))
     .with_readiness_port(Arc::new(SyncReadinessAdapter {
         readiness_repo: Arc::clone(&repos.readiness),
     }))
@@ -1836,63 +1724,6 @@ fn build_cron_verifier(config: &AppConfig) -> Result<Arc<dyn CronOidcVerifier>, 
     ) {
         (Some(aud), Some(email)) => Ok(Arc::new(GoogleOidcVerifier::new(aud.to_owned(), email)?)),
         _ => Ok(Arc::new(RejectAllCronVerifier)),
-    }
-}
-
-fn build_coach_proposal_diff(
-    idx: usize,
-    diff: crate::features::coach::models::ProposalDiffInput,
-    plan_priority: PlanPriority,
-    existing_workout: Option<&PlannedWorkout>,
-) -> ProposalDiff {
-    let before = existing_workout.map(|w| {
-        json!({
-            "date": w.date.to_string(),
-            "title": w.title,
-            "intensity": w.intensity,
-            "planned_duration_min": (w.planned_duration_sec.max(0) + 30) / 60,
-            "planned_load": w.planned_tss,
-        })
-        .to_string()
-    });
-    let after_title = diff
-        .title
-        .clone()
-        .or_else(|| existing_workout.map(|w| w.title.clone()))
-        .unwrap_or_else(|| match diff.operation {
-            ProposalDiffOp::SkipSession => "Rest / Skipped Session".to_owned(),
-            ProposalDiffOp::AddSession => "New Planned Session".to_owned(),
-            _ => "Modified Session".to_owned(),
-        });
-    let after_date = diff
-        .target_date
-        .clone()
-        .or_else(|| existing_workout.map(|w| w.date.to_string()));
-    let after_intensity = diff
-        .intensity
-        .or_else(|| existing_workout.map(|w| w.intensity));
-    let after_duration_min = diff.planned_duration_min.or_else(|| {
-        existing_workout.and_then(|w| u32::try_from((w.planned_duration_sec.max(0) + 30) / 60).ok())
-    });
-    let after_load = diff
-        .planned_load
-        .or_else(|| existing_workout.map(|w| w.planned_tss));
-    let after_json = json!({
-        "date": after_date,
-        "title": after_title,
-        "intensity": after_intensity,
-        "planned_duration_min": after_duration_min,
-        "planned_load": after_load,
-    });
-    ProposalDiff {
-        diff_id: format!("diff-{}", idx + 1),
-        operation: diff.operation,
-        plan_id: diff.plan_id,
-        plan_priority,
-        session_id: diff.session_id,
-        before,
-        after: Some(after_json.to_string()),
-        summary: diff.summary,
     }
 }
 

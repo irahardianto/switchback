@@ -308,6 +308,47 @@ impl TelemetryRepo for MockTelemetryRepo {
         Ok(())
     }
 
+    async fn apply_parsed_fit_enrichment(
+        &self,
+        uid: &UserId,
+        enrichment: &crate::features::telemetry::repo::ParsedFitEnrichment<'_>,
+    ) -> Result<(), TelemetryError> {
+        let mut guard = self.state.write().map_err(|_| {
+            TelemetryError::Internal(anyhow::anyhow!("mock telemetry lock poisoned"))
+        })?;
+        let key = (uid.clone(), enrichment.activity_id.as_str().to_owned());
+        let mut ordered = enrichment.chunks.to_vec();
+        ordered.sort_by_key(|c| c.chunk_index);
+        let chunk_count = i64::try_from(ordered.len()).unwrap_or(0);
+        let sample_count: i64 = ordered.iter().map(|c| c.sample_count).sum();
+        // Write chunks BEFORE updating parent `fit_parsed = true`.
+        guard.streams.insert(key.clone(), ordered);
+        guard.fit_errors.remove(&key);
+        if let Some(act) = guard.activities.get_mut(&key) {
+            act.fit_parsed = true;
+            act.stream_chunk_count = chunk_count;
+            act.stream_sample_count = sample_count;
+            act.laps = enrichment
+                .laps
+                .iter()
+                .take(switchback_engine::MAX_LAPS)
+                .copied()
+                .collect();
+            act.hr_zones_sec = enrichment.hr_zones_sec.to_vec();
+            if let Some(pz) = enrichment.power_zones_sec {
+                act.power_zones_sec = Some(pz.to_vec());
+            }
+            if let Some(np) = enrichment.normalized_power_w {
+                act.normalized_power_w = Some(np);
+            }
+            if let Some(mp) = enrichment.max_power_w {
+                act.max_power_w = Some(mp);
+            }
+            act.updated_at = enrichment.updated_at;
+        }
+        Ok(())
+    }
+
     async fn mark_activity_fit_error(
         &self,
         uid: &UserId,
@@ -598,5 +639,86 @@ mod tests {
         assert_eq!(got.user_notes.as_deref(), Some("Felt sharp"));
         assert_eq!(got.perceived_exertion, Some(7));
         assert!(repo.get_activity(&u2, &act.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mock_apply_parsed_fit_enrichment_updates_fields_and_clears_errors() {
+        use switchback_domain::{LapSummary, StreamSeries};
+        let repo = MockTelemetryRepo::new();
+        let u1 = UserId::new("u1").unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 31, 5, 0, 0).unwrap();
+        let act = sample_activity("mock__2", date, SportCategory::Cycling);
+        repo.insert_or_replace_activity(&u1, &act).await.unwrap();
+        repo.mark_activity_fit_error(&u1, &act.id, "temp error", now)
+            .await
+            .unwrap();
+
+        let chunk = StreamChunk {
+            id: "chunk_0000".to_owned(),
+            activity_id: act.id.clone(),
+            chunk_index: 0,
+            start_offset_sec: 0,
+            end_offset_sec: 1,
+            sample_count: 2,
+            resolution: "1hz".to_owned(),
+            series: StreamSeries {
+                t_s: vec![0, 1],
+                hr_bpm: vec![Some(140), Some(142)],
+                power_w: vec![Some(250), Some(260)],
+                cadence: vec![None, None],
+                speed_mps: vec![None, None],
+                altitude_m: vec![None, None],
+                lat_deg: vec![None, None],
+                lng_deg: vec![None, None],
+                temp_c: vec![None, None],
+            },
+        };
+        let laps = vec![LapSummary {
+            lap_number: 1,
+            start_offset_sec: 0,
+            duration_sec: 1200,
+            distance_m: Some(10_000.0),
+            avg_hr_bpm: Some(141),
+            avg_power_w: Some(255),
+            avg_pace_sec_per_km: None,
+            avg_cadence: Some(90.0),
+        }];
+        let pz = vec![100, 200, 300];
+        let enrichment = crate::features::telemetry::repo::ParsedFitEnrichment {
+            activity_id: &act.id,
+            chunks: &[chunk],
+            laps: &laps,
+            hr_zones_sec: &[10, 20, 30, 40, 50],
+            power_zones_sec: Some(&pz),
+            normalized_power_w: Some(265),
+            max_power_w: Some(410),
+            updated_at: now,
+        };
+        repo.apply_parsed_fit_enrichment(&u1, &enrichment)
+            .await
+            .unwrap();
+
+        let got = repo.get_activity(&u1, &act.id).await.unwrap().unwrap();
+        assert!(got.fit_parsed);
+        assert_eq!(got.stream_chunk_count, 1);
+        assert_eq!(got.stream_sample_count, 2);
+        assert_eq!(got.laps, laps);
+        assert_eq!(got.hr_zones_sec, vec![10, 20, 30, 40, 50]);
+        assert_eq!(got.power_zones_sec.as_deref(), Some(&pz[..]));
+        assert_eq!(got.normalized_power_w, Some(265));
+        assert_eq!(got.max_power_w, Some(410));
+        assert_eq!(
+            repo.get_activity_streams(&u1, &act.id).await.unwrap().len(),
+            1
+        );
+        assert!(
+            !repo
+                .state
+                .read()
+                .unwrap()
+                .fit_errors
+                .contains_key(&(u1, "mock__2".to_owned()))
+        );
     }
 }

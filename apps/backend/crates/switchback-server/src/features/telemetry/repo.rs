@@ -5,8 +5,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use switchback_domain::{
-    Activity, ActivityId, AdherenceStatus, Benchmark, DailyWellness, PhysioZones, PlanId,
-    ReadinessSnapshot, SportCategory, StreamChunk, UserId, WorkoutId,
+    Activity, ActivityId, AdherenceStatus, Benchmark, DailyWellness, LapSummary, PhysioZones,
+    PlanId, ReadinessSnapshot, SportCategory, StreamChunk, UserId, WorkoutId,
 };
 
 use crate::features::telemetry::error::TelemetryError;
@@ -96,6 +96,58 @@ pub struct UpdateWellnessReadinessInput<'a> {
     pub readiness: &'a ReadinessSnapshot,
     /// Update timestamp (UTC).
     pub updated_at: DateTime<Utc>,
+}
+
+/// Parsed FIT payload and derived metrics persisted atomically by lazy `parse-fit`.
+#[derive(Debug, Clone, Copy)]
+pub struct ParsedFitEnrichment<'a> {
+    /// Target activity identifier.
+    pub activity_id: &'a ActivityId,
+    /// Ordered telemetry stream chunks to commit first.
+    pub chunks: &'a [StreamChunk],
+    /// Parsed lap summaries (bounded to `MAX_LAPS = 200`).
+    pub laps: &'a [LapSummary],
+    /// Seconds accumulated per HR zone.
+    pub hr_zones_sec: &'a [i64],
+    /// Optional seconds accumulated per power zone.
+    pub power_zones_sec: Option<&'a [i64]>,
+    /// Optional normalized power in watts computed from power samples.
+    pub normalized_power_w: Option<i64>,
+    /// Optional peak power in watts.
+    pub max_power_w: Option<i64>,
+    /// Update timestamp (UTC).
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Narrow port fetching raw FIT/ZIP archives from the configured health provider.
+#[async_trait]
+pub trait TelemetryFitProviderPort: Send + Sync {
+    /// Downloads raw `.fit` or `.zip` archive bytes for `activity`.
+    ///
+    /// # Errors
+    /// Returns [`TelemetryError`] mapped from upstream provider failures (`400`, `404`, `429`, `502`).
+    async fn download_activity_fit_zip(
+        &self,
+        uid: &UserId,
+        activity: &Activity,
+    ) -> Result<Vec<u8>, TelemetryError>;
+}
+
+/// Default fail-closed implementation when no provider is wired (unit tests).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableFitProviderPort;
+
+#[async_trait]
+impl TelemetryFitProviderPort for UnavailableFitProviderPort {
+    async fn download_activity_fit_zip(
+        &self,
+        _uid: &UserId,
+        _activity: &Activity,
+    ) -> Result<Vec<u8>, TelemetryError> {
+        Err(TelemetryError::ServiceUnavailable(
+            "Health provider FIT downloads are not configured.".to_owned(),
+        ))
+    }
 }
 
 /// Repository abstraction isolating all `telemetry` persistence behind `uid`-scoped methods.
@@ -215,6 +267,17 @@ pub trait TelemetryRepo: Send + Sync {
         activity_id: &ActivityId,
         chunks: &[StreamChunk],
         updated_at: DateTime<Utc>,
+    ) -> Result<(), TelemetryError>;
+
+    /// Persists stream chunks first, then updates `laps`, HR/power zones, NP/max power, and flips
+    /// `fit_parsed = true` on `/users/{uid}/activities/{id}`, deleting any stale trailing chunks.
+    ///
+    /// # Errors
+    /// Returns [`TelemetryError::Storage`] on persistence failure (leaving `fit_parsed = false`).
+    async fn apply_parsed_fit_enrichment(
+        &self,
+        uid: &UserId,
+        enrichment: &ParsedFitEnrichment<'_>,
     ) -> Result<(), TelemetryError>;
 
     /// Records a sanitized FIT parse failure summary on an activity while keeping `fit_parsed = false`.

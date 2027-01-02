@@ -84,9 +84,9 @@ Every response under `/api/v1/**` (and `/internal/cron/sync`) includes:
 | Tier | Key | Default Limit (Env-Configurable) | Routes |
 | :--- | :--- | :--- | :--- |
 | `general` | `uid` | `120` req / `60s` (`RATE_LIMIT_GENERAL_PER_MIN`) | All authenticated `/api/v1/**` routes unless overridden below. |
-| `sync` | `uid` | `12` req / `3600s` (`RATE_LIMIT_SYNC_PER_HOUR`) | `POST /api/v1/sync` |
+| `sync` | `uid` | `60` req / `3600s` (`RATE_LIMIT_SYNC_PER_HOUR`) | `POST /api/v1/sync` |
 | `coach_stream` | `uid` | `20` req / `60s` (`RATE_LIMIT_COACH_PER_MIN`) | `POST /api/v1/coach/conversations/{conversation_id}/messages` |
-| `fit_upload` | `uid` | `10` req / `60s` | `POST /api/v1/telemetry/activities/upload-fit` |
+| `fit_upload` | `uid` | `10` req / `60s` | `POST /api/v1/telemetry/activities/upload-fit`, `POST /api/v1/telemetry/activities/{activity_id}/parse-fit` |
 | `public` | client IP | `60` req / `60s` | `GET /api/v1/auth/config`, `POST /api/v1/auth/dev-login` |
 
 > **Architectural note:** Rate limiting uses a bounded in-memory sliding-window/token-bucket store inside `switchback-server` (no Redis cost at `min=0, max=2` Cloud Run scale). Each Cloud Run instance enforces its own window independently.
@@ -416,19 +416,26 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
 
 ## 5. Feature Slice 2 — `sync` (`/api/v1/sync/...` & `/internal/cron/sync`)
 
-### `POST /api/v1/sync` (Manual "Sync Now")
-- **Auth:** Required. **Rate limit:** `sync`.
+### `POST /api/v1/sync` (Manual "Sync Now" & Historical Chunks)
+- **Auth:** Required. **Rate limit:** `sync` (`60` req / `3600s` default via `RATE_LIMIT_SYNC_PER_HOUR`).
 - **Request body** (optional; defaults to `{}`):
   ```json
   {
     "start_date": "2026-12-24",
     "end_date": "2026-12-31",
     "backfill_days": 7,
-    "include_fit_streams": true
+    "include_fit_streams": true,
+    "historical_backfill": false
   }
   ```
-  - Validations: `backfill_days` `1..=90`; if `start_date` and `end_date` provided, `start_date <= end_date` and span `<= 90` days.
-- **Behavior:** Runs synchronously within the request lifecycle (Cloud Run `min=0` safety): fetches normalized data from `HealthDataProvider`, persists wellness/activities/streams/biometrics, runs pure `switchback-engine` recalculations (load, baselines, benchmarks), evaluates Layer 2 (`SystemOneClient` / fallback) triage, and creates a Proposal if warranted.
+  - Validations: `backfill_days` `1..=90`; if `start_date` and `end_date` provided, `start_date <= end_date` and span `<= 90` days (`MAX_SYNC_SPAN_DAYS = 90`).
+  - Up to `MAX_SYNC_ACTIVITIES = 300` activities are ingested per sync request.
+- **Historical detection & chunk behavior:**
+  - A sync is classified as historical (`is_historical = true`) when `historical_backfill == true` OR `end_date < today - 7d` (`HISTORICAL_CUTOFF_DAYS = 7`).
+  - `include_fit_streams`: explicit `true`/`false` always wins; when omitted (`null`), defaults to `false` if `is_historical && end_date < today - 30d` (`HISTORICAL_FIT_SKIP_DAYS = 30`), and `true` otherwise.
+  - When `is_historical == true`, the pipeline upserts daily wellness and activity summaries (setting `fit_parsed: false` when FIT streams are skipped) and **skips** biometrics ingestion (`physio_zones/current`), readiness/benchmark recomputation, workout matching, and Layer 2 triage/proposals (`triage: null`).
+  - After a `completed` or `partial` job, if the user has an `in_progress` backfill configuration, `earliest_synced_date`, cumulative import counters, and the backfill cursor advance automatically.
+- **Behavior:** Runs synchronously within the request lifecycle (Cloud Run `min=0` safety): fetches normalized data from `HealthDataProvider`, persists wellness/activities/streams (and biometrics on non-historical runs), runs pure `switchback-engine` recalculations, and evaluates Layer 2 triage on recent syncs.
 - **200 OK:** `SyncJobResponse`:
   ```json
   {
@@ -464,6 +471,54 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
   - `recommended_action`: `"keep_plan" | "downgrade_today" | "swap_rest" | "restructure_week"`.
 - **Errors:** `401`, `403`, `409` (sync already running for user), `422`, `429`, `502`.
 
+### `POST /api/v1/sync/backfill` (Configure / Start / Extend Historical Horizon)
+- **Auth:** Required. **Rate limit:** `general` (does not consume a `sync` chunk slot).
+- **Request body** (`ConfigureBackfillRequest`):
+  ```json
+  {
+    "horizon_days": 1095,
+    "background_assist": true
+  }
+  ```
+  - `horizon_days` (required integer): strictly validated against `[42, 90, 365, 1095, 1825]`.
+  - `background_assist` (optional boolean): defaults to `true` when `horizon_days > 42`, `false` when `horizon_days == 42`.
+- **200 OK:** `BackfillStateDto`:
+  ```json
+  {
+    "horizon_days": 1095,
+    "status": "in_progress",
+    "backfill_target_date": "2024-01-03",
+    "backfill_cursor_date": "2026-11-20",
+    "background_assist": true,
+    "chunks_completed": 0,
+    "chunks_total": 18,
+    "activities_imported": 0,
+    "wellness_days_imported": 0,
+    "earliest_synced_date": "2026-11-21",
+    "updated_at": "2027-01-02T09:00:00Z"
+  }
+  ```
+  - `status`: `"idle" | "in_progress" | "paused" | "completed" | "cancelled"`.
+- **Errors:** `400` (invalid `horizon_days` preset), `401`, `403`, `404` (user profile not found), `422`, `429`.
+
+### `PATCH /api/v1/sync/backfill` (Pause / Resume / Cancel / Toggle Background Assist)
+- **Auth:** Required. **Rate limit:** `general`.
+- **Request body** (`UpdateBackfillRequest`, at least one field required):
+  ```json
+  {
+    "action": "pause",
+    "background_assist": false
+  }
+  ```
+  - `action` (optional enum): `"pause" | "resume" | "cancel"`.
+  - `background_assist` (optional boolean). Forced `false` when `status` transitions to `"cancelled"`.
+  - Transition rules:
+    - `pause`: `in_progress -> paused` (idempotent on `paused`; `409` on `completed | cancelled | idle`).
+    - `resume`: `paused -> in_progress` when `backfill_cursor_date >= backfill_target_date` (idempotent on `in_progress`; `409` otherwise).
+    - `cancel`: `in_progress | paused -> cancelled`, clearing `backfill_cursor_date` and disabling `background_assist` (idempotent on `cancelled`; `409` on `completed | idle`).
+- **200 OK:** Updated `BackfillStateDto`.
+- **Errors:** `400` (empty update payload), `401`, `403`, `404` (no backfill configuration found), `409` (invalid lifecycle transition), `422`, `429`.
+
 ### `GET /api/v1/sync/status`
 - **Auth:** Required.
 - **200 OK:**
@@ -488,9 +543,11 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
     "last_synced_date": "2026-12-31",
     "next_morning_sync_at": "2027-01-01T11:00:00Z",
     "next_evening_sync_at": "2027-01-01T03:00:00Z",
-    "timezone": "America/Denver"
+    "timezone": "America/Denver",
+    "backfill": null
   }
   ```
+  - `backfill`: `BackfillStateDto | null` (nullable backward-compatible field).
 
 ### `GET /api/v1/sync/history`
 - **Auth:** Required.
@@ -512,8 +569,11 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
     "target_uids": null
   }
   ```
-  - `slot`: `"morning" | "evening" | "manual_batch"`.
+  - `slot`: `"morning" | "evening" | "auto" | "hourly" | "manual_batch"`.
   - When `target_uids` is `null`, syncs all allowlisted users whose `auto_sync_enabled == true` and whose configured local time matches `slot` within the scheduler window (or all enabled users for `"manual_batch"`).
+- **Bounded 30-day chip-away pass:** Sequential two-pass execution bounded by `request_timeout_secs - 15s` (`CRON_TIME_BUDGET_MARGIN_SECS = 15`, zero detached `tokio::spawn`):
+  - **Pass 1:** Runs incremental syncs for due users. When an incremental sync succeeds and the user has `backfill.status == "in_progress"` with `background_assist == true` and `backfill_cursor_date >= backfill_target_date`, executes 1 bounded `30`-day historical chunk (`CRON_BACKFILL_CHUNK_DAYS = 30`, `include_fit_streams: false`, `historical_backfill: true`) if time budget remains.
+  - **Pass 2:** While time budget remains, chips away 1 `30`-day historical chunk for non-due eligible users not attempted in Pass 1. Active lease conflicts (`409`) and per-chunk errors skip gracefully without failing the batch.
 - **200 OK:**
   ```json
   {
@@ -523,6 +583,7 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
     "partial": 0,
     "failed": 0,
     "skipped": 0,
+    "backfill_chunks_run": 0,
     "duration_ms": 2150,
     "results": [
       { "uid": "dev-athlete-001", "status": "completed", "job_id": "..." }
@@ -641,6 +702,7 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
         "strength_volume_kg": null,
         "matched_plan_id": "plan-hm-2027",
         "matched_session_id": "sess-042",
+        "fit_parsed": true,
         "has_streams": true
       }
     ],
@@ -652,7 +714,7 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
 
 ### `GET /api/v1/telemetry/activities/{activity_id}`
 - **Auth:** Required.
-- **200 OK:** `ActivityDetailResponse`: all `ActivitySummary` fields plus:
+- **200 OK:** `ActivityDetailResponse`: flattens all `ActivitySummary` fields (including `fit_parsed` and `has_streams`) plus:
   ```json
   {
     "description": null,
@@ -677,6 +739,17 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
   }
   ```
 - **Errors:** `404`.
+
+### `POST /api/v1/telemetry/activities/{activity_id}/parse-fit` (Lazy On-Demand FIT Parsing)
+- **Auth:** Required. **Rate limit:** `fit_upload` (`RateLimitTier::FitUpload`, `10` req / `60s` per `uid`).
+- **Request body:** Empty.
+- **Behavior:**
+  - **Idempotent fast path:** If `activity.fit_parsed == true`, returns `200 OK` immediately with `ActivityDetailResponse` (zero semaphore acquisition, zero provider HTTP call).
+  - Rejects `source == "manual"` with `400 Bad Request` (`"Manual FIT uploads cannot be re-fetched from a health provider."`).
+  - Acquires `fit_parse_semaphore` (`MAX_CONCURRENT_FIT_PARSES = 2`; `503` if saturated), downloads raw FIT/ZIP via `TelemetryFitProviderPort`, parses in `tokio::task::spawn_blocking` (`MAX_COMPRESSED_BYTES = 10 MiB`, `MAX_UNCOMPRESSED_BYTES = 25 MiB`, `MAX_ZIP_ENTRIES = 64`, `MAX_COMPRESSION_RATIO = 100`, `MAX_LAPS = 200`, `MAX_FIT_RECORDS = 100_000`), commits stream chunks before flipping `fit_parsed = true` alongside `laps`, `hr_zones_sec`, `power_zones_sec`, `normalized_power_w`, and `max_power_w`, and returns `200 OK` with `ActivityDetailResponse`.
+  - On parse or persistence failure, writes sanitized `fit_parse_error` while keeping `fit_parsed = false`.
+- **200 OK:** Updated `ActivityDetailResponse`.
+- **Errors:** `400` (invalid `activity_id`, manual activity, missing Garmin key, or corrupt FIT/ZIP), `401`, `403`, `404` (activity or provider archive not found), `413` (archive too large), `415` (unsupported archive format), `429` (`fit_upload` rate limit exceeded), `502` (upstream provider error / SSRF rejection), `503` (FIT parser busy or provider unconfigured).
 
 ### `GET /api/v1/telemetry/activities/{activity_id}/streams`
 - **Auth:** Required.
@@ -742,6 +815,75 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
     }
   }
   ```
+
+### `GET /api/v1/telemetry/comparisons` (Deterministic YoY, MoM & Multi-Year Comparisons)
+- **Auth:** Required. **Rate limit:** `general`.
+- **Query params:** `?as_of_date=YYYY-MM-DD&years=5&sport=running`
+  - `as_of_date` (optional string): anchor local calendar date `YYYY-MM-DD` (defaults to today in user TZ; `400` if invalid).
+  - `years` (optional integer): `1..=5` (default `5`; `400` if out of range).
+  - `sport` (optional string): `"running" | "cycling" | "swimming" | "triathlon" | "strength" | "other"` (`400` if invalid).
+- **Computation:** 100% deterministic in `switchback-engine` over bounded paginated Firestore reads (including a 42-day Banister `CTL` warmup prior to Jan 1 of the earliest fetched year). `coverage` reflects unfiltered history; `sport` filters activity volume, load, and benchmarks while `wellness` stays athlete-wide. `mom` and `ytd` windows match elapsed days (`[month-01, month-min(day, days_in_month)]` and `[year-01-01, clamped(as_of_date)]`); `best_ftp_watts` uses summary-level proxy (`max(normalized_power_w or avg_power_w) * 0.95` on cycling `>= 1200s`).
+- **200 OK:** `TrainingComparisonsResponse`:
+  ```json
+  {
+    "as_of_date": "2027-01-02",
+    "years": 5,
+    "sport": null,
+    "coverage": {
+      "earliest_activity_date": "2022-01-04",
+      "earliest_wellness_date": "2022-01-04",
+      "total_activities": 2140,
+      "total_wellness_days": 1825,
+      "years_covered": [2027, 2026, 2025, 2024, 2023]
+    },
+    "mom": {
+      "current": {
+        "label": "2027-01 MTD",
+        "start_date": "2027-01-01",
+        "end_date": "2027-01-02",
+        "has_data": true,
+        "total_sessions": 2,
+        "total_duration_sec": 7200,
+        "total_distance_m": 22500.0,
+        "total_elevation_gain_m": 210.0,
+        "load": { "total_tss": 135.0, "avg_ctl": 58.1, "end_ctl": 58.4, "active_days": 2 },
+        "by_sport": [
+          { "sport": "running", "sessions": 2, "duration_sec": 7200, "distance_m": 22500.0, "elevation_gain_m": 210.0, "total_tss": 135.0 }
+        ],
+        "wellness": { "avg_hrv_ms": 57.1, "avg_rhr_bpm": 50.0, "avg_sleep_sec": 27000.0, "avg_sleep_score": 82.0, "avg_vo2_max_running": 53.2, "avg_vo2_max_cycling": 55.0, "wellness_days": 2 },
+        "benchmarks": { "best_vdot": 48.6, "best_ftp_watts": null, "best_css_sec_per_100m": null }
+      },
+      "previous_month": { "label": "2026-12 MTD", "start_date": "2026-12-01", "end_date": "2026-12-02", "...": "..." },
+      "prior_year_month": { "label": "2026-01 MTD", "start_date": "2026-01-01", "end_date": "2026-01-02", "...": "..." },
+      "vs_previous_month": {
+        "sessions": { "current": 2.0, "baseline": 2.0, "abs": 0.0, "pct": 0.0 },
+        "duration_sec": { "...": "..." },
+        "distance_m": { "...": "..." },
+        "elevation_gain_m": { "...": "..." },
+        "total_tss": { "...": "..." },
+        "avg_ctl": { "...": "..." },
+        "end_ctl": { "...": "..." },
+        "active_days": { "...": "..." },
+        "avg_hrv_ms": { "...": "..." },
+        "avg_rhr_bpm": { "...": "..." },
+        "avg_sleep_sec": { "...": "..." },
+        "avg_sleep_score": { "...": "..." },
+        "avg_vo2_max_running": { "...": "..." },
+        "avg_vo2_max_cycling": { "...": "..." },
+        "best_vdot": { "...": "..." },
+        "best_ftp_watts": { "...": "..." },
+        "best_css_sec_per_100m": { "...": "..." }
+      },
+      "vs_prior_year_month": { "...PeriodDeltasDto..." }
+    },
+    "ytd": {
+      "series": [ "...PeriodSnapshotDto[] (len == years, newest first)..." ],
+      "vs_prior_year": { "...PeriodDeltasDto | null..." }
+    },
+    "calendar_years": [ "...PeriodSnapshotDto[] (len == years, newest first; current year ends at as_of_date)..." ]
+  }
+  ```
+- **Errors:** `400` (invalid `as_of_date`, `years`, or `sport`), `401`, `403`, `429`.
 
 ### `POST /api/v1/telemetry/activities/upload-fit`
 - **Auth:** Required. **Rate limit:** `fit_upload`.
@@ -1411,6 +1553,18 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
   ```
 - **Errors:** `404`, `409`.
 
+### Coach Prompt Context & Allowlisted Tools (`switchback-ai`)
+- **System prompt fenced history digest:** When non-empty training or wellness history exists, `build_coach_system_prompt` injects a deterministic plain-text summary (`<= 1_200` chars, ~150–300 tokens) inside `<untrusted_data source="training_history">...</untrusted_data>` with control-character stripping, fence neutralization, and `MAX_UNTRUSTED_FIELD_CHARS = 4_000` capping.
+- **Allowlisted tools (`tool_names::ALL`, 8 tools):**
+  1. `get_readiness_summary`
+  2. `list_recent_activities`
+  3. `get_training_comparisons` — 8th allowlisted tool. Computes deterministic YoY (YTD + calendar years) and MoM training volume, `CTL`/load, wellness, and benchmark comparisons. Arguments (`additionalProperties: false`): `{ "as_of_date"?: "YYYY-MM-DD", "years"?: 1..=5 (default 3), "sport"?: "running" | "cycling" | "swimming" | "triathlon" | "strength" | "other" }`. Returns a compact JSON rollup fenced inside `<untrusted_data source="tool_output">` (`<= 4_000` chars).
+  4. `get_active_plans`
+  5. `get_unified_schedule`
+  6. `propose_schedule_adjustment`
+  7. `propose_new_plan`
+  8. `lookup_form_cues`
+
 ---
 
 ## 11. Complete Endpoint Inventory (Parity Matrix)
@@ -1434,14 +1588,18 @@ All `4xx` and `5xx` responses (including Axum extractor rejections, `404` fallba
 | `DELETE` | `/api/v1/auth/api-keys/{provider}` | auth | Bearer | `204` |
 | `POST` | `/api/v1/auth/api-keys/{provider}/verify` | auth | Bearer | `200` |
 | `POST` | `/api/v1/sync` | sync | Bearer | `200` |
+| `POST` | `/api/v1/sync/backfill` | sync | Bearer | `200` |
+| `PATCH` | `/api/v1/sync/backfill` | sync | Bearer | `200` |
 | `GET` | `/api/v1/sync/status` | sync | Bearer | `200` |
 | `GET` | `/api/v1/sync/history` | sync | Bearer | `200` |
 | `GET` | `/api/v1/sync/jobs/{job_id}` | sync | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/wellness` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/wellness/{date}` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/biometrics` | telemetry | Bearer | `200` |
+| `GET` | `/api/v1/telemetry/comparisons` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/activities` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/activities/{activity_id}` | telemetry | Bearer | `200` |
+| `POST` | `/api/v1/telemetry/activities/{activity_id}/parse-fit` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/activities/{activity_id}/streams` | telemetry | Bearer | `200` |
 | `GET` | `/api/v1/telemetry/benchmarks` | telemetry | Bearer | `200` |
 | `POST` | `/api/v1/telemetry/activities/upload-fit` | telemetry | Bearer | `201` |

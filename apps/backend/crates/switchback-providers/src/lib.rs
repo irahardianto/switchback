@@ -7,6 +7,7 @@
 pub mod error;
 pub mod garmin;
 pub mod mock;
+mod mock_fit;
 pub mod traits;
 
 pub use error::ProviderError;

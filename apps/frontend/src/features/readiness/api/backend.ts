@@ -21,6 +21,8 @@ import {
   UpdateLifeEventRequestSchema,
   WellnessResponseSchema,
 } from '../types';
+import { TrainingComparisonsResponseSchema } from '../comparisonsTypes';
+import type { ComparisonsQueryParams, TrainingComparisonsResponse } from '../comparisonsTypes';
 import type { ReadinessApi } from './index';
 
 function toQuery(entries: Record<string, string | number | boolean | undefined>): QueryParams {
@@ -56,6 +58,16 @@ class BackendReadinessApi implements ReadinessApi {
     });
     const data: unknown = await this.client.get('/api/v1/telemetry/wellness', { query });
     return WellnessResponseSchema.parse(data);
+  }
+
+  async getComparisons(params?: ComparisonsQueryParams): Promise<TrainingComparisonsResponse> {
+    const query = toQuery({
+      as_of_date: params?.as_of_date,
+      years: params?.years,
+      sport: params?.sport,
+    });
+    const data: unknown = await this.client.get('/api/v1/telemetry/comparisons', { query });
+    return TrainingComparisonsResponseSchema.parse(data);
   }
 
   async listLifeEvents(params?: ListLifeEventsParams): Promise<LifeEventListResponse> {

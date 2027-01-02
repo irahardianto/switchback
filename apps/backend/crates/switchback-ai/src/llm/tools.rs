@@ -10,12 +10,14 @@ use crate::error::AiError;
 use crate::llm::types::ToolDefinition;
 use crate::youtube::build_youtube_search_url;
 
-/// Canonical names of the seven scoped tools exposed to the Switchback AI Coach.
+/// Canonical names of the eight scoped tools exposed to the Switchback AI Coach.
 pub mod tool_names {
     /// Read athlete readiness overview and load metrics.
     pub const GET_READINESS_SUMMARY: &str = "get_readiness_summary";
     /// List recent synced activities and training load.
     pub const LIST_RECENT_ACTIVITIES: &str = "list_recent_activities";
+    /// Compute deterministic year-over-year, month-over-month, and multi-year training comparisons.
+    pub const GET_TRAINING_COMPARISONS: &str = "get_training_comparisons";
     /// Read active training plans and goals.
     pub const GET_ACTIVE_PLANS: &str = "get_active_plans";
     /// Read the merged multi-plan daily schedule and conflict flags.
@@ -28,9 +30,10 @@ pub mod tool_names {
     pub const LOOKUP_FORM_CUES: &str = "lookup_form_cues";
 
     /// Ordered list of all allowlisted coach tool names.
-    pub const ALL: [&str; 7] = [
+    pub const ALL: [&str; 8] = [
         GET_READINESS_SUMMARY,
         LIST_RECENT_ACTIVITIES,
+        GET_TRAINING_COMPARISONS,
         GET_ACTIVE_PLANS,
         GET_UNIFIED_SCHEDULE,
         PROPOSE_SCHEDULE_ADJUSTMENT,
@@ -84,12 +87,13 @@ pub fn is_known_coach_tool(name: &str) -> bool {
     tool_names::ALL.contains(&name)
 }
 
-/// Returns JSON Schema definitions for all seven scoped Switchback AI Coach tools.
+/// Returns JSON Schema definitions for all eight scoped Switchback AI Coach tools.
 #[must_use]
 pub fn coach_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         read_tools_readiness(),
         read_tools_activities(),
+        read_tools_training_comparisons(),
         read_tools_active_plans(),
         read_tools_unified_schedule(),
         propose_schedule_adjustment_tool(),
@@ -132,6 +136,33 @@ fn read_tools_activities() -> ToolDefinition {
                     "type": "string",
                     "enum": ["running", "cycling", "swimming", "triathlon", "strength", "other"],
                     "description": "Optional sport category filter."
+                }
+            },
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn read_tools_training_comparisons() -> ToolDefinition {
+    ToolDefinition {
+        name: tool_names::GET_TRAINING_COMPARISONS.to_owned(),
+        description: "Compute deterministic year-over-year (YTD and calendar years) and month-over-month training volume, load/CTL, wellness, and benchmark comparisons.".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "as_of_date": {
+                    "type": "string",
+                    "description": "Optional anchor date YYYY-MM-DD (defaults to athlete local today)."
+                },
+                "years": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "description": "Years of history to compare (default 3)."
+                },
+                "sport": {
+                    "type": "string",
+                    "enum": ["running", "cycling", "swimming", "triathlon", "strength", "other"]
                 }
             },
             "additionalProperties": false
@@ -279,14 +310,48 @@ mod tests {
     use crate::youtube::{YOUTUBE_SEARCH_PREFIX, is_safe_youtube_search_url};
 
     #[test]
-    fn test_coach_tool_definitions_contain_all_seven_scoped_tools() {
+    fn test_coach_tool_definitions_contain_all_eight_scoped_tools() {
         let defs = coach_tool_definitions();
-        assert_eq!(defs.len(), 7);
+        assert_eq!(defs.len(), 8);
+        assert!(is_known_coach_tool(tool_names::GET_TRAINING_COMPARISONS));
         for name in tool_names::ALL {
             assert!(is_known_coach_tool(name));
             assert!(defs.iter().any(|def| def.name == name));
         }
         assert!(!is_known_coach_tool("delete_user_account"));
+    }
+
+    #[test]
+    fn test_get_training_comparisons_tool_definition_schema() {
+        let defs = coach_tool_definitions();
+        let def = defs
+            .into_iter()
+            .find(|tool| tool.name == tool_names::GET_TRAINING_COMPARISONS)
+            .expect("get_training_comparisons tool definition must exist");
+
+        assert_eq!(
+            def.parameters,
+            json!({
+                "type": "object",
+                "properties": {
+                    "as_of_date": {
+                        "type": "string",
+                        "description": "Optional anchor date YYYY-MM-DD (defaults to athlete local today)."
+                    },
+                    "years": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5,
+                        "description": "Years of history to compare (default 3)."
+                    },
+                    "sport": {
+                        "type": "string",
+                        "enum": ["running", "cycling", "swimming", "triathlon", "strength", "other"]
+                    }
+                },
+                "additionalProperties": false
+            })
+        );
     }
 
     #[test]

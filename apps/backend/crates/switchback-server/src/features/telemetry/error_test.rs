@@ -32,6 +32,11 @@ fn test_telemetry_error_all_variants_map_to_problem_status() {
             "20 seconds",
         ),
         (
+            TelemetryError::BadGateway("upstream down".into()),
+            StatusCode::BAD_GATEWAY,
+            "upstream down",
+        ),
+        (
             TelemetryError::ServiceUnavailable("busy".into()),
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",

@@ -241,7 +241,103 @@ function hydrateRecord(row: ActivityTuple): SeedActivityRecord {
       aerobic_te: row[28],
       anaerobic_te: row[29],
       raw_fit_available: row[30],
+      fit_parsed: row[30],
       updated_at: row[7],
+    },
+    streams,
+  };
+}
+
+function createSummaryOnlySeedRecord(): SeedActivityRecord {
+  return {
+    detail: {
+      activity_id: '17823400075',
+      source: 'garmin_personal_api',
+      sport: 'running',
+      sub_sport: 'road_running',
+      name: 'Cherry Creek Steady Progression',
+      start_time: '2026-11-28T14:00:00Z',
+      local_date: '2026-11-28',
+      duration_sec: 3300,
+      moving_time_sec: 3260,
+      distance_m: 11200,
+      elevation_gain_m: 95,
+      avg_hr_bpm: 151,
+      max_hr_bpm: 171,
+      avg_power_watts: 292,
+      normalized_power_watts: null,
+      avg_pace_sec_per_km: 294.6,
+      avg_cadence: 178,
+      calories: 710,
+      training_load: 64.0,
+      training_load_method: 'hr_trimp',
+      strength_volume_kg: null,
+      matched_plan_id: null,
+      matched_session_id: null,
+      has_streams: false,
+      fit_parsed: false,
+      description: 'Summary synced from historical backfill — FIT telemetry parses on demand.',
+      laps: [],
+      hr_zone_seconds: null,
+      power_zone_seconds: null,
+      aerobic_te: 3.2,
+      anaerobic_te: 0.7,
+      raw_fit_available: false,
+      updated_at: '2026-11-28T15:10:00Z',
+    },
+    streams: null,
+  };
+}
+
+/** Synthesizes streams, laps, and zone distributions when mock lazy FIT parsing hydrates a summary activity. */
+export function hydrateMockFitEnrichment(detail: ActivityDetailResponse): SeedActivityRecord {
+  const streams = buildStreamSeries({
+    activityId: detail.activity_id,
+    durationSec: detail.duration_sec,
+    points: 48,
+    baseHr: detail.avg_hr_bpm ?? 145,
+    hrAmplitude: 12,
+    basePower: detail.avg_power_watts,
+    powerAmplitude: 24,
+    baseCadence: detail.avg_cadence,
+    baseSpeedMps:
+      detail.distance_m !== null && detail.duration_sec > 0
+        ? detail.distance_m / detail.duration_sec
+        : 3.2,
+    baseAltitudeM: detail.elevation_gain_m !== null && detail.elevation_gain_m > 0 ? 1620 : null,
+    elevationGainM: detail.elevation_gain_m ?? 0,
+    baseTempC: 8.5,
+  });
+  const lapCount = 4;
+  const laps = buildLaps({
+    count: lapCount,
+    lapDuration: detail.duration_sec / lapCount,
+    lapDistance: detail.distance_m !== null ? detail.distance_m / lapCount : null,
+    avgHr: detail.avg_hr_bpm,
+    avgPower: detail.avg_power_watts,
+    avgPace: detail.avg_pace_sec_per_km,
+    avgCadence: detail.avg_cadence,
+  });
+  const d = detail.duration_sec;
+  const hrZones = [0.1, 0.34, 0.32, 0.19, 0.05].map((share) => Math.round(d * share));
+  const powerZones =
+    detail.avg_power_watts !== null
+      ? [0.08, 0.25, 0.28, 0.24, 0.1, 0.04, 0.01].map((share) => Math.round(d * share))
+      : null;
+
+  return {
+    detail: {
+      ...detail,
+      has_streams: true,
+      fit_parsed: true,
+      raw_fit_available: true,
+      laps,
+      hr_zone_seconds: hrZones,
+      power_zone_seconds: powerZones,
+      normalized_power_watts:
+        detail.normalized_power_watts ??
+        (detail.avg_power_watts !== null ? Math.round(detail.avg_power_watts * 1.04) : null),
+      updated_at: new Date().toISOString(),
     },
     streams,
   };
@@ -249,7 +345,7 @@ function hydrateRecord(row: ActivityTuple): SeedActivityRecord {
 
 /** Returns a fresh mutable list of seeded activity records for the mock adapter. */
 export function createSeedRecords(): SeedActivityRecord[] {
-  return SEED_TUPLES.map(hydrateRecord);
+  return [...SEED_TUPLES.map(hydrateRecord), createSummaryOnlySeedRecord()];
 }
 
 /** Creates a synthetic record representing a newly uploaded FIT file. */

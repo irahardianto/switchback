@@ -4,7 +4,10 @@ import type { WellnessQueryParams } from '@/features/readiness';
 import type {
   AcceptProposalResponse,
   ActivitiesListResponse,
+  BackfillState,
+  ConfigureBackfillPayload,
   EscalateProposalResponse,
+  HistoryCoverage,
   PlanBenchmarksResponse,
   PlansListResponse,
   Proposal,
@@ -14,8 +17,15 @@ import type {
   SyncStatusResponse,
   TriggerSyncRequest,
   UnifiedScheduleResponse,
+  UpdateBackfillPayload,
 } from '../types';
 import type { DashboardApi } from './index';
+import {
+  advanceMockBackfillChunk,
+  configureMockBackfill,
+  createInitialCoverage,
+  updateMockBackfill,
+} from './mockBackfill';
 import {
   createInitialActivities,
   createInitialPlans,
@@ -71,6 +81,7 @@ class MockDashboardApi implements DashboardApi {
   private scheduleDays = createInitialScheduleDays();
   private proposals = createInitialProposals();
   private syncStatus: SyncStatusResponse = createInitialSyncStatus();
+  private coverage: HistoryCoverage = createInitialCoverage();
 
   private replaceProposal(updated: Proposal): void {
     this.proposals = this.proposals.map((p) =>
@@ -210,25 +221,36 @@ class MockDashboardApi implements DashboardApi {
     return Promise.resolve({
       ...this.syncStatus,
       last_job: this.syncStatus.last_job ? { ...this.syncStatus.last_job } : null,
+      backfill: this.syncStatus.backfill ? { ...this.syncStatus.backfill } : null,
     });
   }
 
   triggerSync(payload?: TriggerSyncRequest): Promise<SyncJobResponse> {
     const now = new Date().toISOString();
     const jobId = `sync-${Date.now()}`;
+    const result = advanceMockBackfillChunk(
+      this.syncStatus.backfill ?? null,
+      this.coverage,
+      payload ?? {},
+      now,
+    );
+    this.coverage = result.coverage;
     this.syncStatus = {
       ...this.syncStatus,
-      last_successful_sync_at: now,
+      last_successful_sync_at: payload?.historical_backfill
+        ? this.syncStatus.last_successful_sync_at
+        : now,
       last_synced_date: '2026-12-31',
+      backfill: result.backfill,
       last_job: {
         job_id: jobId,
         trigger: 'manual',
         status: 'completed',
         started_at: now,
         completed_at: now,
-        duration_ms: 1420,
-        activities_upserted: 1,
-        wellness_days_upserted: payload?.backfill_days ?? 1,
+        duration_ms: payload?.historical_backfill ? 320 : 1420,
+        activities_upserted: result.activitiesAdded,
+        wellness_days_upserted: result.wellnessAdded,
         proposals_created: 0,
       },
     };
@@ -239,22 +261,55 @@ class MockDashboardApi implements DashboardApi {
       status: 'completed',
       started_at: now,
       completed_at: now,
-      duration_ms: 1420,
-      date_range: { start_date: '2026-12-24', end_date: '2026-12-31' },
+      duration_ms: payload?.historical_backfill ? 320 : 1420,
+      date_range: { start_date: result.startDate, end_date: result.endDate },
       counts: {
-        wellness_days_upserted: payload?.backfill_days ?? 7,
-        activities_upserted: 1,
-        streams_parsed: 1,
-        benchmarks_updated: 1,
+        wellness_days_upserted: result.wellnessAdded,
+        activities_upserted: result.activitiesAdded,
+        streams_parsed: payload?.include_fit_streams === false ? 0 : 1,
+        benchmarks_updated: payload?.historical_backfill ? 0 : 1,
         proposals_created: 0,
       },
-      triage: {
-        decision_layer: 'mock',
-        recommended_action: 'downgrade_today',
-        overtraining_risk: 0.78,
-      },
+      triage: payload?.historical_backfill
+        ? null
+        : {
+            decision_layer: 'mock',
+            recommended_action: 'downgrade_today',
+            overtraining_risk: 0.78,
+          },
       warnings: [],
       error_message: null,
+    });
+  }
+
+  configureBackfill(payload: ConfigureBackfillPayload): Promise<BackfillState> {
+    const next = configureMockBackfill(
+      this.syncStatus.backfill ?? null,
+      payload,
+      new Date().toISOString(),
+    );
+    this.syncStatus = { ...this.syncStatus, backfill: next };
+    return Promise.resolve({ ...next });
+  }
+
+  updateBackfill(payload: UpdateBackfillPayload): Promise<BackfillState> {
+    try {
+      const next = updateMockBackfill(
+        this.syncStatus.backfill ?? null,
+        payload,
+        new Date().toISOString(),
+      );
+      this.syncStatus = { ...this.syncStatus, backfill: next };
+      return Promise.resolve({ ...next });
+    } catch (err: unknown) {
+      return Promise.reject(err);
+    }
+  }
+
+  getHistoryCoverage(): Promise<HistoryCoverage | null> {
+    return Promise.resolve({
+      ...this.coverage,
+      years_covered: [...this.coverage.years_covered],
     });
   }
 }

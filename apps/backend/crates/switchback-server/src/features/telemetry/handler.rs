@@ -13,10 +13,13 @@ use crate::AppState;
 use crate::error::{AppError, FieldError, ProblemDetails};
 use crate::features::telemetry::models::{
     ActivitiesPageResponse, ActivitiesQuery, ActivityDetailResponse, ActivityStreamsResponse,
-    ActivitySummaryDto, BenchmarksResponse, BiometricsResponse, CyclingBenchmarksDto,
-    DailyWellnessItem, FitUploadFormSchema, GeneralHealthBenchmarksDto, HrZoneDto, LapDto,
-    PowerCurvePointDto, RacePredictionDto, RunningBenchmarksDto, StreamsQuery,
-    SwimmingBenchmarksDto, WellnessAverages, WellnessListResponse, WellnessQuery,
+    ActivitySummaryDto, BenchmarksResponse, BiometricsResponse, ComparisonsQuery,
+    CyclingBenchmarksDto, DailyWellnessItem, FitUploadFormSchema, GeneralHealthBenchmarksDto,
+    HistoryCoverageDto, HrZoneDto, LapDto, MetricDeltaDto, MomComparisonDto, PeriodBenchmarksDto,
+    PeriodDeltasDto, PeriodLoadMetricsDto, PeriodSnapshotDto, PeriodWellnessAveragesDto,
+    PowerCurvePointDto, RacePredictionDto, RunningBenchmarksDto, SportVolumeSummaryDto,
+    StreamsQuery, SwimmingBenchmarksDto, TrainingComparisonsResponse, WellnessAverages,
+    WellnessListResponse, WellnessQuery, YtdComparisonDto,
 };
 use crate::middleware::{AuthUser, RateLimitTier, RequestMeta};
 
@@ -29,8 +32,10 @@ const MAX_NAME_FIELD_BYTES: usize = 512;
         get_wellness,
         get_wellness_day,
         get_biometrics,
+        get_comparisons,
         list_activities,
         get_activity_detail,
+        parse_activity_fit,
         get_activity_streams,
         get_benchmarks,
         upload_fit,
@@ -42,6 +47,18 @@ const MAX_NAME_FIELD_BYTES: usize = 512;
         WellnessListResponse,
         HrZoneDto,
         BiometricsResponse,
+        ComparisonsQuery,
+        HistoryCoverageDto,
+        SportVolumeSummaryDto,
+        PeriodLoadMetricsDto,
+        PeriodWellnessAveragesDto,
+        PeriodBenchmarksDto,
+        PeriodSnapshotDto,
+        MetricDeltaDto,
+        PeriodDeltasDto,
+        MomComparisonDto,
+        YtdComparisonDto,
+        TrainingComparisonsResponse,
         ActivitiesQuery,
         ActivitySummaryDto,
         ActivitiesPageResponse,
@@ -60,7 +77,7 @@ const MAX_NAME_FIELD_BYTES: usize = 512;
         ProblemDetails,
         FieldError,
     )),
-    tags((name = "telemetry", description = "Wellness, biometrics, activities, streams, benchmarks, and FIT uploads"))
+    tags((name = "telemetry", description = "Wellness, biometrics, comparisons, activities, streams, benchmarks, and FIT uploads"))
 )]
 pub struct TelemetryApiDoc;
 
@@ -235,6 +252,68 @@ pub async fn get_benchmarks(
     Ok(Json(res))
 }
 
+/// Returns deterministic `YoY`, `MoM`, `YTD`, and calendar-year training comparisons.
+///
+/// # Errors
+/// Returns [`AppError`] on auth failure, invalid query params (`400`), or storage error.
+#[utoipa::path(
+    get,
+    path = "/api/v1/telemetry/comparisons",
+    tag = "telemetry",
+    params(ComparisonsQuery),
+    responses(
+        (status = 200, description = "Deterministic multi-year comparisons", body = TrainingComparisonsResponse),
+        (status = 400, description = "Invalid date, years, or sport filter", body = ProblemDetails),
+    )
+)]
+pub async fn get_comparisons(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(query): Query<ComparisonsQuery>,
+) -> Result<Json<TrainingComparisonsResponse>, AppError> {
+    let res = state
+        .telemetry_service
+        .get_comparisons(&user.uid, &query)
+        .await?;
+    Ok(Json(res))
+}
+
+/// Lazily downloads and parses raw FIT/ZIP telemetry for an existing provider-backed activity.
+///
+/// # Errors
+/// Returns `400` on invalid ID, manual activity, or corrupt archive; `404` if missing;
+/// `413`/`415` on archive violations; `429` when `fit_upload` rate limit is exceeded;
+/// `502`/`503` on upstream or parser concurrency failures.
+#[utoipa::path(
+    post,
+    path = "/api/v1/telemetry/activities/{activity_id}/parse-fit",
+    tag = "telemetry",
+    params(("activity_id" = String, Path, description = "Canonical activity ID")),
+    responses(
+        (status = 200, description = "Activity detail with parsed FIT streams", body = ActivityDetailResponse),
+        (status = 400, description = "Invalid activity ID, manual activity, or corrupt FIT/ZIP", body = ProblemDetails),
+        (status = 404, description = "Activity or provider archive not found", body = ProblemDetails),
+        (status = 413, description = "Archive too large", body = ProblemDetails),
+        (status = 415, description = "Unsupported archive format", body = ProblemDetails),
+        (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
+        (status = 502, description = "Upstream provider failure", body = ProblemDetails),
+        (status = 503, description = "FIT parser busy or provider unconfigured", body = ProblemDetails),
+    )
+)]
+pub async fn parse_activity_fit(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    req_meta: Option<Extension<RequestMeta>>,
+    Path(activity_id): Path<String>,
+) -> Result<Json<ActivityDetailResponse>, AppError> {
+    check_fit_rate_limit(&state, user.uid.as_str(), req_meta.as_ref())?;
+    let detail = state
+        .telemetry_service
+        .parse_activity_fit(&user.uid, &activity_id)
+        .await?;
+    Ok(Json(detail))
+}
+
 /// Parses and imports a binary `.fit` file or deflate `.zip` archive containing one `.fit` entry.
 ///
 /// # Errors
@@ -260,17 +339,7 @@ pub async fn upload_fit(
     req_meta: Option<Extension<RequestMeta>>,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Result<(StatusCode, Json<ActivityDetailResponse>), AppError> {
-    let decision = state
-        .rate_limiter
-        .check(RateLimitTier::FitUpload, user.uid.as_str());
-    if let Some(Extension(meta)) = &req_meta {
-        meta.record_rate_limit(decision);
-    }
-    if !decision.allowed {
-        return Err(AppError::RateLimited {
-            retry_after_secs: decision.retry_after_secs,
-        });
-    }
+    check_fit_rate_limit(&state, user.uid.as_str(), req_meta.as_ref())?;
 
     let is_multipart = headers
         .get(CONTENT_TYPE)
@@ -340,6 +409,23 @@ async fn read_fit_multipart(
         AppError::BadRequest("Missing required multipart field 'file'.".to_owned())
     })?;
     Ok((bytes, name_override))
+}
+
+fn check_fit_rate_limit(
+    state: &AppState,
+    uid: &str,
+    req_meta: Option<&Extension<RequestMeta>>,
+) -> Result<(), AppError> {
+    let decision = state.rate_limiter.check(RateLimitTier::FitUpload, uid);
+    if let Some(Extension(meta)) = req_meta {
+        meta.record_rate_limit(decision);
+    }
+    if !decision.allowed {
+        return Err(AppError::RateLimited {
+            retry_after_secs: decision.retry_after_secs,
+        });
+    }
+    Ok(())
 }
 
 fn map_multipart_err(err: &axum::extract::multipart::MultipartError) -> AppError {
@@ -416,6 +502,14 @@ mod tests {
             &self,
         ) -> Result<Vec<switchback_domain::User>, crate::features::sync::SyncError> {
             Ok(Vec::new())
+        }
+        async fn update_backfill_state(
+            &self,
+            _uid: &switchback_domain::UserId,
+            _backfill: Option<&switchback_domain::BackfillState>,
+            _updated_at: chrono::DateTime<Utc>,
+        ) -> Result<(), crate::features::sync::SyncError> {
+            Ok(())
         }
         async fn decrypt_key(
             &self,
@@ -587,5 +681,93 @@ mod tests {
         let spec = serde_json::to_string(&TelemetryApiDoc::openapi()).unwrap();
         assert!(spec.contains("/api/v1/telemetry/activities/upload-fit"));
         let _ = to_bytes(wellness.into_body(), 8192).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_comparisons_and_parse_fit_routes_and_openapi() {
+        let app = test_app(1, 1024);
+
+        let cmp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/telemetry/comparisons?years=2&sport=running")
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmp_ok.status(), StatusCode::OK);
+
+        let cmp_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/telemetry/comparisons?years=9")
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmp_bad.status(), StatusCode::BAD_REQUEST);
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/telemetry/activities/mock__missing/parse-fit")
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let limited = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/telemetry/activities/mock__missing/parse-fit")
+                    .header("authorization", format!("Bearer {DEV_LOCAL_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let spec_val = serde_json::to_value(TelemetryApiDoc::openapi()).unwrap();
+        let spec = spec_val.to_string();
+        assert!(spec.contains("/api/v1/telemetry/comparisons"));
+        assert!(spec.contains("/api/v1/telemetry/activities/{activity_id}/parse-fit"));
+        assert!(spec.contains("\"fit_parsed\""));
+        let schemas = spec_val["components"]["schemas"].as_object().unwrap();
+        for required in [
+            "HistoryCoverageDto",
+            "SportVolumeSummaryDto",
+            "PeriodLoadMetricsDto",
+            "PeriodWellnessAveragesDto",
+            "PeriodBenchmarksDto",
+            "PeriodSnapshotDto",
+            "MetricDeltaDto",
+            "PeriodDeltasDto",
+            "MomComparisonDto",
+            "YtdComparisonDto",
+            "TrainingComparisonsResponse",
+        ] {
+            assert!(
+                schemas.contains_key(required),
+                "missing OpenAPI schema {required}"
+            );
+        }
+        assert!(
+            !spec.contains("#/components/schemas/SportCategory")
+                || schemas.contains_key("SportCategory"),
+            "dangling SportCategory ref in OpenAPI spec"
+        );
     }
 }

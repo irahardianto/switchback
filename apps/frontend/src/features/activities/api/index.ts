@@ -19,6 +19,7 @@ export interface ActivitiesApi {
     activityId: string,
     params?: GetActivityStreamsParams,
   ): Promise<ActivityStreamsResponse>;
+  parseActivityFit(activityId: string): Promise<ActivityDetailResponse>;
   uploadFit(payload: UploadFitParams): Promise<ActivityDetailResponse>;
 }
 

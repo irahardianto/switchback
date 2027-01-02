@@ -72,6 +72,33 @@ const routes: RouteRecordRaw[] = [
   },
 ];
 
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** Scrolls smoothly (or instantly with reduced motion) to a hash anchor below the sticky topbar. */
+export function scrollToRouteHash(hash: string): void {
+  if (!hash || typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  const target = document.getElementById(hash.replace(/^#/, ''));
+  if (!target) return;
+  const top = Math.max(0, target.getBoundingClientRect().top + window.scrollY - 84);
+  window.scrollTo({
+    top,
+    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+  });
+}
+
+function resetScrollToTop(): void {
+  if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    window.scrollTo({ top: 0 });
+  }
+}
+
 /** Application Vue Router instance with auth bootstrap and redirect guards. */
 export const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -100,11 +127,18 @@ router.beforeEach(async (to) => {
   return true;
 });
 
-router.afterEach((to) => {
+router.afterEach((to, from) => {
   const pageTitle = typeof to.meta['title'] === 'string' ? to.meta['title'] : 'Switchback';
   document.title = `${pageTitle} — Switchback`;
   closeAllTermPopovers();
   clearStaleChunkGuard(to.fullPath);
+  if (to.hash) {
+    queueMicrotask(() => {
+      scrollToRouteHash(to.hash);
+    });
+  } else if (from.matched.length > 0 && to.path !== from.path) {
+    resetScrollToTop();
+  }
 });
 
 router.onError((err, to) => {

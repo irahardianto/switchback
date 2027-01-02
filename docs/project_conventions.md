@@ -443,7 +443,7 @@ Define all variable names as `pub const` inside `mod env_keys` in `config.rs` (z
 | `CORS_ALLOWED_ORIGINS` | `"http://localhost:5173,http://127.0.0.1:5173"` (local) / `""` (prod) | Comma-separated explicit origins | **Never** `*` with credentials |
 | `LOG_LEVEL` | `"debug"` (local) / `"info"` (prod) | `EnvFilter` directive | Defaults to `"info"` |
 | `RATE_LIMIT_GENERAL_PER_MIN` | `"120"` | Positive integer | Enforced per `uid` |
-| `RATE_LIMIT_SYNC_PER_HOUR` | `"12"` | Positive integer | Enforced per `uid` |
+| `RATE_LIMIT_SYNC_PER_HOUR` | `"60"` | Positive integer | Enforced per `uid` |
 | `RATE_LIMIT_COACH_PER_MIN` | `"20"` | Positive integer | Enforced per `uid` |
 | `REQUEST_TIMEOUT_SECS` | `"45"` | `5..=55` | Bounded under Cloud Run `60s` |
 | `MAX_FIT_UPLOAD_BYTES` | `"10485760"` (10 MiB) | `1024..=26214400` | Enforced on upload route |

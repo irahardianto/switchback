@@ -2,7 +2,7 @@ import { ref, type Ref } from 'vue';
 import { ApiProblemError } from '@/lib/apiClient';
 import type { ActivitiesApi } from '../api';
 import { toActivitySummary } from '../summary';
-import { resolveDateRangeBounds } from '../types';
+import { isActivityFitParsed, resolveDateRangeBounds } from '../types';
 import type {
   ActivityDateRangePreset,
   ActivityDetailResponse,
@@ -10,10 +10,18 @@ import type {
   ActivitySport,
   ActivityStreamsResponse,
   ActivitySummary,
+  FitFetchState,
   ListActivitiesParams,
   SortDirection,
   UploadFitParams,
 } from '../types';
+
+/** Cached outcome for an attempted on-demand FIT parse within the current session. */
+export interface FitFetchOutcome {
+  readonly state: FitFetchState;
+  readonly error: string | null;
+  readonly retryAfterSecs: number | null;
+}
 
 /** Reactive filter state for the activities feed. */
 export interface ActivityFiltersState {
@@ -44,6 +52,11 @@ export interface ActivitiesStoreState {
   readonly streamsError: Ref<string | null>;
   readonly uploadingFit: Ref<boolean>;
   readonly uploadError: Ref<string | null>;
+  readonly fitFetchState: Ref<FitFetchState>;
+  readonly fitFetchError: Ref<string | null>;
+  readonly fitRetryAfterSecs: Ref<number | null>;
+  readonly attemptedAutoFetchIds: Set<string>;
+  readonly fitFetchOutcomes: Map<string, FitFetchOutcome>;
 }
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -56,6 +69,34 @@ function formatActivityError(err: unknown, fallback: string): string {
     return err.message;
   }
   return fallback;
+}
+
+function classifyFitFetchError(err: unknown): FitFetchOutcome {
+  const error = formatActivityError(err, "Couldn't fetch FIT telemetry right now.");
+  if (err instanceof ApiProblemError && err.status === 404) {
+    return { state: 'unavailable', error, retryAfterSecs: null };
+  }
+  if (err instanceof ApiProblemError && err.status === 429) {
+    return { state: 'rate_limited', error, retryAfterSecs: err.retryAfterSecs ?? null };
+  }
+  return { state: 'error', error, retryAfterSecs: null };
+}
+
+function canAutoFetchFit(detail: ActivityDetailResponse): boolean {
+  if (isActivityFitParsed(detail)) {
+    return false;
+  }
+  return detail.source !== 'manual' && detail.source !== 'fit_upload';
+}
+
+function setFitOutcome(state: ActivitiesStoreState, outcome: FitFetchOutcome): void {
+  state.fitFetchState.value = outcome.state;
+  state.fitFetchError.value = outcome.error;
+  state.fitRetryAfterSecs.value = outcome.retryAfterSecs;
+}
+
+function resetFitOutcome(state: ActivitiesStoreState): void {
+  setFitOutcome(state, { state: 'idle', error: null, retryAfterSecs: null });
 }
 
 /** Compares two activity summaries by the selected sort column. */
@@ -87,6 +128,17 @@ function buildListParams(filters: ActivityFiltersState, cursor?: string): ListAc
     ...(bounds.end_date ? { end_date: bounds.end_date } : {}),
     ...(cursor ? { cursor } : {}),
   };
+}
+
+function syncSummaryInList(state: ActivitiesStoreState, detail: ActivityDetailResponse): void {
+  const summary = toActivitySummary(detail);
+  const exists = state.items.value.some((entry) => entry.activity_id === detail.activity_id);
+  if (!exists) {
+    return;
+  }
+  state.items.value = state.items.value.map((entry) =>
+    entry.activity_id === detail.activity_id ? summary : entry,
+  );
 }
 
 /** Fetches the first or next page of activities matching current filters. */
@@ -145,7 +197,54 @@ export async function fetchActivityStreams(
   }
 }
 
-/** Loads full detail metadata and optional telemetry streams for an activity. */
+/** Triggers on-demand backend FIT parsing and hydrates detail + streams in place. */
+export async function fetchAndParseFit(
+  state: ActivitiesStoreState,
+  activityId: string,
+): Promise<void> {
+  state.attemptedAutoFetchIds.add(activityId);
+  setFitOutcome(state, { state: 'fetching', error: null, retryAfterSecs: null });
+
+  try {
+    const updated = await state.api.parseActivityFit(activityId);
+    state.currentDetail.value = updated;
+    syncSummaryInList(state, updated);
+    const successOutcome: FitFetchOutcome = { state: 'idle', error: null, retryAfterSecs: null };
+    state.fitFetchOutcomes.set(activityId, successOutcome);
+    setFitOutcome(state, successOutcome);
+    if (updated.has_streams) {
+      await fetchActivityStreams(state, activityId);
+    }
+  } catch (err: unknown) {
+    const outcome = classifyFitFetchError(err);
+    state.fitFetchOutcomes.set(activityId, outcome);
+    setFitOutcome(state, outcome);
+  }
+}
+
+async function resolveDetailStreamsOrFit(
+  state: ActivitiesStoreState,
+  activityId: string,
+  detail: ActivityDetailResponse,
+): Promise<void> {
+  if (isActivityFitParsed(detail) && detail.has_streams) {
+    resetFitOutcome(state);
+    await fetchActivityStreams(state, activityId);
+    return;
+  }
+  if (!canAutoFetchFit(detail)) {
+    resetFitOutcome(state);
+    return;
+  }
+  if (state.attemptedAutoFetchIds.has(activityId)) {
+    const cached = state.fitFetchOutcomes.get(activityId);
+    setFitOutcome(state, cached ?? { state: 'idle', error: null, retryAfterSecs: null });
+    return;
+  }
+  await fetchAndParseFit(state, activityId);
+}
+
+/** Loads full detail metadata and hydrates streams or runs deduplicated on-demand FIT parsing. */
 export async function loadActivityDetail(
   state: ActivitiesStoreState,
   activityId: string,
@@ -155,13 +254,12 @@ export async function loadActivityDetail(
   state.detailNotFound.value = false;
   state.streamsError.value = null;
   state.currentStreams.value = null;
+  resetFitOutcome(state);
 
+  let detail: ActivityDetailResponse;
   try {
-    const detail = await state.api.getActivity(activityId);
+    detail = await state.api.getActivity(activityId);
     state.currentDetail.value = detail;
-    if (detail.has_streams) {
-      await fetchActivityStreams(state, activityId);
-    }
   } catch (err: unknown) {
     state.currentDetail.value = null;
     if (err instanceof ApiProblemError && err.status === 404) {
@@ -169,9 +267,12 @@ export async function loadActivityDetail(
     } else {
       state.detailError.value = formatActivityError(err, 'Unable to load activity details.');
     }
+    return;
   } finally {
     state.loadingDetail.value = false;
   }
+
+  await resolveDetailStreamsOrFit(state, activityId, detail);
 }
 
 /** Creates the initial reactive state container for the activities Pinia store. */
@@ -197,10 +298,15 @@ export function createActivitiesStoreState(api: ActivitiesApi): ActivitiesStoreS
     streamsError: ref<string | null>(null),
     uploadingFit: ref(false),
     uploadError: ref<string | null>(null),
+    fitFetchState: ref<FitFetchState>('idle'),
+    fitFetchError: ref<string | null>(null),
+    fitRetryAfterSecs: ref<number | null>(null),
+    attemptedAutoFetchIds: new Set<string>(),
+    fitFetchOutcomes: new Map<string, FitFetchOutcome>(),
   };
 }
 
-/** Uploads a FIT file and prepends its summary row into the loaded feed. */
+/** Uploads a FIT file, prepends its summary row into the feed, and hydrates current detail if matching. */
 export async function uploadFitActivity(
   state: ActivitiesStoreState,
   payload: UploadFitParams,
@@ -210,12 +316,22 @@ export async function uploadFitActivity(
   try {
     const created = await state.api.uploadFit(payload);
     const summary = toActivitySummary(created);
+    const alreadyInList = state.items.value.some(
+      (entry) => entry.activity_id === created.activity_id,
+    );
     state.items.value = [
       summary,
       ...state.items.value.filter((entry) => entry.activity_id !== created.activity_id),
     ];
-    if (state.totalCount.value !== null) {
+    if (state.totalCount.value !== null && !alreadyInList) {
       state.totalCount.value += 1;
+    }
+    if (state.currentDetail.value?.activity_id === created.activity_id) {
+      state.currentDetail.value = created;
+      resetFitOutcome(state);
+      if (created.has_streams) {
+        await fetchActivityStreams(state, created.activity_id);
+      }
     }
     return created;
   } catch (err: unknown) {

@@ -2023,6 +2023,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "utoipa",
  "uuid",
 ]
 
@@ -2036,6 +2037,7 @@ dependencies = [
  "serde_json",
  "switchback-domain",
  "thiserror",
+ "utoipa",
  "zip",
 ]
 

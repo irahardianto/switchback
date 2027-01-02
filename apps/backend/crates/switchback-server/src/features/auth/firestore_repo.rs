@@ -7,9 +7,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use switchback_domain::{
-    AllowlistStatus, AuthMode, BiologicalSex, CoachPersona, GarminRegion, LlmProviderPreference,
-    MetricToggles, Profile, ProviderId, ProviderStatus, RecoverySensitivity, SecretMetadata,
-    SportCategory, SportToggles, ThemePreference, Units, User, UserId, UserSettings, UserToggles,
+    AllowlistStatus, AuthMode, BACKFILL_HORIZON_PRESETS, BackfillState, BackfillStatus,
+    BiologicalSex, CoachPersona, GarminRegion, LlmProviderPreference, MetricToggles, Profile,
+    ProviderId, ProviderStatus, RecoverySensitivity, SecretMetadata, SportCategory, SportToggles,
+    ThemePreference, Units, User, UserId, UserSettings, UserToggles,
 };
 
 use crate::crypto::EncryptedEnvelope;
@@ -192,6 +193,25 @@ impl AuthRepo for FirestoreAuthRepo {
         Ok(())
     }
 
+    async fn update_backfill_state(
+        &self,
+        uid: &UserId,
+        backfill: Option<&BackfillState>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        let user_path = format!("users/{uid}");
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "backfill".to_owned(),
+            backfill.map_or(FsValue::Null, encode_backfill_state),
+        );
+        fields.insert("updated_at".to_owned(), FsValue::Timestamp(updated_at));
+        self.client
+            .upsert_document(&user_path, &fields, Some(&["backfill", "updated_at"]))
+            .await?;
+        Ok(())
+    }
+
     async fn list_cron_enabled_users(&self) -> Result<Vec<User>, AuthError> {
         let query = serde_json::json!({
             "from": [{ "collectionId": "users" }],
@@ -254,6 +274,9 @@ fn encode_user(user: &User) -> BTreeMap<String, FsValue> {
         "providers".to_owned(),
         encode_providers_map(&user.providers),
     );
+    if let Some(ref backfill) = user.backfill {
+        f.insert("backfill".to_owned(), encode_backfill_state(backfill));
+    }
     f.insert(
         "last_cron_sync_at".to_owned(),
         user.last_cron_sync_at
@@ -515,6 +538,7 @@ fn decode_user(uid: &UserId, doc: &FirestoreDocument) -> User {
         settings: decode_settings(f, updated_at),
         toggles: decode_toggles(f, updated_at),
         providers: decode_providers(f),
+        backfill: decode_backfill_state(f.get("backfill")),
         last_cron_sync_at: field_ts(f, "last_cron_sync_at"),
         last_cron_slot: field_str(f, "last_cron_slot").map(str::to_owned),
         created_at,
@@ -677,6 +701,116 @@ fn decode_secret(provider: ProviderId, doc: &FirestoreDocument) -> Result<Stored
         created_at: field_ts(f, "created_at").unwrap_or(now),
         updated_at: field_ts(f, "updated_at").unwrap_or(now),
     })
+}
+
+fn encode_backfill_state(state: &BackfillState) -> FsValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "horizon_days".to_owned(),
+        FsValue::Integer(i64::from(state.horizon_days)),
+    );
+    m.insert(
+        "status".to_owned(),
+        FsValue::String(wire_str(&state.status)),
+    );
+    m.insert(
+        "backfill_target_date".to_owned(),
+        FsValue::String(state.backfill_target_date.format("%Y-%m-%d").to_string()),
+    );
+    m.insert(
+        "backfill_cursor_date".to_owned(),
+        opt_date(state.backfill_cursor_date),
+    );
+    m.insert(
+        "background_assist".to_owned(),
+        FsValue::Boolean(state.background_assist),
+    );
+    m.insert(
+        "chunks_completed".to_owned(),
+        FsValue::Integer(i64::from(state.chunks_completed)),
+    );
+    m.insert(
+        "chunks_total".to_owned(),
+        FsValue::Integer(i64::from(state.chunks_total)),
+    );
+    m.insert(
+        "activities_imported".to_owned(),
+        FsValue::Integer(i64::try_from(state.activities_imported).unwrap_or(i64::MAX)),
+    );
+    m.insert(
+        "wellness_days_imported".to_owned(),
+        FsValue::Integer(i64::try_from(state.wellness_days_imported).unwrap_or(i64::MAX)),
+    );
+    m.insert(
+        "earliest_synced_date".to_owned(),
+        opt_date(state.earliest_synced_date),
+    );
+    m.insert(
+        "updated_at".to_owned(),
+        FsValue::Timestamp(state.updated_at),
+    );
+    FsValue::Map(m)
+}
+
+fn decode_backfill_state(val: Option<&FsValue>) -> Option<BackfillState> {
+    let m = val?.as_map()?;
+    let horizon_days = decode_u32_field(m, "horizon_days")?;
+    if !BACKFILL_HORIZON_PRESETS.contains(&horizon_days) {
+        return None;
+    }
+    let status = field_str(m, "status").and_then(from_wire::<BackfillStatus>)?;
+    let backfill_target_date = parse_fs_date(m.get("backfill_target_date")?)?;
+    let backfill_cursor_date = decode_nullable_date(m.get("backfill_cursor_date")).ok()?;
+    let background_assist = m.get("background_assist").and_then(FsValue::as_bool)?;
+    let chunks_completed = decode_u32_field(m, "chunks_completed")?;
+    let chunks_total = decode_u32_field(m, "chunks_total")?;
+    let activities_imported = decode_u64_field(m, "activities_imported")?;
+    let wellness_days_imported = decode_u64_field(m, "wellness_days_imported")?;
+    let earliest_synced_date = decode_nullable_date(m.get("earliest_synced_date")).ok()?;
+    let updated_at = field_ts(m, "updated_at")?;
+
+    Some(BackfillState {
+        horizon_days,
+        status,
+        backfill_target_date,
+        backfill_cursor_date,
+        background_assist,
+        chunks_completed,
+        chunks_total,
+        activities_imported,
+        wellness_days_imported,
+        earliest_synced_date,
+        updated_at,
+    })
+}
+
+fn opt_date(val: Option<NaiveDate>) -> FsValue {
+    val.map_or(FsValue::Null, |d| {
+        FsValue::String(d.format("%Y-%m-%d").to_string())
+    })
+}
+
+fn parse_fs_date(val: &FsValue) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(val.as_str()?, "%Y-%m-%d").ok()
+}
+
+fn decode_nullable_date(val: Option<&FsValue>) -> Result<Option<NaiveDate>, ()> {
+    match val {
+        None | Some(FsValue::Null) => Ok(None),
+        Some(other) => parse_fs_date(other).map(Some).ok_or(()),
+    }
+}
+
+fn decode_u32_field(map: &BTreeMap<String, FsValue>, key: &str) -> Option<u32> {
+    map.get(key)
+        .and_then(FsValue::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn decode_u64_field(map: &BTreeMap<String, FsValue>, key: &str) -> Option<u64> {
+    map.get(key)
+        .and_then(FsValue::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
 }
 
 fn opt_string(val: Option<String>) -> FsValue {

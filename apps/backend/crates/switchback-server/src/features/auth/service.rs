@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use switchback_domain::{Clock, ProviderId, ProviderStatus, SecretMetadata, User, UserId};
+use chrono::{DateTime, Utc};
+use switchback_domain::{
+    BackfillState, Clock, ProviderId, ProviderStatus, SecretMetadata, User, UserId,
+};
 
 use crate::config::{AiMode, ProviderMode};
 use crate::crypto::EnvelopeCrypto;
@@ -486,6 +489,21 @@ impl AuthService {
         self.repo.upsert_user(&user.uid, user).await
     }
 
+    /// Persists `/users/{uid}.backfill` and `updated_at` via a narrow field mask.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] on persistence failure.
+    pub async fn update_backfill_state(
+        &self,
+        uid: &UserId,
+        backfill: Option<&BackfillState>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        self.repo
+            .update_backfill_state(uid, backfill, updated_at)
+            .await
+    }
+
     /// Lists allowlisted users with scheduled cron sync enabled.
     ///
     /// # Errors
@@ -743,5 +761,41 @@ mod tests {
         let reloaded = svc.get_user_by_uid(&c.uid).await.unwrap().unwrap();
         assert_eq!(reloaded.last_cron_slot.as_deref(), Some("2026-12-31T08"));
         assert_eq!(svc.list_cron_enabled_users().await.unwrap().len(), 1);
+
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 8, 0, 0).unwrap();
+        let bf = BackfillState {
+            horizon_days: 1095,
+            status: switchback_domain::BackfillStatus::InProgress,
+            backfill_target_date: chrono::NaiveDate::from_ymd_opt(2024, 1, 3).unwrap(),
+            backfill_cursor_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 21),
+            background_assist: true,
+            chunks_completed: 2,
+            chunks_total: 18,
+            activities_imported: 100,
+            wellness_days_imported: 120,
+            earliest_synced_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 22),
+            updated_at: now,
+        };
+        svc.update_backfill_state(&c.uid, Some(&bf), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.get_user_by_uid(&c.uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .backfill
+                .as_ref(),
+            Some(&bf)
+        );
+        svc.update_backfill_state(&c.uid, None, now).await.unwrap();
+        assert!(
+            svc.get_user_by_uid(&c.uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .backfill
+                .is_none()
+        );
     }
 }

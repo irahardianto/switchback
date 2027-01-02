@@ -112,4 +112,57 @@ describe('useActivitiesStore', () => {
     await expect(store.uploadFitFile({ file })).rejects.toBeInstanceOf(ApiProblemError);
     expect(store.uploadError).toBe('Corrupt FIT header');
   });
+
+  it('auto-fetches summary-only activity FIT once, hydrates in place, and deduplicates 404/429', async () => {
+    const api = createMockActivitiesApi();
+    const parseSpy = vi.spyOn(api, 'parseActivityFit');
+    const streamsSpy = vi.spyOn(api, 'getActivityStreams');
+    const { store } = setupStoreWithApi(api);
+
+    // Summary-only running activity hydrates via parseActivityFit -> getActivityStreams
+    await store.fetchActivityDetail('17823400075');
+    expect(parseSpy).toHaveBeenCalledWith('17823400075');
+    expect(store.currentDetail?.fit_parsed).toBe(true);
+    expect(store.currentStreams?.sample_count).toBeGreaterThan(0);
+    expect(store.fitFetchState).toBe('idle');
+    expect(streamsSpy).toHaveBeenCalledWith('17823400075', { downsample_max_points: 500 });
+
+    // Strength no-archive returns 404 -> cached unavailable outcome without re-fetching on revisit
+    parseSpy.mockClear();
+    await store.fetchActivityDetail('17823400110');
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    expect(store.fitFetchState).toBe('unavailable');
+
+    await store.fetchActivityDetail('17823400110');
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    expect(store.fitFetchState).toBe('unavailable');
+
+    // Rate limit 429 records retryAfterSecs and skips repeat auto-fetch on revisit
+    const rlApi = createMockActivitiesApi();
+    const rlSpy = vi.spyOn(rlApi, 'parseActivityFit').mockRejectedValueOnce(
+      new ApiProblemError({
+        status: 429,
+        problemType: 'urn:switchback:problem:rate-limited',
+        title: 'Too Many Requests',
+        detail: 'Provider rate limit active.',
+        instance: '/api/v1/telemetry/activities/17823400075/parse-fit',
+        correlationId: 'corr-rl-429',
+        retryAfterSecs: 45,
+      }),
+    );
+    const { store: rlStore } = setupStoreWithApi(rlApi);
+    await rlStore.fetchActivityDetail('17823400075');
+    expect(rlStore.fitFetchState).toBe('rate_limited');
+    expect(rlStore.fitRetryAfterSecs).toBe(45);
+
+    await rlStore.fetchActivityDetail('17823400075');
+    expect(rlSpy).toHaveBeenCalledTimes(1);
+    expect(rlStore.fitFetchState).toBe('rate_limited');
+
+    // Explicit manual retry bypasses attemptedAutoFetchIds
+    await rlStore.parseCurrentFit();
+    expect(rlSpy).toHaveBeenCalledTimes(2);
+    expect(rlStore.fitFetchState).toBe('idle');
+    expect(rlStore.currentDetail?.fit_parsed).toBe(true);
+  });
 });

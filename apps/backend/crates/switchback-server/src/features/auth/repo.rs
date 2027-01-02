@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use switchback_domain::{GarminRegion, ProviderId, SecretMetadata, User, UserId};
+use switchback_domain::{BackfillState, GarminRegion, ProviderId, SecretMetadata, User, UserId};
 
 use crate::crypto::EncryptedEnvelope;
 use crate::features::auth::error::AuthError;
@@ -121,6 +121,17 @@ pub trait AuthRepo: Send + Sync {
         let _ = (uid, provider, verified_at);
         Ok(())
     }
+
+    /// Persists `/users/{uid}.backfill` and `updated_at` using a narrow field mask.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] on persistence failure.
+    async fn update_backfill_state(
+        &self,
+        uid: &UserId,
+        backfill: Option<&BackfillState>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), AuthError>;
 
     /// Lists allowlisted users with scheduled cron sync enabled.
     ///

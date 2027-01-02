@@ -34,6 +34,9 @@ pub enum TelemetryError {
         /// Seconds to wait before retrying.
         retry_after_secs: u64,
     },
+    /// Upstream external health provider failure (`502`).
+    #[error("upstream provider error: {0}")]
+    BadGateway(String),
     /// Bounded FIT parsing concurrency limit reached (`503`).
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
@@ -67,6 +70,7 @@ impl From<TelemetryError> for AppError {
             TelemetryError::RateLimited { retry_after_secs } => {
                 Self::RateLimited { retry_after_secs }
             }
+            TelemetryError::BadGateway(msg) => Self::BadGateway(msg),
             TelemetryError::ServiceUnavailable(msg) => Self::ServiceUnavailable(msg),
             TelemetryError::Storage(e) => Self::Internal(anyhow::anyhow!("storage failure: {e}")),
             TelemetryError::Internal(e) => Self::Internal(e),

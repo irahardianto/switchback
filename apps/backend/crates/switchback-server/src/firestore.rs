@@ -1101,7 +1101,9 @@ impl FirestoreClient {
         self.commit_tx_writes(&[write], None).await
     }
 
-    fn resource_name(&self, doc_path: &str) -> String {
+    /// Builds the full Firestore v1 resource name for a relative document path.
+    #[must_use]
+    pub fn resource_name(&self, doc_path: &str) -> String {
         format!(
             "projects/{}/databases/(default)/documents/{doc_path}",
             self.project_id

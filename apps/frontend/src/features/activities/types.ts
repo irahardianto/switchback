@@ -37,8 +37,27 @@ export const ActivitySummarySchema = z.object({
   matched_plan_id: z.string().nullable(),
   matched_session_id: z.string().nullable(),
   has_streams: z.boolean(),
+  fit_parsed: z.boolean().optional(),
 });
 export type ActivitySummary = z.infer<typeof ActivitySummarySchema>;
+
+/** Lazy on-demand FIT parsing lifecycle state for the active activity detail view. */
+export type FitFetchState = 'idle' | 'fetching' | 'error' | 'unavailable' | 'rate_limited';
+
+/**
+ * Normalizes whether an activity's FIT archive has been parsed, falling back cleanly
+ * to `raw_fit_available` and `has_streams` for legacy mock payloads.
+ */
+export function isActivityFitParsed(
+  activity: Pick<ActivitySummary, 'fit_parsed' | 'has_streams'> & {
+    readonly raw_fit_available?: boolean;
+  },
+): boolean {
+  if (activity.fit_parsed !== undefined) {
+    return activity.fit_parsed;
+  }
+  return activity.raw_fit_available ?? activity.has_streams;
+}
 
 /** Cursor-paginated activity feed response (`GET /api/v1/telemetry/activities`). */
 export const PaginatedActivitiesResponseSchema = z.object({

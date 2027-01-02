@@ -486,3 +486,21 @@ variable "project_alert_budget_usd" {
     error_message = "project_alert_budget_usd must be a positive integer."
   }
 }
+
+variable "e2e_token_creator_members" {
+  description = "Optional explicit IAM user/serviceAccount principals granted roles/iam.serviceAccountTokenCreator on the Firebase Admin SDK SA for keyless deployed E2E auth."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for m in var.e2e_token_creator_members : can(regex("^(user|serviceAccount):[^\\s]+@[^\\s]+$", trimspace(m)))])
+    error_message = "e2e_token_creator_members entries must be explicit 'user:<email>' or 'serviceAccount:<email>' principals."
+  }
+}
+
+variable "grant_prod_deploy_e2e_token_creator" {
+  description = "Grant the GitHub Actions production deploy service account roles/iam.serviceAccountTokenCreator on the Firebase Admin SDK SA for keyless post-deploy E2E verification."
+  type        = bool
+  default     = false
+}
+

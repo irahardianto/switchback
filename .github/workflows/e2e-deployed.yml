@@ -1,0 +1,77 @@
+name: Deployed E2E
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Deploy"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: e2e-deployed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deployed-e2e:
+    name: Full Deployed Playwright E2E
+    if: >-
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')) &&
+      vars.E2E_FIREBASE_UID != '' &&
+      vars.E2E_FIREBASE_EMAIL != ''
+    runs-on: ubuntu-latest
+    # Matches WIF prod_deploy environment policy so keyless custom-token signing stays scoped to main.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Authenticate to GCP via Workload Identity Federation (access token)
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_PROD_DEPLOY_SA }}
+          token_format: access_token
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+        with:
+          version: "12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: apps/e2e/pnpm-lock.yaml
+
+      - name: Install E2E dependencies & Chromium
+        run: |
+          pnpm --dir apps/e2e install --frozen-lockfile
+          pnpm --dir apps/e2e exec playwright install --with-deps chromium
+
+      - name: Run full deployed E2E suite
+        env:
+          E2E_BASE_URL: https://${{ vars.FIREBASE_PROJECT_ID }}.web.app
+          E2E_FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          E2E_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          E2E_FIREBASE_UID: ${{ vars.E2E_FIREBASE_UID }}
+          E2E_FIREBASE_EMAIL: ${{ vars.E2E_FIREBASE_EMAIL }}
+          E2E_GCP_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          pnpm --dir apps/e2e type-check
+          pnpm --dir apps/e2e test:deployed
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: deployed-e2e-report
+          path: apps/e2e/playwright-report/
+          retention-days: 7

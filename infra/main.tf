@@ -207,11 +207,17 @@ module "firebase" {
   }
 
   project_id = var.project_id
+  e2e_token_creator_members = concat(
+    var.e2e_token_creator_members,
+    var.grant_prod_deploy_e2e_token_creator ? ["serviceAccount:${module.github_wif.prod_deploy_service_account_email}"] : [],
+  )
 
   depends_on = [
     google_project_service.apis["firebase.googleapis.com"],
     google_project_service.apis["firebasehosting.googleapis.com"],
     google_project_service.apis["firebaserules.googleapis.com"],
     google_project_service.apis["identitytoolkit.googleapis.com"],
+    google_project_service.apis["iamcredentials.googleapis.com"],
   ]
 }
+

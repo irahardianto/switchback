@@ -15,7 +15,13 @@ environment        = "production"
 
 allowed_emails = [
   "athlete@example.com",
+  # Optional dedicated reusable Firebase Auth E2E test account (isolated UID, zero password):
+  # "e2e-tester@switchback.app",
 ]
+
+# Optional keyless deployed E2E custom-token signing principals (operator + CI WIF SA):
+# e2e_token_creator_members           = ["user:athlete@example.com"]
+# grant_prod_deploy_e2e_token_creator = true
 
 cors_allowed_origins = [
   "https://my-switchback-project.web.app",

@@ -50,6 +50,26 @@ export function expectZeroRuntimeErrors(log: RuntimeErrorLog): void {
 }
 
 /**
+ * Stricter deployed-environment assertion: fails on any uncaught page error, console error,
+ * or unexpected HTTP >=400 / failed network request (catches missing Firestore indexes,
+ * silent 500s, auth regressions, and broken Hosting rewrites).
+ */
+export function expectZeroDeployedErrors(
+  log: RuntimeErrorLog,
+  options?: { readonly allowedHttpPatterns?: readonly RegExp[] },
+): void {
+  expectZeroRuntimeErrors(log);
+  const allowed = options?.allowedHttpPatterns ?? [];
+  const unexpectedHttp = log.httpFailures.filter(
+    (entry) => !allowed.some((pattern) => pattern.test(entry)),
+  );
+  expect(
+    unexpectedHttp,
+    `Unexpected HTTP >=400 or failed requests: ${unexpectedHttp.join(' | ')}`,
+  ).toEqual([]);
+}
+
+/**
  * Authenticates via Switchback's local Dev Sign-In flow and waits for the Today dashboard.
  */
 export async function signInAsDevAthlete(page: Page): Promise<void> {

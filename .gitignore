@@ -8,10 +8,11 @@ apps/backend/target/
 **/node_modules/
 apps/frontend/dist/
 
-# Environment files (keep template tracked)
+# Environment files (keep templates tracked)
 .env
 .env.*
 !.env.example
+!.env.e2e.example
 
 # Qlty CLI runtime caches, logs, and outputs
 .qlty/logs/

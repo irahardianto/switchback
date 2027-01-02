@@ -78,3 +78,9 @@ output "firebase_web_config" {
   sensitive   = false
   value       = module.firebase.web_config
 }
+
+output "firebase_admin_sdk_service_account_email" {
+  description = "Firebase Admin SDK service account email used for keyless E2E custom token signing."
+  value       = module.firebase.admin_sdk_service_account_email
+}
+

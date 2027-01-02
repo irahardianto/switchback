@@ -15,3 +15,9 @@ output "web_config" {
     app_id              = google_firebase_web_app.web.app_id
   }
 }
+
+output "admin_sdk_service_account_email" {
+  description = "Firebase Admin SDK service account email used for keyless E2E custom token signing."
+  value       = local.effective_admin_sdk_sa_email
+}
+

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
+import { resolveOptionalDeployedBaseUrl } from './tests/helpers/deployedConfig';
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_APPS_DIR = path.resolve(CURRENT_DIR, '..');
@@ -73,20 +74,26 @@ function resolveBackendCommand(): string {
   return 'cargo run -p switchback-server';
 }
 
+const isDeployedTarget = process.env['E2E_TARGET'] === 'deployed';
 const useExternalServer =
-  process.env['E2E_EXTERNAL_SERVER'] === '1' || process.env['E2E_EXTERNAL_SERVER'] === 'true';
+  isDeployedTarget ||
+  process.env['E2E_EXTERNAL_SERVER'] === '1' ||
+  process.env['E2E_EXTERNAL_SERVER'] === 'true';
 const chromiumExecutablePath = resolveCachedChromiumExecutable();
-const baseURL = process.env['BASE_URL'] || 'http://127.0.0.1:5173';
+const baseURL = isDeployedTarget
+  ? (resolveOptionalDeployedBaseUrl() ?? 'http://127.0.0.1:5173')
+  : process.env['BASE_URL'] || 'http://127.0.0.1:5173';
 
 export default defineConfig({
-  testDir: './tests',
+  testDir: isDeployedTarget ? './tests/deployed' : './tests',
+  ...(isDeployedTarget ? {} : { testIgnore: ['**/deployed/**'] }),
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env['CI']),
   retries: process.env['CI'] ? 1 : 0,
-  timeout: 45_000,
+  timeout: isDeployedTarget ? 60_000 : 45_000,
   expect: {
-    timeout: 10_000,
+    timeout: isDeployedTarget ? 15_000 : 10_000,
   },
   reporter: [['list'], ['html', { open: 'never' }]],
 
@@ -99,7 +106,7 @@ export default defineConfig({
 
   projects: [
     {
-      name: 'chromium',
+      name: isDeployedTarget ? 'deployed-chromium' : 'chromium',
       use: {
         ...devices['Desktop Chrome'],
         ...(chromiumExecutablePath

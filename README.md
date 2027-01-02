@@ -268,7 +268,7 @@ Local commits (`lefthook`) and GitHub Actions ([`ci.yml`](./.github/workflows/ci
 | **Frontend Tests & Audit** | `vitest`, `vite`, `pnpm audit` | `pnpm test`, `pnpm build`, `pnpm audit --audit-level=high` in `apps/frontend` |
 | **IaC & Container** | `terraform`, `tflint`, `trivy` | `terraform -chdir=infra fmt -check -recursive`, `terraform -chdir=infra validate`, `tflint`, `trivy` IaC & image scans |
 | **SAST** | CodeQL | `rust` and `javascript-typescript` matrix in CI |
-| **E2E Verification** | `playwright` | `pnpm test` in `apps/e2e` |
+| **E2E Verification** | `playwright` | `pnpm test` (local sandbox) and `pnpm test:deployed` (live Firebase + Cloud Run + Firestore) in `apps/e2e` |
 | **Commit Hygiene** | `commitlint` | Conventional Commits enforced via `commitlint.config.cjs` |
 | **Workflow Syntax** | `actionlint` | Optional local check: `actionlint .github/workflows/*.yml` (not currently wired in `ci.yml`) |
 
@@ -277,9 +277,10 @@ Local commits (`lefthook`) and GitHub Actions ([`ci.yml`](./.github/workflows/ci
 Switchback targets `$0/mo` idle cost on GCP with inline Firebase attached directly to one project, defaulting to **Singapore (`asia-southeast1` / `Asia/Singapore`)**. Full guide: [`infra/README.md`](./infra/README.md).
 
 1. **Bootstrap the master KEK in Secret Manager before the first Cloud Run apply:** generate a 32-byte key (`openssl rand -base64 32`) and upload it to `switchback-master-kek` (`MASTER_KEK_BASE64`).
-2. **Apply Terraform (`infra/`):** provisions `artifact-registry` (keep-last-3 policy), `cloud-run` (`min=0`, `max=2`, `512Mi`, `60s` timeout), [`firebase`](./infra/modules/firebase) (inline project + Web App config export for `VITE_FIREBASE_*`), `firestore` (Native + 22 composite indexes + 5 `fieldOverrides`), `scheduler` (`04:00` / `20:00` OIDC sync jobs), `github-wif`, and `spend-caps`.
+2. **Apply Terraform (`infra/`):** provisions `artifact-registry` (keep-last-3 policy), `cloud-run` (`min=0`, `max=2`, `512Mi`, `60s` timeout), [`firebase`](./infra/modules/firebase) (inline project + Web App config export for `VITE_FIREBASE_*` + optional keyless E2E token-creator IAM), `firestore` (Native + 22 composite indexes + 5 `fieldOverrides`), `scheduler` (`04:00` / `20:00` OIDC sync jobs), `github-wif`, and `spend-caps`.
 3. **Wire keyless GitHub Actions WIF:** populate `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_PROD_DEPLOY_SA` (deploys Cloud Run, Hosting, Firestore rules, and indexes via pinned `firebase-tools@16.0.1`), and `GCP_PR_PREVIEW_SA` (read-only on prod unless an isolated `FIREBASE_PREVIEW_PROJECT_ID` is set).
 4. **Enforce native `$50/mo` GCP spend caps:** `hashicorp/google` `v8.12.0` does not yet expose the `spend_cap` HCL block on `google_billing_budget`. Run [`infra/modules/spend-caps/enable-spend-caps.sh`](./infra/modules/spend-caps/enable-spend-caps.sh) after `terraform apply` to enforce Cloud Run (`$20/mo`) and Gemini API (`$30/mo`) caps alongside the `$50/mo` alert budget. Lift active caps with `--lift` before deleting budgets. Details: [`infra/modules/spend-caps/README.md`](./infra/modules/spend-caps/README.md).
+5. **Run full deployed E2E verification (keyless, zero passwords):** provision an isolated Firebase Auth test user with `pnpm --dir apps/e2e ensure-test-user -- --project <project-id>`, add its email to `allowed_emails` + configure `e2e_token_creator_members` / `grant_prod_deploy_e2e_token_creator = true` in `infra/terraform.tfvars`, copy `apps/e2e/.env.e2e.example` to `apps/e2e/.env.e2e`, and run `pnpm --dir apps/e2e test:deployed` (or trigger [`.github/workflows/e2e-deployed.yml`](./.github/workflows/e2e-deployed.yml) via WIF).
 
 ### Promoted Contracts & ADRs
 

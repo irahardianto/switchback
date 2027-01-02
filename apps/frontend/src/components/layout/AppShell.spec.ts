@@ -156,6 +156,8 @@ describe('AppShell, CoachDrawer & Router integration', () => {
     });
 
     await flushPromises();
+    expect(wrapper.get('main').classes()).toContain('sb-shell__main--flush');
+    expect(wrapper.get('h1').text()).toBe('AI Coach');
     const coachStore = useCoachStore();
     expect(coachStore.draftPrompt).toBe('Help me build a new training plan');
     expect(coachStore.pendingContext?.title).toBe('Plan Builder');

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onMounted, useId, useTemplateRef, watch } from 'vue';
 import { ArrowUp, Square } from 'lucide-vue-next';
 import { BaseButton } from '@/components/ui';
 
@@ -9,6 +9,7 @@ interface Props {
   showQuickPrompts?: boolean | undefined;
   quickPrompts?: readonly string[] | undefined;
   placeholder?: string | undefined;
+  safeBottom?: boolean | undefined;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -21,7 +22,8 @@ const props = withDefaults(defineProps<Props>(), {
     'Glute activation cues before running',
     'Adjust this week for travel',
   ],
-  placeholder: 'Ask Coach about readiness, pacing, or swaps…',
+  placeholder: 'Ask Coach about training…',
+  safeBottom: false,
 });
 
 const emit = defineEmits<{
@@ -31,11 +33,12 @@ const emit = defineEmits<{
 
 const modelValue = defineModel<string>({ default: '' });
 
+const textareaId = `coach-composer-textarea-${useId()}`;
 const textareaEl = useTemplateRef<HTMLTextAreaElement>('composerInput');
 
 const MAX_LENGTH = 4000;
-const MIN_TEXTAREA_HEIGHT = 60;
-const MAX_TEXTAREA_HEIGHT = 140;
+const MIN_TEXTAREA_HEIGHT = 40;
+const MAX_TEXTAREA_HEIGHT = 160;
 const trimmedLength = computed(() => modelValue.value.trim().length);
 const canSend = computed(() => !props.streaming && !props.disabled && trimmedLength.value > 0);
 const showCharCount = computed(() => modelValue.value.length >= 3200);
@@ -48,6 +51,12 @@ function resizeTextarea(): void {
   el.style.height = `${Math.max(MIN_TEXTAREA_HEIGHT, clamped)}px`;
   el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT ? 'auto' : 'hidden';
 }
+
+onMounted(() => {
+  if (modelValue.value.length > 0) {
+    resizeTextarea();
+  }
+});
 
 watch(modelValue, async () => {
   await nextTick();
@@ -81,7 +90,7 @@ defineExpose({ focus });
 </script>
 
 <template>
-  <div class="sb-composer">
+  <div :class="['sb-composer', { 'sb-composer--safe-bottom': safeBottom }]">
     <div v-if="showQuickPrompts && quickPrompts.length > 0" class="sb-composer__chips">
       <button
         v-for="prompt in quickPrompts"
@@ -96,11 +105,9 @@ defineExpose({ focus });
     </div>
 
     <form class="sb-composer__form" @submit.prevent="handleSubmit">
-      <label class="sb-composer__sr-only" for="coach-composer-textarea">
-        Message Switchback Coach
-      </label>
+      <label class="sb-composer__sr-only" :for="textareaId"> Message Switchback Coach </label>
       <textarea
-        id="coach-composer-textarea"
+        :id="textareaId"
         ref="composerInput"
         v-model="modelValue"
         class="sb-composer__input"
@@ -156,26 +163,38 @@ defineExpose({ focus });
 .sb-composer {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4) max(var(--space-3), var(--safe-bottom));
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-3);
   background-color: var(--bg-surface);
   border-top: 1px solid var(--border-hairline);
   flex-shrink: 0;
 }
 
+.sb-composer--safe-bottom {
+  padding-bottom: max(var(--space-2-5), var(--safe-bottom));
+}
+
 .sb-composer__chips {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-1-5);
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.sb-composer__chips::-webkit-scrollbar {
+  display: none;
 }
 
 .sb-composer__chip {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   min-height: 32px;
   padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-strong);
   background-color: var(--bg-subtle);
   color: var(--text-secondary);
   font-family: var(--font-body);
@@ -184,6 +203,7 @@ defineExpose({ focus });
   cursor: pointer;
   transition: var(--transition-colors);
   text-align: left;
+  white-space: nowrap;
 }
 
 .sb-composer__chip:hover:not(:disabled) {
@@ -201,7 +221,7 @@ defineExpose({ focus });
   display: flex;
   align-items: flex-end;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-2-5);
+  padding: var(--space-1-5) var(--space-2);
   background-color: var(--bg-surface);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-md);
@@ -228,15 +248,16 @@ defineExpose({ focus });
 .sb-composer__input {
   flex: 1;
   min-width: 0;
-  min-height: 60px;
-  max-height: 140px;
+  height: 40px;
+  min-height: 40px;
+  max-height: 160px;
   overflow-y: hidden;
-  padding: var(--space-2) var(--space-1);
+  padding: 8px var(--space-1);
   border: 0;
   background: transparent;
   color: var(--text-primary);
   font-family: var(--font-body);
-  font-size: var(--text-body);
+  font-size: 1rem;
   line-height: 1.45;
   resize: none;
   outline: none;
@@ -260,6 +281,7 @@ defineExpose({ focus });
 }
 
 .sb-composer__hint {
+  display: none;
   margin: 0;
   font-size: 0.6875rem;
   color: var(--text-muted);
@@ -272,6 +294,39 @@ defineExpose({ focus });
   background-color: var(--bg-subtle);
   font-family: var(--font-mono);
   font-size: 0.6875rem;
+}
+
+@media (min-width: 640px) {
+  .sb-composer__chips {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding-bottom: 0;
+  }
+
+  .sb-composer__chip {
+    white-space: normal;
+  }
+}
+
+@media (min-width: 768px) {
+  .sb-composer {
+    gap: var(--space-2);
+    padding: var(--space-2-5) var(--space-4);
+  }
+
+  .sb-composer__form {
+    padding: var(--space-2) var(--space-2-5);
+  }
+
+  .sb-composer__input {
+    font-size: var(--text-body);
+  }
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .sb-composer__hint {
+    display: block;
+  }
 }
 
 @media (pointer: coarse) {

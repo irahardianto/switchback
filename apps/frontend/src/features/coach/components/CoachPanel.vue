@@ -51,6 +51,12 @@ const composerDraft = computed({
 
 const isEmptyThread = computed(() => !loadingThread.value && messages.value.length === 0);
 
+function isNearBottom(): boolean {
+  const el = scrollEl.value;
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 100;
+}
+
 async function scrollToBottom(): Promise<void> {
   await nextTick();
   const el = scrollEl.value;
@@ -67,9 +73,16 @@ watch(
       messages.value.length,
       messages.value.at(-1)?.content ?? '',
       messages.value.at(-1)?.tool_calls.length ?? 0,
+      messages.value.at(-1)?.proposal_cards.length ?? 0,
+      messages.value.at(-1)?.form_cues.length ?? 0,
     ] as const,
-  async () => {
-    await scrollToBottom();
+  async (next, prev) => {
+    const nextLen = next[0];
+    const prevLen = prev[0];
+    // Always scroll when a new message is appended/loaded; during streaming chunks only follow if user is near bottom.
+    if (nextLen !== prevLen || isNearBottom()) {
+      await scrollToBottom();
+    }
   },
 );
 
@@ -219,6 +232,7 @@ function handleNewChat(): void {
         v-model="composerDraft"
         :streaming="streaming"
         :show-quick-prompts="isEmptyThread"
+        :safe-bottom="compact"
         @send="handleSend"
         @stop="store.stopGenerating()"
       />
@@ -230,15 +244,15 @@ function handleNewChat(): void {
 .sb-coach-panel {
   display: flex;
   flex-direction: column;
+  flex: 1;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
   background-color: var(--bg-canvas);
 }
 
 .sb-coach-panel--compact {
   background-color: var(--bg-elevated);
-  margin: calc(-1 * var(--space-4));
-  height: calc(100% + var(--space-8));
 }
 
 .sb-coach-panel__compact-head {
@@ -290,18 +304,19 @@ function handleNewChat(): void {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: var(--space-5) var(--space-4);
+  overscroll-behavior: contain;
+  padding: var(--space-3-5) var(--space-3-5);
 }
 
 .sb-coach-panel__inner {
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
   width: 100%;
 }
 
 .sb-coach-panel__inner--full {
-  max-width: 760px;
+  max-width: 860px;
   margin: 0 auto;
 }
 
@@ -338,7 +353,7 @@ function handleNewChat(): void {
 .sb-coach-panel__thread {
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
 }
 
 .sb-coach-panel__error {
@@ -381,9 +396,20 @@ function handleNewChat(): void {
 }
 
 .sb-coach-panel__composer-wrap--full :deep(.sb-composer) {
-  max-width: 760px;
+  max-width: 860px;
   margin: 0 auto;
   border-top: 0;
+}
+
+@media (min-width: 768px) {
+  .sb-coach-panel__scroll {
+    padding: var(--space-5) var(--space-6);
+  }
+
+  .sb-coach-panel__inner,
+  .sb-coach-panel__thread {
+    gap: var(--space-5);
+  }
 }
 
 @media (pointer: coarse), (max-width: 767px) {

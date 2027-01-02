@@ -51,4 +51,29 @@ describe('CoachComposer', () => {
     (wrapper.vm as unknown as { focus: () => void }).focus();
     expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
   });
+
+  it('ignores Enter during IME composition, disables send for whitespace-only input, and sizes prefilled text on mount', async () => {
+    const wrapper = mount(CoachComposer, {
+      props: {
+        modelValue: '   \n  ',
+        streaming: false,
+      },
+    });
+
+    const sendBtn = wrapper.get('button[aria-label="Send message"]');
+    expect(sendBtn.attributes('disabled')).toBeDefined();
+
+    await wrapper.setProps({ modelValue: 'Hello coach' });
+    const textarea = wrapper.get('textarea');
+    await textarea.trigger('keydown', { key: 'Enter', isComposing: true });
+    expect(wrapper.emitted('send')).toBeUndefined();
+
+    const prefilled = mount(CoachComposer, {
+      props: {
+        modelValue: 'Line 1\nLine 2\nLine 3',
+        streaming: false,
+      },
+    });
+    expect(prefilled.get('textarea').element.style.height).toMatch(/^\d+px$/);
+  });
 });

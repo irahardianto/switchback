@@ -7,10 +7,12 @@ import { BaseButton } from '@/components/ui';
 interface Props {
   title: string;
   coachOpen?: boolean | undefined;
+  menuOpen?: boolean | undefined;
 }
 
 withDefaults(defineProps<Props>(), {
   coachOpen: false,
+  menuOpen: false,
 });
 
 const emit = defineEmits<{
@@ -34,6 +36,8 @@ const themeLabel = computed(() => {
         type="button"
         class="sb-topbar__menu-btn"
         aria-label="Open navigation menu"
+        :aria-expanded="menuOpen"
+        aria-controls="switchback-side-nav"
         @click="emit('openMenu')"
       >
         <Menu :size="20" aria-hidden="true" />
@@ -63,6 +67,7 @@ const themeLabel = computed(() => {
       <BaseButton
         variant="secondary"
         size="sm"
+        :aria-label="coachOpen ? 'Close AI Coach' : 'Open AI Coach'"
         :aria-expanded="coachOpen"
         aria-controls="switchback-coach-drawer"
         @click="emit('toggleCoach')"
@@ -91,6 +96,7 @@ const themeLabel = computed(() => {
   padding: 0 var(--space-4);
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
 }
 
 .sb-topbar__left {

@@ -4,10 +4,12 @@ import { MessageSquare, X } from 'lucide-vue-next';
 
 interface Props {
   title?: string | undefined;
+  flush?: boolean | undefined;
 }
 
 withDefaults(defineProps<Props>(), {
   title: 'AI Coach',
+  flush: false,
 });
 
 const open = defineModel<boolean>({ required: true });
@@ -29,6 +31,7 @@ function close(): void {
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && open.value) {
     event.preventDefault();
+    event.stopPropagation();
     close();
   }
 }
@@ -36,6 +39,7 @@ function onKeydown(event: KeyboardEvent): void {
 watch(
   open,
   async (isOpen, wasOpen) => {
+    if (typeof document === 'undefined') return;
     if (isOpen) {
       if (document.activeElement instanceof HTMLElement) {
         previouslyFocused = document.activeElement;
@@ -53,7 +57,9 @@ watch(
 );
 
 onUnmounted(() => {
-  document.removeEventListener('keydown', onKeydown);
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onKeydown);
+  }
   previouslyFocused = null;
 });
 </script>
@@ -64,7 +70,7 @@ onUnmounted(() => {
   <aside
     v-if="open"
     id="switchback-coach-drawer"
-    class="sb-coach-drawer"
+    :class="['sb-coach-drawer', { 'sb-coach-drawer--flush': flush }]"
     role="complementary"
     :aria-label="title"
   >
@@ -83,7 +89,7 @@ onUnmounted(() => {
       </button>
     </header>
 
-    <div class="sb-coach-drawer__body">
+    <div :class="['sb-coach-drawer__body', { 'sb-coach-drawer__body--flush': flush }]">
       <slot>
         <div class="sb-coach-drawer__placeholder">
           <p class="sb-coach-drawer__placeholder-title">Coach Drawer Ready</p>
@@ -100,7 +106,7 @@ onUnmounted(() => {
 .sb-coach-backdrop {
   position: fixed;
   inset: 0;
-  z-index: var(--z-overlay);
+  z-index: var(--z-drawer-backdrop);
   background-color: var(--bg-backdrop);
 }
 
@@ -108,11 +114,11 @@ onUnmounted(() => {
   position: fixed;
   top: 0;
   right: 0;
-  bottom: 0;
   z-index: var(--z-drawer);
   display: flex;
   flex-direction: column;
   width: 100vw;
+  height: 100svh;
   height: 100dvh;
   background-color: var(--bg-elevated);
   border-left: 1px solid var(--border-hairline);
@@ -120,6 +126,10 @@ onUnmounted(() => {
   animation: panel-slide-in var(--duration-moderate) var(--ease-out-expo) both;
   padding-top: var(--safe-top);
   padding-bottom: var(--safe-bottom);
+}
+
+.sb-coach-drawer--flush {
+  padding-bottom: 0;
 }
 
 .sb-coach-drawer__header {
@@ -175,6 +185,13 @@ onUnmounted(() => {
   padding: var(--space-4);
 }
 
+.sb-coach-drawer__body--flush {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
 .sb-coach-drawer__placeholder {
   display: flex;
   flex-direction: column;
@@ -200,7 +217,7 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 
-@media (min-width: 1024px) {
+@media (min-width: 1280px) {
   .sb-coach-backdrop {
     display: none;
   }
@@ -210,6 +227,7 @@ onUnmounted(() => {
     top: 0;
     width: var(--coach-drawer-width);
     height: 100svh;
+    height: 100dvh;
     flex-shrink: 0;
     z-index: var(--z-raised);
   }

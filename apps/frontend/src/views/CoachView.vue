@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import type { LocationQueryValue } from 'vue-router';
 import { storeToRefs } from 'pinia';
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next';
+import { MessageSquarePlus, PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next';
 import { AppShell } from '@/components/layout';
 import { BaseButton } from '@/components/ui';
 import { CoachConversationList, CoachPanel, useCoachStore } from '@/features/coach';
@@ -15,6 +15,52 @@ const store = useCoachStore();
 const { conversations, activeConversationId, loadingList, hasMore } = storeToRefs(store);
 
 const mobileHistoryOpen = ref(false);
+const isMobileViewport = ref(false);
+const historyToggleWrap = useTemplateRef<HTMLElement>('historyToggleWrap');
+
+let mobileMediaQuery: MediaQueryList | null = null;
+function syncMobileViewport(): void {
+  isMobileViewport.value = mobileMediaQuery?.matches ?? false;
+}
+
+function closeMobileHistory(restoreFocus = false): void {
+  mobileHistoryOpen.value = false;
+  if (restoreFocus) {
+    historyToggleWrap.value?.querySelector('button')?.focus({ preventScroll: true });
+  }
+}
+
+function onHistoryKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && mobileHistoryOpen.value) {
+    event.preventDefault();
+    event.stopPropagation();
+    closeMobileHistory(true);
+  }
+}
+
+watch(mobileHistoryOpen, (open) => {
+  if (typeof document === 'undefined') return;
+  if (open) {
+    document.addEventListener('keydown', onHistoryKeydown);
+  } else {
+    document.removeEventListener('keydown', onHistoryKeydown);
+  }
+});
+
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQuery = window.matchMedia('(max-width: 767px)');
+    syncMobileViewport();
+    mobileMediaQuery.addEventListener('change', syncMobileViewport);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onHistoryKeydown);
+  }
+  mobileMediaQuery?.removeEventListener('change', syncMobileViewport);
+});
 
 function readQueryString(value: LocationQueryValue | LocationQueryValue[] | undefined): string {
   const raw = Array.isArray(value) ? value[0] : value;
@@ -74,12 +120,12 @@ watch(
 );
 
 async function handleSelectConversation(conversationId: string): Promise<void> {
-  mobileHistoryOpen.value = false;
+  closeMobileHistory(false);
   await store.selectConversation(conversationId);
 }
 
 function handleCreateConversation(): void {
-  mobileHistoryOpen.value = false;
+  closeMobileHistory(false);
   store.startNewConversation();
 }
 
@@ -89,7 +135,7 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
 </script>
 
 <template>
-  <AppShell title="AI Coach">
+  <AppShell title="AI Coach" flush>
     <div class="sb-coach-view">
       <div class="sb-coach-view__header">
         <div class="sb-coach-view__title-row">
@@ -99,20 +145,35 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
           </p>
         </div>
 
-        <BaseButton
-          variant="secondary"
-          size="sm"
-          class="sb-coach-view__history-toggle"
-          :aria-expanded="mobileHistoryOpen"
-          aria-controls="coach-history-sidebar"
-          @click="mobileHistoryOpen = !mobileHistoryOpen"
-        >
-          <template #leading>
-            <PanelLeftClose v-if="mobileHistoryOpen" :size="16" aria-hidden="true" />
-            <PanelLeftOpen v-else :size="16" aria-hidden="true" />
-          </template>
-          History
-        </BaseButton>
+        <div ref="historyToggleWrap" class="sb-coach-view__mobile-actions">
+          <BaseButton
+            variant="ghost"
+            size="sm"
+            class="sb-coach-view__mobile-new"
+            aria-label="Start new conversation"
+            @click="handleCreateConversation"
+          >
+            <template #leading>
+              <MessageSquarePlus :size="15" aria-hidden="true" />
+            </template>
+            New
+          </BaseButton>
+
+          <BaseButton
+            variant="secondary"
+            size="sm"
+            class="sb-coach-view__history-toggle"
+            :aria-expanded="mobileHistoryOpen"
+            aria-controls="coach-history-sidebar"
+            @click="mobileHistoryOpen = !mobileHistoryOpen"
+          >
+            <template #leading>
+              <PanelLeftClose v-if="mobileHistoryOpen" :size="15" aria-hidden="true" />
+              <PanelLeftOpen v-else :size="15" aria-hidden="true" />
+            </template>
+            History
+          </BaseButton>
+        </div>
       </div>
 
       <div class="sb-coach-view__frame">
@@ -120,12 +181,13 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
           v-if="mobileHistoryOpen"
           class="sb-coach-view__mobile-backdrop"
           aria-hidden="true"
-          @click="mobileHistoryOpen = false"
+          @click="closeMobileHistory(true)"
         />
 
         <div
           id="coach-history-sidebar"
           :class="['sb-coach-view__sidebar', { 'sb-coach-view__sidebar--open': mobileHistoryOpen }]"
+          :inert="isMobileViewport && !mobileHistoryOpen"
         >
           <CoachConversationList
             :conversations="conversations"
@@ -151,45 +213,55 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
 .sb-coach-view {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  height: calc(
-    100svh - var(--topbar-height) - var(--bottom-nav-height) - var(--safe-bottom) - var(--space-11)
-  );
-  height: calc(
-    100dvh - var(--topbar-height) - var(--bottom-nav-height) - var(--safe-bottom) - var(--space-11)
-  );
-  min-height: 400px;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .sb-coach-view__header {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2) var(--space-3);
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
   flex-shrink: 0;
 }
 
 .sb-coach-view__title-row {
   display: flex;
-  flex-direction: column;
-  gap: var(--space-0-5);
+  align-items: baseline;
+  gap: var(--space-3);
   min-width: 0;
 }
 
 .sb-coach-view__heading {
   font-family: var(--font-display);
-  font-size: var(--text-h1);
+  font-size: var(--text-h3);
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--text-primary);
+  white-space: nowrap;
   scroll-margin-top: var(--topbar-height);
 }
 
 .sb-coach-view__subtitle {
+  display: none;
   margin: 0;
   font-size: var(--text-body-sm);
   color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-coach-view__mobile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
 }
 
 .sb-coach-view__frame {
@@ -197,11 +269,8 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
   display: flex;
   flex: 1;
   min-height: 0;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-lg);
   background-color: var(--bg-surface);
   overflow: hidden;
-  box-shadow: var(--shadow-xs);
 }
 
 .sb-coach-view__mobile-backdrop {
@@ -217,7 +286,7 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
   bottom: 0;
   left: 0;
   z-index: var(--z-dropdown);
-  width: min(260px, 82vw);
+  width: min(280px, 84vw);
   transform: translateX(-100%);
   transition: transform var(--duration-normal) var(--ease-out-expo);
   box-shadow: var(--shadow-md);
@@ -228,24 +297,25 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
 }
 
 .sb-coach-view__thread {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-width: 0;
+  min-height: 0;
   height: 100%;
+  overflow: hidden;
 }
 
 @media (min-width: 768px) {
-  .sb-coach-view {
-    gap: var(--space-4);
-    height: calc(100svh - var(--topbar-height) - var(--space-14));
-    height: calc(100dvh - var(--topbar-height) - var(--space-14));
-    min-height: 520px;
+  .sb-coach-view__header {
+    padding: var(--space-2-5) var(--space-5);
   }
 
-  .sb-coach-view__title-row {
-    gap: var(--space-1);
+  .sb-coach-view__heading {
+    font-size: var(--text-h2);
   }
 
-  .sb-coach-view__history-toggle,
+  .sb-coach-view__mobile-actions,
   .sb-coach-view__mobile-backdrop {
     display: none;
   }
@@ -261,9 +331,12 @@ async function handleDeleteConversation(conversationId: string): Promise<void> {
 }
 
 @media (min-width: 1024px) {
-  .sb-coach-view {
-    height: calc(100svh - var(--topbar-height) - var(--space-7) - var(--space-10));
-    height: calc(100dvh - var(--topbar-height) - var(--space-7) - var(--space-10));
+  .sb-coach-view__header {
+    padding: var(--space-2-5) var(--space-6);
+  }
+
+  .sb-coach-view__subtitle {
+    display: block;
   }
 }
 </style>

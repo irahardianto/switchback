@@ -1,3 +1,4 @@
+import type { Auth } from 'firebase/auth';
 import type { ApiClient } from '@/lib/apiClient';
 import { env } from '@/lib/env';
 import type {
@@ -37,9 +38,14 @@ export interface FirebaseAuthGateway {
   signOut(): Promise<void>;
 }
 
+let cachedAuthPromise: Promise<Auth> | null = null;
 let emulatorConnected = false;
 
-async function getFirebaseAuthInstance() {
+async function getFirebaseAuthInstance(): Promise<Auth> {
+  if (cachedAuthPromise) {
+    return cachedAuthPromise;
+  }
+
   const apiKey = env.VITE_FIREBASE_API_KEY;
   const authDomain = env.VITE_FIREBASE_AUTH_DOMAIN;
   const projectId = env.VITE_FIREBASE_PROJECT_ID;
@@ -51,23 +57,49 @@ async function getFirebaseAuthInstance() {
     );
   }
 
-  const [{ getApp, getApps, initializeApp }, { connectAuthEmulator, getAuth }] = await Promise.all([
-    import('firebase/app'),
-    import('firebase/auth'),
-  ]);
+  cachedAuthPromise = (async () => {
+    const [
+      { getApp, getApps, initializeApp },
+      {
+        browserLocalPersistence,
+        browserPopupRedirectResolver,
+        browserSessionPersistence,
+        connectAuthEmulator,
+        getAuth,
+        inMemoryPersistence,
+        initializeAuth,
+      },
+    ] = await Promise.all([import('firebase/app'), import('firebase/auth')]);
 
-  const app =
-    getApps().length > 0 ? getApp() : initializeApp({ apiKey, authDomain, projectId, appId });
+    const app =
+      getApps().length > 0 ? getApp() : initializeApp({ apiKey, authDomain, projectId, appId });
 
-  const auth = getAuth(app);
-  const emulatorHost = env.VITE_FIREBASE_AUTH_EMULATOR_HOST;
-  if (emulatorHost && !emulatorConnected) {
-    const emulatorUrl = emulatorHost.startsWith('http') ? emulatorHost : `http://${emulatorHost}`;
-    connectAuthEmulator(auth, emulatorUrl, { disableWarnings: true });
-    emulatorConnected = true;
-  }
+    // Avoid IndexedDB persistence: Android Chrome Custom Tabs / WebViews frequently stall
+    // IndexedDB open calls and fail with `Firebase: DB_TIMEOUT (auth/internal-error)`.
+    let auth: Auth;
+    try {
+      auth = initializeAuth(app, {
+        persistence: [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence],
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      auth = getAuth(app);
+    }
 
-  return auth;
+    const emulatorHost = env.VITE_FIREBASE_AUTH_EMULATOR_HOST;
+    if (emulatorHost && !emulatorConnected) {
+      const emulatorUrl = emulatorHost.startsWith('http') ? emulatorHost : `http://${emulatorHost}`;
+      connectAuthEmulator(auth, emulatorUrl, { disableWarnings: true });
+      emulatorConnected = true;
+    }
+
+    return auth;
+  })().catch((err: unknown) => {
+    cachedAuthPromise = null;
+    throw err;
+  });
+
+  return cachedAuthPromise;
 }
 
 function createDefaultFirebaseGateway(): FirebaseAuthGateway {

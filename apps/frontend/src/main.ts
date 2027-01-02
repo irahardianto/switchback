@@ -23,10 +23,12 @@ app.use(pinia);
 useTheme();
 
 let getToken = (): string | null => null;
+let refreshToken = (): Promise<string | null> => Promise.resolve(null);
 
 const apiClient = createApiClient({
   baseUrl: env.VITE_API_BASE_URL,
   getAccessToken: () => getToken(),
+  onUnauthorized: () => refreshToken(),
 });
 
 app.provide(API_CLIENT_KEY, apiClient);
@@ -41,6 +43,7 @@ app.provide(COACH_API_KEY, createCoachApi(env.VITE_API_MODE, apiClient));
 // Instantiate once inside app context so inject(AUTH_API_KEY) resolves before router guards run.
 const authStore = app.runWithContext(() => useAuthStore(pinia));
 getToken = () => authStore.accessToken;
+refreshToken = () => authStore.refreshAccessToken(true);
 
 app.config.errorHandler = (err, _instance, info) => {
   console.error('[Switchback] Unhandled Vue error', {

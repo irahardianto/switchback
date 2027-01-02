@@ -43,7 +43,7 @@ describe('usePlansStore', () => {
     expect(store.supportingPlans[0]?.title).toBe('Zone 2 Aerobic Base & Strength');
     expect(store.schedule?.days).toHaveLength(7);
     expect(store.conflictDaysCount).toBeGreaterThanOrEqual(1);
-    expect(store.telemetryBenchmarks?.running.vdot).toBe(48.6);
+    expect(store.telemetryBenchmarks?.running?.vdot).toBe(48.6);
     expect(store.getBenchmarksForPlan('plan-hm-2027')?.on_track).toBe(true);
   });
 

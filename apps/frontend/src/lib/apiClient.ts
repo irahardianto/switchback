@@ -91,6 +91,7 @@ export interface ApiClient {
 export interface ApiClientConfig {
   readonly baseUrl: string;
   readonly getAccessToken: () => string | null;
+  readonly onUnauthorized?: (() => Promise<string | null>) | undefined;
   readonly defaultTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
@@ -242,12 +243,14 @@ function parseSseBlock(block: string): SseEvent | null {
 export class FetchApiClient implements ApiClient {
   private readonly baseUrl: string;
   private readonly getAccessToken: () => string | null;
+  private readonly onUnauthorized: (() => Promise<string | null>) | undefined;
   private readonly defaultTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(config: ApiClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/+$/, '');
     this.getAccessToken = config.getAccessToken;
+    this.onUnauthorized = config.onUnauthorized;
     this.defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
   }
@@ -410,7 +413,19 @@ export class FetchApiClient implements ApiClient {
         signal,
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       };
-      return await this.fetchImpl(url, init);
+      const firstResponse = await this.fetchImpl(url, init);
+      if (firstResponse.status === 401 && !options?.skipAuth && this.onUnauthorized) {
+        const refreshedToken = await this.onUnauthorized();
+        if (refreshedToken) {
+          const retryHeaders = new Headers(headers);
+          retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
+          return await this.fetchImpl(url, {
+            ...init,
+            headers: retryHeaders,
+          });
+        }
+      }
+      return firstResponse;
     } catch (err: unknown) {
       if (timedOut()) {
         throw new ApiProblemError({

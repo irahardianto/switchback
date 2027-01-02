@@ -6,7 +6,7 @@ import { AppShell } from '@/components/layout';
 import { BaseButton, BaseCard, BaseEmptyState, SkeletonLoader } from '@/components/ui';
 import { useAuth } from '@/composables/useAuth';
 import { useToast } from '@/composables/useToast';
-import { formatMinutesCompact, formatShortDate } from '@/lib/format';
+import { formatMinutesCompact, formatShortDate, todayIsoDate } from '@/lib/format';
 import {
   LifeEventModal,
   PmcFormChart,
@@ -44,7 +44,7 @@ const greeting = computed<string>(() => {
 });
 
 const headerDateLabel = computed<string>(() => {
-  const iso = dashboardStore.readiness?.date ?? '2026-12-31';
+  const iso = dashboardStore.readiness?.date ?? todayIsoDate();
   return formatShortDate(iso);
 });
 
@@ -408,7 +408,7 @@ onMounted(() => {
     <LifeEventModal
       v-if="hasReadinessApi"
       v-model="lifeEventModalOpen"
-      :default-date="dashboardStore.readiness?.date ?? '2026-12-31'"
+      :default-date="dashboardStore.readiness?.date ?? todayIsoDate()"
       :submitting="readinessStore?.mutatingLifeEvent ?? false"
       :server-error="lifeEventError"
       @create="handleCreateLifeEvent"

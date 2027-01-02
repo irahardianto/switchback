@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { ArrowUpRight, Calendar, CheckCircle2, Pause, Pencil, Play, Trash2 } from 'lucide-vue-next';
 import { BaseBadge, BaseButton, BaseCard } from '@/components/ui';
 import type { BadgeTone } from '@/components/ui';
-import { formatDuration, formatShortDate, formatSwimPace } from '@/lib/format';
+import { formatDuration, formatShortDate, formatSwimPace, todayIsoDate } from '@/lib/format';
 import type { PlanBenchmarkItem, PlanBenchmarksResponse, PlanSportId, PlanSummary } from '../types';
 
 interface Props {
@@ -16,7 +16,7 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   benchmarks: undefined,
   busy: false,
-  referenceDate: '2026-12-31',
+  referenceDate: () => todayIsoDate(),
 });
 
 const emit = defineEmits<{

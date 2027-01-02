@@ -174,4 +174,26 @@ describe('FetchApiClient', () => {
       { event: 'done', id: '42', data: '{"ok":true}' },
     ]);
   });
+
+  it('retries once with refreshed bearer token when onUnauthorized recovers a 401', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 401 }), { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const onUnauthorized = vi.fn<() => Promise<string | null>>().mockResolvedValue('fresh-jwt');
+
+    const client = createApiClient({
+      baseUrl: '',
+      getAccessToken: () => 'expired-jwt',
+      onUnauthorized,
+      fetchImpl: fetchMock,
+    });
+
+    const data = await client.get<{ ok: boolean }>('/api/v1/auth/me');
+    expect(data).toEqual({ ok: true });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const retryHeaders = new Headers(fetchMock.mock.calls[1]?.[1]?.headers);
+    expect(retryHeaders.get('Authorization')).toBe('Bearer fresh-jwt');
+  });
 });

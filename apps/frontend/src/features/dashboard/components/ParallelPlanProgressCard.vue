@@ -3,7 +3,7 @@ import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
 import { ChevronRight, Target } from 'lucide-vue-next';
 import { BaseBadge, BaseCard, BaseEmptyState } from '@/components/ui';
-import { formatDuration } from '@/lib/format';
+import { formatDuration, todayIsoDate } from '@/lib/format';
 import type { PlanBenchmarksResponse, PlanSummary } from '../types';
 
 interface Props {
@@ -14,7 +14,7 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   primaryBenchmarks: null,
-  anchorDate: '2026-12-31',
+  anchorDate: () => todayIsoDate(),
 });
 
 const orderedPlans = computed<readonly PlanSummary[]>(() =>

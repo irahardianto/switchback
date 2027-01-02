@@ -105,6 +105,29 @@ export const useAuthStore = defineStore('auth', () => {
     apiKeys.value = keysData.keys;
   }
 
+  let pendingRefresh: Promise<string | null> | null = null;
+
+  async function refreshAccessToken(forceRefresh = true): Promise<string | null> {
+    if (authConfig.value?.auth_mode !== 'firebase' || !authApi.getFreshIdToken) {
+      return null;
+    }
+    if (!pendingRefresh) {
+      pendingRefresh = authApi
+        .getFreshIdToken(forceRefresh)
+        .then((fresh) => {
+          if (fresh) {
+            setToken(fresh);
+          }
+          return fresh;
+        })
+        .catch(() => null)
+        .finally(() => {
+          pendingRefresh = null;
+        });
+    }
+    return pendingRefresh;
+  }
+
   async function bootstrap(): Promise<void> {
     if (initialized.value) {
       return;
@@ -113,14 +136,32 @@ export const useAuthStore = defineStore('auth', () => {
     error.value = null;
     try {
       authConfig.value = await authApi.getAuthConfig();
+      if (!accessToken.value && authConfig.value.auth_mode === 'firebase') {
+        await refreshAccessToken(false);
+      }
       if (accessToken.value) {
         try {
           await loadAccountData();
         } catch (sessionErr: unknown) {
-          if (
-            sessionErr instanceof ApiProblemError &&
-            (sessionErr.status === 401 || sessionErr.status === 403)
-          ) {
+          if (sessionErr instanceof ApiProblemError && sessionErr.status === 401) {
+            const refreshed = await refreshAccessToken(true);
+            if (refreshed) {
+              try {
+                await loadAccountData();
+                return;
+              } catch (retryErr: unknown) {
+                if (
+                  retryErr instanceof ApiProblemError &&
+                  (retryErr.status === 401 || retryErr.status === 403)
+                ) {
+                  clearSessionState();
+                  return;
+                }
+                throw retryErr;
+              }
+            }
+            clearSessionState();
+          } else if (sessionErr instanceof ApiProblemError && sessionErr.status === 403) {
             clearSessionState();
           } else {
             throw sessionErr;
@@ -260,6 +301,7 @@ export const useAuthStore = defineStore('auth', () => {
     devLoginAvailable,
     firebaseAuthAvailable,
     bootstrap,
+    refreshAccessToken,
     signInDev,
     signInWithGoogle,
     signOut,

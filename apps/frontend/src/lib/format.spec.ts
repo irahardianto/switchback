@@ -11,6 +11,7 @@ import {
   formatSwimPace,
   formatWatts,
   formatWeight,
+  todayIsoDate,
 } from './format';
 
 describe('format helpers', () => {
@@ -50,5 +51,13 @@ describe('format helpers', () => {
     expect(formatDelta(0, 1)).toBe('0.0');
     expect(formatShortDate('2026-12-31')).toBe('Dec 31');
     expect(formatShortDate('not-a-date')).toBe('—');
+  });
+
+  it('returns YYYY-MM-DD calendar dates with optional offsets via todayIsoDate', () => {
+    const today = todayIsoDate();
+    const nextWeek = todayIsoDate(7);
+    expect(today).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(nextWeek).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(nextWeek > today).toBe(true);
   });
 });

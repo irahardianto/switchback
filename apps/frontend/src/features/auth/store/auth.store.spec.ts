@@ -108,4 +108,37 @@ describe('useAuthStore', () => {
     expect(store.accessToken).toBeNull();
     expect(window.sessionStorage.getItem('switchback-access-token')).toBeNull();
   });
+
+  it('recovers an expired Firebase session during bootstrap via getFreshIdToken', async () => {
+    window.sessionStorage.setItem('switchback-access-token', 'expired-token');
+    const mockApi = createMockAuthApi();
+    vi.spyOn(mockApi, 'getAuthConfig').mockResolvedValue({
+      auth_mode: 'firebase',
+      dev_login_enabled: false,
+      firebase_project_id: 'demo-switchback',
+    });
+    const getFreshIdToken = vi.fn<(forceRefresh?: boolean) => Promise<string | null>>(() =>
+      Promise.resolve('refreshed-firebase-token'),
+    );
+    mockApi.getFreshIdToken = getFreshIdToken;
+
+    const getMeSpy = vi.spyOn(mockApi, 'getMe');
+    getMeSpy.mockRejectedValueOnce(
+      new ApiProblemError({
+        status: 401,
+        problemType: 'urn:switchback:problem:unauthorized',
+        title: 'Unauthorized',
+        detail: 'Expired token',
+        instance: '/api/v1/auth/me',
+        correlationId: 'corr-401',
+      }),
+    );
+
+    const { store } = setupStoreWithApi(mockApi);
+    await store.bootstrap();
+
+    expect(getFreshIdToken).toHaveBeenCalledWith(true);
+    expect(store.isAuthenticated).toBe(true);
+    expect(store.accessToken).toBe('refreshed-firebase-token');
+  });
 });

@@ -287,18 +287,20 @@ export const PowerCurvePointSchema = z.object({
   duration_sec: z.number().int().positive(),
   label: z.string().min(1),
   watts: z.number().nonnegative(),
-  w_per_kg: z.number().nonnegative(),
+  w_per_kg: z.number().nonnegative().nullable(),
 });
 export type PowerCurvePoint = z.infer<typeof PowerCurvePointSchema>;
 
 /** Deterministic multi-sport engine benchmarks (`GET /api/v1/telemetry/benchmarks`). */
 export const TelemetryBenchmarksResponseSchema = z.object({
   computed_at: z.string().min(1),
-  running: z.object({
-    vdot: z.number().positive().nullable(),
-    source_method: z.string().min(1),
-    predictions: z.array(RunningPredictionSchema),
-  }),
+  running: z
+    .object({
+      vdot: z.number().positive().nullable(),
+      source_method: z.string().min(1),
+      predictions: z.array(RunningPredictionSchema),
+    })
+    .nullable(),
   cycling: z.object({
     estimated_ftp_watts: z.number().nonnegative().nullable(),
     w_per_kg: z.number().nonnegative().nullable(),

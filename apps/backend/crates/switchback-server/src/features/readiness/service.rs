@@ -129,7 +129,7 @@ impl ReadinessService {
         if let (Some(s), Some(e)) = (start_date, end_date) {
             logic::validate_date_order(s, e)?;
         }
-        let active_only = query.active_only.unwrap_or(false);
+        let active_only = query.active_only.unwrap_or(true);
         let items = self
             .repo
             .list_life_events(uid, start_date, end_date, active_only)
@@ -469,6 +469,57 @@ mod tests {
             .await
             .unwrap();
         assert!(no_prop.proposal_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_life_events_defaults_to_active_only_after_soft_delete() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 2, 8, 0, 0).unwrap();
+        let uid = UserId::new("athlete-soft-delete").unwrap();
+        let service = ReadinessService::new(
+            Arc::new(MockReadinessRepo::new()),
+            Arc::new(EmptyReadinessTelemetryPort),
+            Arc::new(NoopTriagePort),
+            Arc::new(FixedClock::new(now)),
+        );
+
+        let created = service
+            .create_life_event(
+                &uid,
+                CreateLifeEventRequest {
+                    kind: "travel".to_owned(),
+                    title: "Red-eye flight".to_owned(),
+                    start_date: "2027-01-02".to_owned(),
+                    end_date: None,
+                    severity: "moderate".to_owned(),
+                    notes: None,
+                    evaluate_proposals: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        service
+            .delete_life_event(&uid, &created.event.event_id)
+            .await
+            .unwrap();
+
+        let default_list = service
+            .list_life_events(&uid, &ListLifeEventsQuery::default())
+            .await
+            .unwrap();
+        assert!(default_list.items.is_empty());
+
+        let audit_list = service
+            .list_life_events(
+                &uid,
+                &ListLifeEventsQuery {
+                    active_only: Some(false),
+                    ..ListLifeEventsQuery::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_list.items.len(), 1);
     }
 
     struct StubWellnessTelemetryPort {

@@ -5,6 +5,7 @@ import { AppShell } from '@/components/layout';
 import { BaseButton, BaseCard, BaseEmptyState, SkeletonLoader } from '@/components/ui';
 import { useAuth } from '@/composables/useAuth';
 import { useToast } from '@/composables/useToast';
+import { todayIsoDate } from '@/lib/format';
 import {
   AcwrRiskChart,
   HrvRhrBaselineChart,
@@ -281,7 +282,7 @@ onMounted(() => {
     <LifeEventModal
       v-model="modalOpen"
       :editing-event="editingEvent"
-      :default-date="readinessStore.overview?.date ?? '2026-12-31'"
+      :default-date="readinessStore.overview?.date ?? todayIsoDate()"
       :submitting="readinessStore.mutatingLifeEvent"
       :server-error="modalError"
       @create="handleCreateEvent"

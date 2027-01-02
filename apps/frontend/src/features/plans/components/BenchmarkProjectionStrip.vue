@@ -55,11 +55,14 @@ const hrvStabilityPct = computed(() => {
             <span class="sb-bench-panel__name">Running</span>
           </div>
           <span class="font-telemetry sb-bench-panel__kpi">
-            VDOT {{ benchmarks.running.vdot?.toFixed(1) ?? '—' }}
+            VDOT {{ benchmarks.running?.vdot?.toFixed(1) ?? '—' }}
           </span>
         </div>
 
-        <dl class="sb-bench-list">
+        <dl
+          v-if="benchmarks.running && benchmarks.running.predictions.length > 0"
+          class="sb-bench-list"
+        >
           <div
             v-for="pred in benchmarks.running.predictions"
             :key="pred.distance_label"
@@ -72,6 +75,7 @@ const hrvStabilityPct = computed(() => {
             </dd>
           </div>
         </dl>
+        <p v-else class="sb-bench-empty">No qualifying running effort recorded yet.</p>
       </div>
 
       <!-- Cycling FTP & Power Curve -->
@@ -93,7 +97,7 @@ const hrvStabilityPct = computed(() => {
           </span>
         </div>
 
-        <div class="sb-power-curve">
+        <div v-if="benchmarks.cycling.power_curve.length > 0" class="sb-power-curve">
           <div
             v-for="pt in benchmarks.cycling.power_curve"
             :key="pt.duration_sec"
@@ -101,9 +105,12 @@ const hrvStabilityPct = computed(() => {
           >
             <span class="font-telemetry sb-power-curve__dur">{{ pt.label }}</span>
             <span class="font-telemetry sb-power-curve__watts">{{ Math.round(pt.watts) }} W</span>
-            <span class="font-telemetry sb-power-curve__wkg">{{ pt.w_per_kg.toFixed(2) }}</span>
+            <span class="font-telemetry sb-power-curve__wkg">
+              {{ pt.w_per_kg !== null ? pt.w_per_kg.toFixed(2) : '—' }}
+            </span>
           </div>
         </div>
+        <p v-else class="sb-bench-empty">No cycling power curve recorded yet.</p>
       </div>
 
       <!-- Swimming CSS -->
@@ -363,5 +370,11 @@ const hrvStabilityPct = computed(() => {
 .sb-power-curve__wkg {
   font-size: 0.6875rem;
   color: var(--text-secondary);
+}
+
+.sb-bench-empty {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  color: var(--text-muted);
 }
 </style>

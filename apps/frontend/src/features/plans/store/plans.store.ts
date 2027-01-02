@@ -92,14 +92,14 @@ export const usePlansStore = defineStore('plans', () => {
     loading.value = true;
     error.value = null;
     try {
-      const [plansRes, scheduleRes, telemetryRes] = await Promise.all([
+      const [plansRes, scheduleRes, telemetryOutcome] = await Promise.all([
         plansApi.listPlans(filters),
         plansApi.getSchedule(),
-        plansApi.getTelemetryBenchmarks(),
+        plansApi.getTelemetryBenchmarks().catch(() => null),
       ]);
       plans.value = plansRes.items;
       schedule.value = scheduleRes;
-      telemetryBenchmarks.value = telemetryRes;
+      telemetryBenchmarks.value = telemetryOutcome;
       await refreshPlanBenchmarks(plansRes.items);
     } catch (err: unknown) {
       error.value = formatPlanError(err);

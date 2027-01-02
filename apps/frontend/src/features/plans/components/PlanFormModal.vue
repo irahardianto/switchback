@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { BaseButton, BaseInput, BaseModal, BaseSelect } from '@/components/ui';
 import type { SelectOption } from '@/components/ui';
+import { todayIsoDate } from '@/lib/format';
 import { CreatePlanRequestSchema, UpdatePlanRequestSchema } from '../types';
 import type {
   CreatePlanRequest,
@@ -69,8 +70,8 @@ const form = reactive<PlanFormState>({
   kind: 'date_bound',
   priority: 'primary',
   sports: ['running'],
-  start_date: '2026-12-31',
-  target_date: '2027-04-18',
+  start_date: todayIsoDate(),
+  target_date: todayIsoDate(84),
   weekly_target_hours: '6',
   weekly_target_load: '300',
   goal_label: '',
@@ -89,8 +90,8 @@ function hydrateForm(target: PlanSummary | null): void {
     form.kind = 'date_bound';
     form.priority = 'supporting';
     form.sports = ['running'];
-    form.start_date = '2026-12-31';
-    form.target_date = '2027-04-18';
+    form.start_date = todayIsoDate();
+    form.target_date = todayIsoDate(84);
     form.weekly_target_hours = '5.0';
     form.weekly_target_load = '240';
     form.goal_label = '';

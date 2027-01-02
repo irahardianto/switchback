@@ -35,6 +35,7 @@ import type { AuthApi } from './index';
 /** Optional injectable Firebase Auth gateway so unit tests never contact Firebase servers. */
 export interface FirebaseAuthGateway {
   signInWithGoogle(): Promise<string>;
+  getFreshIdToken?(forceRefresh?: boolean): Promise<string | null>;
   signOut(): Promise<void>;
 }
 
@@ -114,6 +115,17 @@ function createDefaultFirebaseGateway(): FirebaseAuthGateway {
       const credential = await signInWithPopup(auth, provider);
       return credential.user.getIdToken();
     },
+    async getFreshIdToken(forceRefresh = false): Promise<string | null> {
+      if (!env.VITE_FIREBASE_API_KEY) {
+        return null;
+      }
+      const auth = await getFirebaseAuthInstance();
+      await auth.authStateReady();
+      if (!auth.currentUser) {
+        return null;
+      }
+      return auth.currentUser.getIdToken(forceRefresh);
+    },
     async signOut(): Promise<void> {
       if (!env.VITE_FIREBASE_API_KEY) {
         return;
@@ -148,6 +160,13 @@ export function createBackendAuthApi(
 
     async signInWithGoogle(): Promise<string> {
       return firebaseGateway.signInWithGoogle();
+    },
+
+    async getFreshIdToken(forceRefresh = false): Promise<string | null> {
+      if (!firebaseGateway.getFreshIdToken) {
+        return null;
+      }
+      return firebaseGateway.getFreshIdToken(forceRefresh);
     },
 
     async signOutExternal(): Promise<void> {

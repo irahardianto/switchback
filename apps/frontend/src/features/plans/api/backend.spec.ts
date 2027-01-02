@@ -204,7 +204,7 @@ describe('createBackendPlansApi', () => {
     const api = createBackendPlansApi(client);
 
     const benchmarks = await api.getTelemetryBenchmarks();
-    expect(benchmarks.running.vdot).toBe(48.6);
+    expect(benchmarks.running?.vdot).toBe(48.6);
     expect(get).toHaveBeenCalledWith('/api/v1/telemetry/benchmarks');
   });
 });

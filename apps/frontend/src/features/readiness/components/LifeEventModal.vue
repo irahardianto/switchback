@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { BaseButton, BaseInput, BaseModal, BaseSelect } from '@/components/ui';
 import type { SelectOption } from '@/components/ui';
+import { todayIsoDate } from '@/lib/format';
 import { CreateLifeEventRequestSchema, UpdateLifeEventRequestSchema } from '../types';
 import type {
   CreateLifeEventRequest,
@@ -20,7 +21,7 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   editingEvent: null,
-  defaultDate: '2026-12-31',
+  defaultDate: () => todayIsoDate(),
   submitting: false,
   serverError: null,
 });

@@ -23,6 +23,7 @@ export interface AuthApi {
   getAuthConfig(): Promise<AuthConfig>;
   devLogin(): Promise<DevLoginResponse>;
   signInWithGoogle(): Promise<string>;
+  getFreshIdToken?(forceRefresh?: boolean): Promise<string | null>;
   signOutExternal(): Promise<void>;
   getMe(): Promise<AuthMeResponse>;
   updateProfile(payload: UpdateProfileRequest): Promise<AuthMeResponse>;

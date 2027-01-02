@@ -120,6 +120,7 @@ describe('Dashboard components', () => {
       props: {
         plans: plansRes.items,
         primaryBenchmarks: benchmarks,
+        anchorDate: '2026-12-31',
       },
       global: { plugins: [router] },
     });

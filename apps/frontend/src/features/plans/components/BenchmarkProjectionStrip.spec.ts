@@ -70,4 +70,36 @@ describe('BenchmarkProjectionStrip', () => {
     expect(wrapper.text()).toContain('82%');
     expect(wrapper.findAll('.font-telemetry').length).toBeGreaterThan(8);
   });
+
+  it('renders cleanly when running benchmarks and cycling W/kg are null', () => {
+    const sparseBenchmarks: TelemetryBenchmarksResponse = {
+      computed_at: '2027-01-02T03:00:00Z',
+      running: null,
+      cycling: {
+        estimated_ftp_watts: null,
+        w_per_kg: null,
+        power_curve: [{ duration_sec: 5, label: '5s', watts: 287, w_per_kg: null }],
+      },
+      swimming: {
+        critical_swim_speed_sec_per_100m: null,
+        projected_400m_sec: null,
+        projected_1500m_sec: null,
+        projected_1900m_sec: null,
+      },
+      general_health: {
+        vo2_max_latest: null,
+        vo2_max_delta_30d: null,
+        zone2_weekly_minutes: 0,
+        hrv_stability_index: null,
+      },
+    };
+
+    const wrapper = mount(BenchmarkProjectionStrip, {
+      props: { benchmarks: sparseBenchmarks, units: 'metric' },
+    });
+
+    expect(wrapper.text()).toContain('VDOT —');
+    expect(wrapper.text()).toContain('No qualifying running effort recorded yet.');
+    expect(wrapper.text()).toContain('287 W');
+  });
 });
